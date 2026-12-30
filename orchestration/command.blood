@@ -1,0 +1,94 @@
+// Orchestration commands: the intents clients and reactors dispatch.
+// Ported from r1code `src/orchestration/command.rs`. Client-facing commands and
+// internal (reactor-emitted) commands share one enum, mirroring the original.
+namespace orchestration
+
+/// An orchestration command.
+@derive(Eq, Show)
+pub enum Command {
+    // --- Project commands ---
+    ProjectCreate {
+        project_id: str,
+        title: str,
+        workspace_root: str,
+    },
+    ProjectMetaUpdate {
+        project_id: str,
+        title: Option<str>,
+        workspace_root: Option<str>,
+    },
+    ProjectDelete { project_id: str },
+
+    // --- Thread commands ---
+    ThreadCreate {
+        thread_id: str,
+        project_id: str,
+        title: str,
+        provider: provider.ProviderKind,
+        model: str,
+        runtime_mode: provider.RuntimeMode,
+        interaction_mode: provider.InteractionMode,
+    },
+    ThreadDelete { thread_id: str },
+    ThreadArchive { thread_id: str },
+    ThreadUnarchive { thread_id: str },
+    ThreadMetaUpdate {
+        thread_id: str,
+        title: Option<str>,
+        model: Option<str>,
+    },
+    ThreadRuntimeModeSet {
+        thread_id: str,
+        runtime_mode: provider.RuntimeMode,
+    },
+    ThreadInteractionModeSet {
+        thread_id: str,
+        interaction_mode: provider.InteractionMode,
+    },
+
+    // --- Turn lifecycle ---
+    /// Start a turn: persist the user message and request the provider runtime.
+    ThreadTurnStart {
+        thread_id: str,
+        message_id: str,
+        text: str,
+        provider: provider.ProviderKind,
+        model: str,
+        runtime_mode: provider.RuntimeMode,
+        interaction_mode: provider.InteractionMode,
+    },
+    ThreadTurnInterrupt { thread_id: str },
+
+    // --- Internal commands emitted by the provider reactor ---
+    ThreadSessionSet {
+        thread_id: str,
+        session: Session,
+    },
+    ThreadMessageAssistantDelta {
+        thread_id: str,
+        message_id: str,
+        turn_id: str,
+        delta: str,
+    },
+    ThreadMessageAssistantComplete {
+        thread_id: str,
+        message_id: str,
+        turn_id: str,
+    },
+    ThreadActivityAppend {
+        thread_id: str,
+        activity_id: str,
+        tone: str,
+        summary: str,
+        turn_id: Option<str>,
+    },
+    ThreadTurnComplete {
+        thread_id: str,
+        turn_id: str,
+    },
+    ThreadTurnError {
+        thread_id: str,
+        turn_id: str,
+        message: str,
+    },
+}

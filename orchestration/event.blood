@@ -1,0 +1,133 @@
+// Orchestration domain events: the source of truth, replayed into the read model.
+// Ported from r1code `src/orchestration/event.rs`. Each event carries metadata
+// (sequence, id, timestamp) plus a typed payload.
+namespace orchestration
+
+/// The aggregate an event belongs to.
+@derive(Copy, Eq, Show)
+pub enum AggregateKind { Project, Thread }
+
+/// An orchestration event with envelope metadata.
+@derive(Eq, Show)
+pub struct Event {
+    pub sequence: u64,
+    pub event_id: str,
+    pub aggregate_kind: AggregateKind,
+    pub aggregate_id: str,
+    pub occurred_at: u64,
+    pub payload: EventPayload,
+}
+
+/// The typed payload of an orchestration event.
+@derive(Eq, Show)
+pub enum EventPayload {
+    ProjectCreated {
+        project_id: str,
+        title: str,
+        workspace_root: str,
+    },
+    ProjectMetaUpdated {
+        project_id: str,
+        title: Option<str>,
+        workspace_root: Option<str>,
+    },
+    ProjectDeleted { project_id: str },
+
+    ThreadCreated {
+        thread_id: str,
+        project_id: str,
+        title: str,
+        provider: provider.ProviderKind,
+        model: str,
+        runtime_mode: provider.RuntimeMode,
+        interaction_mode: provider.InteractionMode,
+    },
+    ThreadDeleted { thread_id: str },
+    ThreadArchived { thread_id: str },
+    ThreadUnarchived { thread_id: str },
+    ThreadMetaUpdated {
+        thread_id: str,
+        title: Option<str>,
+        model: Option<str>,
+    },
+    ThreadRuntimeModeSet {
+        thread_id: str,
+        runtime_mode: provider.RuntimeMode,
+    },
+    ThreadInteractionModeSet {
+        thread_id: str,
+        interaction_mode: provider.InteractionMode,
+    },
+
+    ThreadMessageSent {
+        thread_id: str,
+        message_id: str,
+        text: str,
+    },
+    ThreadTurnStartRequested {
+        thread_id: str,
+        turn_id: str,
+        provider: provider.ProviderKind,
+        model: str,
+    },
+    ThreadTurnInterruptRequested {
+        thread_id: str,
+        turn_id: str,
+    },
+    ThreadSessionSet {
+        thread_id: str,
+        session: Session,
+    },
+    ThreadAssistantMessageDelta {
+        thread_id: str,
+        message_id: str,
+        turn_id: str,
+        delta: str,
+    },
+    ThreadAssistantMessageCompleted {
+        thread_id: str,
+        message_id: str,
+        turn_id: str,
+    },
+    ThreadActivityAppended {
+        thread_id: str,
+        activity_id: str,
+        tone: str,
+        summary: str,
+        turn_id: Option<str>,
+    },
+    ThreadTurnCompleted {
+        thread_id: str,
+        turn_id: str,
+    },
+    ThreadTurnErrored {
+        thread_id: str,
+        turn_id: str,
+        message: str,
+    },
+}
+
+/// The aggregate (kind, id) this payload targets.
+pub fn EventPayload.aggregate(p: EventPayload) -> (AggregateKind, str) {
+    match p {
+        .ProjectCreated { project_id, .. }
+        | .ProjectMetaUpdated { project_id, .. }
+        | .ProjectDeleted { project_id } => (.Project, project_id.clone())
+        .ThreadCreated { thread_id, .. }
+        | .ThreadDeleted { thread_id }
+        | .ThreadArchived { thread_id }
+        | .ThreadUnarchived { thread_id }
+        | .ThreadMetaUpdated { thread_id, .. }
+        | .ThreadRuntimeModeSet { thread_id, .. }
+        | .ThreadInteractionModeSet { thread_id, .. }
+        | .ThreadMessageSent { thread_id, .. }
+        | .ThreadTurnStartRequested { thread_id, .. }
+        | .ThreadTurnInterruptRequested { thread_id, .. }
+        | .ThreadSessionSet { thread_id, .. }
+        | .ThreadAssistantMessageDelta { thread_id, .. }
+        | .ThreadAssistantMessageCompleted { thread_id, .. }
+        | .ThreadActivityAppended { thread_id, .. }
+        | .ThreadTurnCompleted { thread_id, .. }
+        | .ThreadTurnErrored { thread_id, .. } => (.Thread, thread_id.clone())
+    }
+}

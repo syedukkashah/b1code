@@ -1,0 +1,137 @@
+// The orchestration read model: projects, threads, messages, turns, sessions.
+// Ported from r1code `src/orchestration/model.rs`.
+namespace orchestration
+
+/// Message author role.
+@derive(Copy, Eq, Show)
+pub enum MessageRole { User, Assistant, System }
+
+/// A message within a thread.
+@derive(Eq, Show)
+pub struct Message {
+    pub id: str,
+    pub role: MessageRole,
+    pub text: str,
+    pub turn_id: Option<str>,
+    pub streaming: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// The lifecycle state of a turn.
+@derive(Copy, Eq, Show)
+pub enum TurnState { Running, Interrupted, Completed, Error }
+
+/// The most recent turn on a thread.
+@derive(Eq, Show)
+pub struct LatestTurn {
+    pub turn_id: str,
+    pub state: TurnState,
+    pub assistant_message_id: Option<str>,
+    pub requested_at: u64,
+    pub completed_at: Option<u64>,
+}
+
+/// The runtime status of a provider session bound to a thread.
+@derive(Copy, Eq, Show)
+pub enum SessionStatus { Idle, Starting, Running, Ready, Interrupted, Stopped, Error }
+
+/// A provider session bound to a thread.
+@derive(Eq, Show)
+pub struct Session {
+    pub status: SessionStatus,
+    pub provider: provider.ProviderKind,
+    pub runtime_mode: provider.RuntimeMode,
+    pub active_turn_id: Option<str>,
+    pub last_error: Option<str>,
+    pub updated_at: u64,
+}
+
+/// A work-log activity entry appended during a turn.
+@derive(Eq, Show)
+pub struct Activity {
+    pub id: str,
+    pub tone: str,
+    pub summary: str,
+    pub turn_id: Option<str>,
+    pub created_at: u64,
+}
+
+/// A conversation thread.
+@derive(Eq, Show)
+pub struct Thread {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+    pub provider: provider.ProviderKind,
+    pub model: str,
+    pub runtime_mode: provider.RuntimeMode,
+    pub interaction_mode: provider.InteractionMode,
+    pub messages: Vec<Message>,
+    pub activities: Vec<Activity>,
+    pub latest_turn: Option<LatestTurn>,
+    pub session: Option<Session>,
+    pub archived: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// Whether the thread currently has a running turn.
+pub fn Thread.is_running(t: Thread) -> bool {
+    if t.latest_turn is .Some(turn) { turn.state == .Running } else { false }
+}
+
+/// The index of a message in `messages`. Blood cannot return an optional mutable
+/// borrow, so this replaces r1code's `find_message_mut`: write through
+/// `t.messages[i]`.
+pub fn Thread.find_message_index(t: Thread, message_id: str) -> Option<u64> {
+    t.messages.find_index { m => m.id == message_id }
+}
+
+/// A project (workspace root).
+@derive(Eq, Show)
+pub struct Project {
+    pub id: str,
+    pub title: str,
+    pub workspace_root: str,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// The full orchestration read model (the projection clients render from).
+@derive(Eq, Show)
+pub struct ReadModel {
+    pub snapshot_sequence: u64 = 0,
+    pub projects: Vec<Project> = [],
+    pub threads: Vec<Thread> = [],
+}
+
+/// Borrow a project by id.
+pub fn ReadModel.project(m: ReadModel, project_id: str) -> Option<view Project> {
+    for p in m.projects {
+        if p.id == project_id { return .Some(p) }
+    }
+    .None
+}
+
+/// Borrow a thread by id. For r1code's `thread_mut`, see `with_thread` in
+/// projector.blood.
+pub fn ReadModel.thread(m: ReadModel, thread_id: str) -> Option<view Thread> {
+    for t in m.threads {
+        if t.id == thread_id { return .Some(t) }
+    }
+    .None
+}
+
+/// Non-archived threads belonging to a project, in creation order. The threads
+/// are borrowed; r1code returns a lazy iterator here.
+pub fn ReadModel.threads_for_project(m: ReadModel, project_id: str) -> Vec<view Thread> {
+    let found: Vec<view Thread> = []
+    for t in m.threads {
+        if t.project_id == project_id && !t.archived {
+            let thread: view Thread = t
+            found.push(thread)
+        }
+    }
+    found
+}

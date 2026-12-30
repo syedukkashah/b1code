@@ -1,1 +1,15 @@
+// The orchestration backend: an event-sourced engine modeling projects,
+// threads, turns, and provider sessions.
+// Ported from r1code `src/orchestration/`: the command/event/projection
+// (decider/projector) pattern, collapsed into an in-process `Engine`.
+//
+// The modules share this one namespace, so r1code's `mod.rs` re-exports have no
+// counterpart here: every `pub` item is reachable as `orchestration.<Name>`.
+//   model.blood          read model types and lookups
+//   command.blood        `Command`
+//   event.blood          `Event`, `EventPayload`
+//   decider.blood        `decide`, `InvariantError`, `IdSource`
+//   projector.blood      `project`
+//   engine.blood         `Engine`
+//   mock_provider.blood  `compose_reply`, `chunk_text`, `plan_turn`
 namespace orchestration

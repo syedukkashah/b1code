@@ -1,0 +1,29 @@
+namespace orchestration
+
+test "reply is non empty and contains a code block" {
+    let reply = compose_reply(.Codex, "fix the parser bug")
+    assert reply.contains("```rust")
+    assert reply.contains("fix the parser bug")
+}
+
+test "chunks reassemble to the original" {
+    let text = "hello\nworld ```code```"
+    let joined = std.text.join(chunk_text(text, 3), "")
+    assert joined == text
+}
+
+test "plan ends with completion commands" {
+    let commands = plan_turn("t1", "turn-1", "msg-2", "act-1", .ClaudeAgent, "hi")
+    let n = commands.len()
+    assert commands[0] is .ThreadActivityAppend { .. }
+    assert commands[n - 2] is .ThreadMessageAssistantComplete { .. }
+    assert commands[n - 1] is .ThreadTurnComplete { .. }
+
+    // The deltas reassemble to the full reply.
+    let reply = compose_reply(.ClaudeAgent, "hi")
+    let streamed = ""
+    for c in commands {
+        if c is .ThreadMessageAssistantDelta { delta, .. } { streamed.push(delta) }
+    }
+    assert streamed == reply
+}

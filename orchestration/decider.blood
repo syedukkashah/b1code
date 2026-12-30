@@ -1,0 +1,214 @@
+// The decider: validates a command against the read model and yields the events
+// to append. Ported from r1code `src/orchestration/decider.rs`.
+namespace orchestration
+
+/// A command-invariant violation (the command was rejected).
+@derive(Eq)
+pub struct InvariantError { pub code: str, pub message: str }
+
+impl std.Show for InvariantError {
+    fn show(x: InvariantError, mut s: str) { s.push("${x.code}: ${x.message}") }
+}
+
+fn invariant(code: str, message: str) -> InvariantError {
+    InvariantError { code: code.clone(), message: message.clone() }
+}
+
+/// A source of fresh aggregate/turn ids, owned by the engine.
+pub trait IdSource {
+    fn next(mut ids: Self, prefix: str) -> str;
+}
+
+/// Whether `text` holds only Unicode whitespace. `str.trim` strips ASCII
+/// whitespace only, while r1code's `trim` is Unicode-aware.
+fn is_blank(text: str) -> bool {
+    for c: u32 in text.chars() {
+        if !std.text.is_whitespace(std.text.Char(c)) { return false }
+    }
+    true
+}
+
+/// Validate `command` against `model`, producing the event payloads to append.
+/// `ids` is a type parameter because Blood has no `dyn` traits.
+pub fn decide<I: IdSource>(
+    command: Command,
+    model: ReadModel,
+    mut ids: I,
+) -> Vec<EventPayload> fails { InvariantError } {
+    match command {
+        .ProjectCreate { project_id, title, workspace_root } => {
+            if model.project(project_id).is_some() {
+                fail invariant("project.exists", "project already exists")
+            }
+            [EventPayload.ProjectCreated {
+                project_id: project_id.clone(),
+                title: title.clone(),
+                workspace_root: workspace_root.clone(),
+            }]
+        }
+        .ProjectMetaUpdate { project_id, title, workspace_root } => {
+            require_project(model, project_id)?
+            [EventPayload.ProjectMetaUpdated {
+                project_id: project_id.clone(),
+                title: title.clone(),
+                workspace_root: workspace_root.clone(),
+            }]
+        }
+        .ProjectDelete { project_id } => {
+            require_project(model, project_id)?
+            [EventPayload.ProjectDeleted { project_id: project_id.clone() }]
+        }
+
+        .ThreadCreate { thread_id, project_id, title, provider, model: model_slug, runtime_mode, interaction_mode } => {
+            require_project(model, project_id)?
+            if model.thread(thread_id).is_some() {
+                fail invariant("thread.exists", "thread already exists")
+            }
+            [EventPayload.ThreadCreated {
+                thread_id: thread_id.clone(),
+                project_id: project_id.clone(),
+                title: title.clone(),
+                provider: provider,
+                model: model_slug.clone(),
+                runtime_mode: runtime_mode,
+                interaction_mode: interaction_mode,
+            }]
+        }
+        .ThreadDelete { thread_id } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadDeleted { thread_id: thread_id.clone() }]
+        }
+        .ThreadArchive { thread_id } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadArchived { thread_id: thread_id.clone() }]
+        }
+        .ThreadUnarchive { thread_id } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadUnarchived { thread_id: thread_id.clone() }]
+        }
+        .ThreadMetaUpdate { thread_id, title, model: model_slug } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadMetaUpdated {
+                thread_id: thread_id.clone(),
+                title: title.clone(),
+                model: model_slug.clone(),
+            }]
+        }
+        .ThreadRuntimeModeSet { thread_id, runtime_mode } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadRuntimeModeSet { thread_id: thread_id.clone(), runtime_mode: runtime_mode }]
+        }
+        .ThreadInteractionModeSet { thread_id, interaction_mode } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadInteractionModeSet {
+                thread_id: thread_id.clone(),
+                interaction_mode: interaction_mode,
+            }]
+        }
+
+        .ThreadTurnStart { thread_id, message_id, text, provider, model: model_slug, runtime_mode, .. } => {
+            let thread = require_thread(model, thread_id)?
+            if thread.is_running() {
+                fail invariant("thread.turn.running", "thread already has a running turn")
+            }
+            if is_blank(text) {
+                fail invariant("thread.turn.empty", "cannot start an empty turn")
+            }
+            let turn_id = ids.next("turn")
+            [
+                EventPayload.ThreadMessageSent {
+                    thread_id: thread_id.clone(),
+                    message_id: message_id.clone(),
+                    text: text.clone(),
+                },
+                EventPayload.ThreadTurnStartRequested {
+                    thread_id: thread_id.clone(),
+                    turn_id: turn_id.clone(),
+                    provider: provider,
+                    model: model_slug.clone(),
+                },
+                EventPayload.ThreadSessionSet {
+                    thread_id: thread_id.clone(),
+                    session: Session {
+                        status: .Starting,
+                        provider: provider,
+                        runtime_mode: runtime_mode,
+                        active_turn_id: .Some(turn_id),
+                        last_error: .None,
+                        updated_at: 0,
+                    },
+                },
+            ]
+        }
+        .ThreadTurnInterrupt { thread_id } => {
+            let thread = require_thread(model, thread_id)?
+            if thread.latest_turn is .Some(turn) {
+                if turn.state == .Running {
+                    return [EventPayload.ThreadTurnInterruptRequested {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                    }]
+                }
+            }
+            fail invariant("thread.turn.idle", "no running turn to interrupt")
+        }
+
+        .ThreadSessionSet { thread_id, session } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadSessionSet { thread_id: thread_id.clone(), session: session.clone() }]
+        }
+        .ThreadMessageAssistantDelta { thread_id, message_id, turn_id, delta } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadAssistantMessageDelta {
+                thread_id: thread_id.clone(),
+                message_id: message_id.clone(),
+                turn_id: turn_id.clone(),
+                delta: delta.clone(),
+            }]
+        }
+        .ThreadMessageAssistantComplete { thread_id, message_id, turn_id } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadAssistantMessageCompleted {
+                thread_id: thread_id.clone(),
+                message_id: message_id.clone(),
+                turn_id: turn_id.clone(),
+            }]
+        }
+        .ThreadActivityAppend { thread_id, activity_id, tone, summary, turn_id } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadActivityAppended {
+                thread_id: thread_id.clone(),
+                activity_id: activity_id.clone(),
+                tone: tone.clone(),
+                summary: summary.clone(),
+                turn_id: turn_id.clone(),
+            }]
+        }
+        .ThreadTurnComplete { thread_id, turn_id } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadTurnCompleted { thread_id: thread_id.clone(), turn_id: turn_id.clone() }]
+        }
+        .ThreadTurnError { thread_id, turn_id, message } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadTurnErrored {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                message: message.clone(),
+            }]
+        }
+    }
+}
+
+fn require_project(model: ReadModel, project_id: str) -> view Project fails { InvariantError } {
+    let .Some(project) = model.project(project_id) else {
+        fail invariant("project.missing", "project not found")
+    }
+    project
+}
+
+fn require_thread(model: ReadModel, thread_id: str) -> view Thread fails { InvariantError } {
+    let .Some(thread) = model.thread(thread_id) else {
+        fail invariant("thread.missing", "thread not found")
+    }
+    thread
+}

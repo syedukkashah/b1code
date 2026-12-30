@@ -1,0 +1,68 @@
+// The in-process orchestration engine: dispatch, decide, append, project.
+// Ported from r1code `src/orchestration/engine.rs`. It mirrors how the server
+// brokers commands through the decider, persists events, and updates the
+// projection, collapsed into a single engine suitable for the TUI.
+namespace orchestration
+
+@derive(Show)
+priv struct IdCounter { n: u64 = 0 }
+
+impl IdSource for IdCounter {
+    fn next(mut ids: IdCounter, prefix: str) -> str {
+        ids.n = ids.n + 1
+        "$prefix-${ids.n}"
+    }
+}
+
+/// The orchestration engine: holds the event log and the projected read model.
+@derive(Show)
+pub struct Engine {
+    priv model: ReadModel = ReadModel {},
+    priv log: Vec<Event> = [],
+    priv sequence: u64 = 0,
+    priv ids: IdCounter = IdCounter {},
+}
+
+/// Create an empty engine.
+pub fn Engine.new() -> Engine { Engine {} }
+
+/// The current projected read model.
+pub fn Engine.model(e: Engine) -> view ReadModel { e.model }
+
+/// The full event log.
+pub fn Engine.events(e: Engine) -> [Event] { e.log }
+
+/// Mint a fresh id with the given prefix (used by callers for message ids).
+pub fn Engine.mint_id(mut e: Engine, prefix: str) -> str { e.ids.next(prefix) }
+
+/// Dispatch a command: validate it, append the resulting events, and project
+/// them into the read model. Returns the events produced (with sequence and id
+/// metadata assigned), or fails with the invariant error that rejected the command.
+pub fn Engine.dispatch(mut e: Engine, command: Command, now_ms: u64) -> Vec<Event> fails { InvariantError } {
+    let payloads = decide(command, e.model, mut e.ids)?
+    let produced: Vec<Event> = Vec.with_capacity(payloads.len())
+    for payload in move payloads {
+        e.sequence = e.sequence + 1
+        let (aggregate_kind, aggregate_id) = payload.aggregate()
+        let event = Event {
+            sequence: e.sequence,
+            event_id: "evt-${e.sequence}",
+            aggregate_kind,
+            aggregate_id,
+            occurred_at: now_ms,
+            payload,
+        }
+        project(mut e.model, event)
+        e.log.push(event.clone())
+        produced.push(event)
+    }
+    produced
+}
+
+/// Rebuild a read model purely by replaying a log (used to verify the projector
+/// is deterministic: same events, same projection).
+pub fn Engine.replay(log: [Event]) -> ReadModel {
+    let model = ReadModel {}
+    for event in log { project(mut model, event) }
+    model
+}

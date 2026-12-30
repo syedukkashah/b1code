@@ -1,0 +1,221 @@
+// The projector: folds an event into the read model in place.
+// Ported from r1code `src/orchestration/projector.rs`.
+namespace orchestration
+
+/// Apply an event to the read model, advancing the snapshot sequence.
+pub fn project(mut model: ReadModel, event: Event) {
+    model.snapshot_sequence = event.sequence
+    let at = event.occurred_at
+
+    match event.payload {
+        .ProjectCreated { project_id, title, workspace_root } => {
+            model.projects.push(Project {
+                id: project_id.clone(),
+                title: title.clone(),
+                workspace_root: workspace_root.clone(),
+                created_at: at,
+                updated_at: at,
+            })
+        }
+        .ProjectMetaUpdated { project_id, title, workspace_root } => {
+            for project in mut model.projects {
+                if project.id == project_id {
+                    if title is .Some(value) { project.title = value.clone() }
+                    if workspace_root is .Some(root) { project.workspace_root = root.clone() }
+                    project.updated_at = at
+                    break
+                }
+            }
+        }
+        .ProjectDeleted { project_id } => {
+            model.projects.retain { p => p.id != project_id }
+            model.threads.retain { t => t.project_id != project_id }
+        }
+
+        .ThreadCreated { thread_id, project_id, title, provider, model: model_slug, runtime_mode, interaction_mode } => {
+            model.threads.push(Thread {
+                id: thread_id.clone(),
+                project_id: project_id.clone(),
+                title: title.clone(),
+                provider: provider,
+                model: model_slug.clone(),
+                runtime_mode: runtime_mode,
+                interaction_mode: interaction_mode,
+                messages: [],
+                activities: [],
+                latest_turn: .None,
+                session: .None,
+                archived: false,
+                created_at: at,
+                updated_at: at,
+            })
+        }
+        .ThreadDeleted { thread_id } => {
+            model.threads.retain { t => t.id != thread_id }
+        }
+        .ThreadArchived { thread_id } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () => thread.archived = true }
+        }
+        .ThreadUnarchived { thread_id } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () => thread.archived = false }
+        }
+        .ThreadMetaUpdated { thread_id, title, model: model_slug } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                if title is .Some(value) { thread.title = value.clone() }
+                if model_slug is .Some(slug) { thread.model = slug.clone() }
+            }
+        }
+        .ThreadRuntimeModeSet { thread_id, runtime_mode } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                thread.runtime_mode = runtime_mode
+                edit(mut thread.session) { (mut session: Session) -> () => session.runtime_mode = runtime_mode }
+            }
+        }
+        .ThreadInteractionModeSet { thread_id, interaction_mode } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                thread.interaction_mode = interaction_mode
+            }
+        }
+
+        .ThreadMessageSent { thread_id, message_id, text } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                thread.messages.push(Message {
+                    id: message_id.clone(),
+                    role: .User,
+                    text: text.clone(),
+                    turn_id: .None,
+                    streaming: false,
+                    created_at: at,
+                    updated_at: at,
+                })
+            }
+        }
+        .ThreadTurnStartRequested { thread_id, turn_id, provider, model: model_slug } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                // The thread adopts the provider/model actually used for the turn.
+                thread.provider = provider
+                thread.model = model_slug.clone()
+                thread.latest_turn = .Some(LatestTurn {
+                    turn_id: turn_id.clone(),
+                    state: .Running,
+                    assistant_message_id: .None,
+                    requested_at: at,
+                    completed_at: .None,
+                })
+            }
+        }
+        .ThreadTurnInterruptRequested { thread_id, turn_id } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                finish_turn(mut thread, turn_id, .Interrupted, .Interrupted, at)
+            }
+        }
+        .ThreadSessionSet { thread_id, session } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                let next = session.clone()
+                next.updated_at = at
+                thread.session = .Some(next)
+            }
+        }
+        .ThreadAssistantMessageDelta { thread_id, message_id, turn_id, delta } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                if thread.find_message_index(message_id).is_none() {
+                    thread.messages.push(Message {
+                        id: message_id.clone(),
+                        role: .Assistant,
+                        text: "",
+                        turn_id: .Some(turn_id.clone()),
+                        streaming: true,
+                        created_at: at,
+                        updated_at: at,
+                    })
+                    edit(mut thread.latest_turn) { (mut turn: LatestTurn) -> () =>
+                        if turn.turn_id == turn_id { turn.assistant_message_id = .Some(message_id.clone()) }
+                    }
+                }
+                if thread.find_message_index(message_id) is .Some(i) {
+                    thread.messages[i].text.push(delta)
+                    thread.messages[i].streaming = true
+                    thread.messages[i].updated_at = at
+                }
+                edit(mut thread.session) { (mut session: Session) -> () =>
+                    session.status = .Running
+                    session.updated_at = at
+                }
+            }
+        }
+        .ThreadAssistantMessageCompleted { thread_id, message_id, .. } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                if thread.find_message_index(message_id) is .Some(i) {
+                    thread.messages[i].streaming = false
+                    thread.messages[i].updated_at = at
+                }
+            }
+        }
+        .ThreadActivityAppended { thread_id, activity_id, tone, summary, turn_id } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                thread.activities.push(Activity {
+                    id: activity_id.clone(),
+                    tone: tone.clone(),
+                    summary: summary.clone(),
+                    turn_id: turn_id.clone(),
+                    created_at: at,
+                })
+            }
+        }
+        .ThreadTurnCompleted { thread_id, turn_id } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                finish_turn(mut thread, turn_id, .Completed, .Ready, at)
+            }
+        }
+        .ThreadTurnErrored { thread_id, turn_id, message } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                finish_turn(mut thread, turn_id, .Error, .Error, at)
+                edit(mut thread.session) { (mut session: Session) -> () =>
+                    session.last_error = .Some(message.clone())
+                }
+            }
+        }
+    }
+}
+
+/// End the turn `turn_id` if it is the latest, stop streaming messages, and move
+/// the session to `status`. The interrupt, complete and error arms share this.
+fn finish_turn(mut thread: Thread, turn_id: str, state: TurnState, status: SessionStatus, at: u64) {
+    edit(mut thread.latest_turn) { (mut turn: LatestTurn) -> () =>
+        if turn.turn_id == turn_id {
+            turn.state = state
+            turn.completed_at = .Some(at)
+        }
+    }
+    for message in mut thread.messages {
+        if message.streaming { message.streaming = false }
+    }
+    edit(mut thread.session) { (mut session: Session) -> () =>
+        session.status = status
+        session.active_turn_id = .None
+        session.updated_at = at
+    }
+}
+
+/// Change the value inside an option in place. Blood's `is` and `match` cannot
+/// write to what they look at, so this takes the value out and puts it back.
+fn edit<T: std.Storable>(mut slot: Option<T>, f: (mut T) -> ()) {
+    match move std.mem.take(mut slot) {
+        .Some(value) => {
+            let next = value
+            f(mut next)
+            slot = .Some(next)
+        }
+        .None => {}
+    }
+}
+
+fn with_thread(mut model: ReadModel, thread_id: str, at: u64, f: (mut Thread) -> ()) {
+    for thread in mut model.threads {
+        if thread.id == thread_id {
+            f(mut thread)
+            thread.updated_at = at
+            return
+        }
+    }
+}

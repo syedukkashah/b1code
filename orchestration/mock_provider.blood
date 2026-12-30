@@ -1,0 +1,105 @@
+// A mock provider runtime. Ported from r1code `src/mock_provider.rs`.
+//
+// The real server spawns `codex app-server`/Claude and ingests their streamed
+// events, translating them into orchestration commands. Since we can't depend on
+// those external CLIs here, this module plays the same role: given a started
+// turn it produces the ordered `Command`s a provider reactor would emit
+// (assistant deltas, an activity, and the completion commands), which the app
+// dispatches one-per-tick to animate streaming.
+namespace orchestration
+
+/// The first `limit` whitespace-separated words of `text`, joined by one space.
+/// `std.text.split_whitespace` splits on ASCII whitespace only, while r1code's
+/// splits on Unicode whitespace.
+fn leading_words(text: str, limit: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    let in_word = false
+    for c: u32 in text.chars() {
+        let ch = std.text.Char(c)
+        if std.text.is_whitespace(ch) {
+            in_word = false
+            continue
+        }
+        if !in_word {
+            if count == limit { break }
+            if count > 0 { out.push(" ") }
+            count = count + 1
+            in_word = true
+        }
+        std.text.push_char(mut out, ch)
+    }
+    out
+}
+
+/// Compose a canned assistant reply for a prompt. Deterministic so the behavior
+/// is testable. Includes a fenced code block to exercise markdown rendering.
+pub fn compose_reply(kind: provider.ProviderKind, prompt: str) -> str {
+    let words = leading_words(prompt, 6)
+    let topic = if words.is_empty() { "your request" } else { words }
+    let name = kind.display_name()
+    let id = kind.id()
+    let reply = "Sure — here's a sketch for **$topic**, courtesy of $name.\n\n"
+    reply.push("I'd approach it in three steps: read the relevant code, make the change, then verify it.\n\n")
+    reply.push("```rust\nfn main() {\n    println!(\"hello from $id\");\n}\n```\n\n")
+    reply.push("Let me know if you'd like me to keep going.")
+    reply
+}
+
+/// Split text into small streaming chunks at character boundaries, keeping
+/// whitespace/newlines intact so code blocks survive reassembly.
+pub fn chunk_text(text: str, chunk_chars: u64) -> Vec<str> {
+    let size = if chunk_chars == 0 { 1 } else { chunk_chars }
+    let chunks: Vec<str> = []
+    let chunk = ""
+    let count: u64 = 0
+    for c: u32 in text.chars() {
+        std.text.push_char(mut chunk, std.text.Char(c))
+        count = count + 1
+        if count == size {
+            chunks.push(std.mem.take(mut chunk))
+            count = 0
+        }
+    }
+    if count > 0 { chunks.push(chunk) }
+    chunks
+}
+
+/// Build the ordered commands a provider reactor would emit for a started turn.
+pub fn plan_turn(
+    thread_id: str,
+    turn_id: str,
+    assistant_message_id: str,
+    activity_id: str,
+    kind: provider.ProviderKind,
+    prompt: str,
+) -> Vec<Command> {
+    let reply = compose_reply(kind, prompt)
+    let commands: Vec<Command> = []
+
+    commands.push(.ThreadActivityAppend {
+        thread_id: thread_id.clone(),
+        activity_id: activity_id.clone(),
+        tone: "thinking",
+        summary: "${kind.display_name()} is reading the prompt",
+        turn_id: .Some(turn_id.clone()),
+    })
+
+    for chunk in move chunk_text(reply, 5) {
+        commands.push(.ThreadMessageAssistantDelta {
+            thread_id: thread_id.clone(),
+            message_id: assistant_message_id.clone(),
+            turn_id: turn_id.clone(),
+            delta: chunk,
+        })
+    }
+
+    commands.push(.ThreadMessageAssistantComplete {
+        thread_id: thread_id.clone(),
+        message_id: assistant_message_id.clone(),
+        turn_id: turn_id.clone(),
+    })
+    commands.push(.ThreadTurnComplete { thread_id: thread_id.clone(), turn_id: turn_id.clone() })
+
+    commands
+}

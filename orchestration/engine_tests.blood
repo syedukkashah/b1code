@@ -1,0 +1,144 @@
+namespace orchestration
+
+/// The error code a dispatch is rejected with, or "ok" when it is accepted.
+fn rejection(mut engine: Engine, command: Command, now_ms: u64) -> str {
+    try {
+        let _ = engine.dispatch(command, now_ms)?
+        "ok"
+    } catch { e => e.code.clone() }
+}
+
+fn create_thread(project_id: str, title: str) -> Command {
+    .ThreadCreate {
+        thread_id: "t1",
+        project_id: project_id.clone(),
+        title: title.clone(),
+        provider: .Codex,
+        model: "gpt-5.4",
+        runtime_mode: .FullAccess,
+        interaction_mode: .Default,
+    }
+}
+
+fn start_turn(thread_id: str, move message_id: str, text: str) -> Command {
+    .ThreadTurnStart {
+        thread_id: thread_id.clone(),
+        message_id,
+        text: text.clone(),
+        provider: .Codex,
+        model: "gpt-5.4",
+        runtime_mode: .FullAccess,
+        interaction_mode: .Default,
+    }
+}
+
+fn seed_project_and_thread(mut engine: Engine) -> (str, str) fails { InvariantError } {
+    engine.dispatch(.ProjectCreate { project_id: "p1", title: "Demo", workspace_root: "/repo" }, 1)?
+    engine.dispatch(create_thread("p1", "New thread"), 2)?
+    ("p1", "t1")
+}
+
+/// A copy of the thread, for asserting on it between dispatches.
+fn thread_of(engine: Engine, thread_id: str) -> Thread fails { std.NotFound } {
+    let .Some(thread) = engine.model().thread(thread_id) else { fail std.NotFound {} }
+    thread.to_owned()
+}
+
+fn session_status(thread: Thread) -> Option<SessionStatus> {
+    if thread.session is .Some(s) { .Some(s.status) } else { .None }
+}
+
+fn turn_state(thread: Thread) -> Option<TurnState> {
+    if thread.latest_turn is .Some(t) { .Some(t.state) } else { .None }
+}
+
+test "creating a thread requires a project" {
+    let engine = Engine.new()
+    assert rejection(mut engine, create_thread("missing", "x"), 1) == "project.missing"
+}
+
+test "turn lifecycle streams assistant message" {
+    let engine = Engine.new()
+    let (_, thread_id) = seed_project_and_thread(mut engine)?
+
+    // Start a turn.
+    let msg_id = engine.mint_id("msg")
+    let events = engine.dispatch(start_turn(thread_id, msg_id, "hello"), 10)?
+    assert events.len() == 3 // message-sent, turn-start, session-set
+
+    let started = thread_of(engine, thread_id)?
+    assert started.is_running()
+    assert started.messages.len() == 1
+    assert started.messages[0].role == .User
+    let turn_id = if started.latest_turn is .Some(t) { t.turn_id.clone() } else { "" }
+    assert turn_id != ""
+    assert session_status(started) == Option.Some(SessionStatus.Starting)
+
+    // Provider streams two deltas into a fresh assistant message.
+    let assistant_id = engine.mint_id("msg")
+    let deltas: Vec<str> = ["Hi", " there"]
+    for i in 0..deltas.len() {
+        engine.dispatch(.ThreadMessageAssistantDelta {
+            thread_id: thread_id.clone(),
+            message_id: assistant_id.clone(),
+            turn_id: turn_id.clone(),
+            delta: deltas[i].clone(),
+        }, 20 + i)?
+    }
+    let streaming = thread_of(engine, thread_id)?
+    let .Some(at) = streaming.find_message_index(assistant_id) else { assert false; return }
+    assert streaming.messages[at].role == .Assistant
+    assert streaming.messages[at].text == "Hi there"
+    assert streaming.messages[at].streaming
+    assert session_status(streaming) == Option.Some(SessionStatus.Running)
+    let linked: Option<str> = if streaming.latest_turn is .Some(t) { t.assistant_message_id.clone() } else { .None }
+    assert linked == Option.Some(assistant_id.clone())
+
+    // Complete the message and the turn.
+    engine.dispatch(.ThreadMessageAssistantComplete {
+        thread_id: thread_id.clone(),
+        message_id: assistant_id.clone(),
+        turn_id: turn_id.clone(),
+    }, 30)?
+    engine.dispatch(.ThreadTurnComplete { thread_id: thread_id.clone(), turn_id: turn_id.clone() }, 31)?
+
+    let done = thread_of(engine, thread_id)?
+    assert turn_state(done) == Option.Some(TurnState.Completed)
+    assert !done.is_running()
+    for m in done.messages { assert !m.streaming }
+    assert session_status(done) == Option.Some(SessionStatus.Ready)
+}
+
+test "cannot start a second turn while running" {
+    let engine = Engine.new()
+    let (_, thread_id) = seed_project_and_thread(mut engine)?
+    let first = engine.mint_id("msg")
+    engine.dispatch(start_turn(thread_id, first, "first"), 100)?
+    let second = engine.mint_id("msg")
+    assert rejection(mut engine, start_turn(thread_id, second, "second"), 100) == "thread.turn.running"
+}
+
+test "rejects empty turns" {
+    let engine = Engine.new()
+    let (_, thread_id) = seed_project_and_thread(mut engine)?
+    let msg_id = engine.mint_id("msg")
+    assert rejection(mut engine, start_turn(thread_id, msg_id, "   "), 1) == "thread.turn.empty"
+}
+
+test "replaying the log reproduces the projection" {
+    let engine = Engine.new()
+    let (_, thread_id) = seed_project_and_thread(mut engine)?
+    let msg_id = engine.mint_id("msg")
+    engine.dispatch(start_turn(thread_id, msg_id, "hello"), 10)?
+
+    let replayed = Engine.replay(engine.events())
+    assert replayed == engine.model()
+}
+
+test "deleting a project removes its threads" {
+    let engine = Engine.new()
+    let (project_id, _) = seed_project_and_thread(mut engine)?
+    engine.dispatch(.ProjectDelete { project_id }, 5)?
+    assert engine.model().projects.is_empty()
+    assert engine.model().threads.is_empty()
+}
