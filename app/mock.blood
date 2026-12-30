@@ -1,0 +1,21 @@
+// The offline provider used when a CLI is missing, and by tests and headless demos for
+// deterministic streaming. Ported from r1code `src/backend/mock.rs`. r1code's `MockAdapter` is
+// `backend.ProviderAdapter.Fallback` here; this layer supplies its events.
+namespace app
+
+/// Characters per streamed chunk.
+const MOCK_CHUNK_CHARS: u64 = 5
+
+/// Emits a whole canned reply at once, so one pump drains it.
+pub layer MockProvider: backend.FallbackProvider {
+    fn run(kind: provider.ProviderKind, request: backend.TurnRequest, emit: |backend.ProviderEvent| -> ()) {
+        emit(.SessionReady { session_id: .None })
+        emit(.Activity {
+            tone: "thinking",
+            summary: "${kind.display_name()} is reading the prompt (offline demo)",
+        })
+        let reply = orchestration.compose_reply(kind, request.prompt)
+        for chunk in orchestration.chunk_text(reply, MOCK_CHUNK_CHARS) { emit(.AssistantDelta(chunk.clone())) }
+        emit(.Completed)
+    }
+}

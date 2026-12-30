@@ -1,0 +1,335 @@
+// Keyboard routing: translate terminal key events into `input.ShortcutEvent`s, resolve them
+// through the keybinding rules, and dispatch on the focused pane and active overlay.
+// Ported from r1code `src/app/keyboard.rs`.
+namespace app
+
+/// A key, as crossterm's `KeyCode` named it.
+@derive(Copy, Eq, Show)
+pub enum KeyCode {
+    Char(u32), Enter, Esc, Backspace, Tab, BackTab, Up, Down, Left, Right, Delete, Home, End, PageUp, PageDown, Other,
+}
+
+/// A key press with its modifiers.
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub code: KeyCode,
+    pub ctrl: bool = false,
+    pub alt: bool = false,
+    pub shift: bool = false,
+    pub super_key: bool = false,
+}
+
+/// Whether a key code is a character. Codes 57344 to 63743 name keys that type nothing.
+fn is_text_scalar(code: u32) -> bool { code >= 32 && code != 127 && !(code >= 57344 && code <= 63743) }
+
+/// The key press in a terminal event, or `.None` for releases and other events.
+pub fn key_from_event(event: terminal.Event) -> Option<Key> {
+    let .Key { code, mods, kind, .. } = event else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    // `terminal.KEY_*` are defined through other constants, so they cannot be patterns.
+    let named: KeyCode = if code == terminal.KEY_ENTER { .Enter }
+        else if code == terminal.KEY_ESCAPE { .Esc }
+        else if code == terminal.KEY_BACKSPACE { .Backspace }
+        else if code == terminal.KEY_TAB { if shift { .BackTab } else { .Tab } }
+        else if code == terminal.KEY_UP { .Up }
+        else if code == terminal.KEY_DOWN { .Down }
+        else if code == terminal.KEY_LEFT { .Left }
+        else if code == terminal.KEY_RIGHT { .Right }
+        else if code == terminal.KEY_DELETE { .Delete }
+        else if code == terminal.KEY_HOME { .Home }
+        else if code == terminal.KEY_END { .End }
+        else if code == terminal.KEY_PAGE_UP { .PageUp }
+        else if code == terminal.KEY_PAGE_DOWN { .PageDown }
+        else if is_text_scalar(code) { .Char(code) }
+        else { .Other }
+    .Some(Key {
+        code: named,
+        ctrl: (mods & terminal.MOD_CTRL) != 0,
+        alt: (mods & terminal.MOD_ALT) != 0,
+        shift,
+        super_key: (mods & terminal.MOD_SUPER) != 0,
+    })
+}
+
+fn to_shortcut_event(key: Key) -> input.ShortcutEvent {
+    let sequence: Option<str> = .None
+    let key_name = match key.code {
+        .Char(c) => {
+            let typed = ""
+            push_scalar(mut typed, c)
+            sequence = .Some(typed.clone())
+            typed.lower()
+        }
+        .Esc => "escape"
+        .Enter => "return"
+        .Backspace => "backspace"
+        .Tab | .BackTab => "tab"
+        .Up => "up"
+        .Down => "down"
+        .Left => "left"
+        .Right => "right"
+        .Delete => "delete"
+        .Home => "home"
+        .End => "end"
+        .PageUp => "pageup"
+        .PageDown => "pagedown"
+        .Other => "unknown"
+    }
+    input.ShortcutEvent {
+        key_name,
+        sequence,
+        ctrl: key.ctrl,
+        meta: key.super_key,
+        super_key: key.super_key,
+        shift: key.shift,
+        alt: key.alt,
+    }
+}
+
+/// Append the character `c`; a code that is no Unicode scalar adds nothing.
+fn push_scalar(mut text: str, c: u32) {
+    if std.text.Char.check(c) is .Some(scalar) { text.push_char(scalar) }
+}
+
+/// `text` without its last character.
+fn without_last_char(text: str) -> str {
+    if text.is_empty() { return "" }
+    text[0..std.text.floor_char_boundary(text, text.len() - 1)].clone()
+}
+
+/// The open slash-command menu's items; empty when there is no menu.
+fn slash_menu_items(app: AppState) -> Vec<input.SlashCommandDefinition> {
+    match input.resolve_slash_command_menu(app.composer, true, app.is_streaming(), .None) {
+        .Some(menu) => menu.items.clone()
+        .None => []
+    }
+}
+
+/// Handle a single key press, mutating app state.
+pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
+    // Ctrl+C: arm-then-quit, or clear the composer first.
+    if key.ctrl && key.code == .Char(99) {
+        handle_ctrl_c(mut app)
+        return
+    }
+    app.quit_armed = false
+
+    // Overlays intercept input first.
+    match app.overlay {
+        .CommandPalette => return handle_command_palette(mut app, key)
+        .ModelPicker => return handle_model_picker(mut app, key)
+        .None => ()
+    }
+
+    // Resolve a global shortcut. Terminal uses Ctrl as its mod, so match with the
+    // `Other` platform regardless of the host OS.
+    let context = input.ShortcutContext {
+        terminal_focus: app.focus == .Terminal,
+        terminal_open: app.terminal_open,
+        model_picker_open: app.overlay == .ModelPicker,
+    }
+    if input.resolve_tui_shortcut_command(to_shortcut_event(key), app.keybindings, .Other, context) is .Some(command) {
+        app.run_command(command)
+        return
+    }
+
+    // Esc: close/blur back to the composer.
+    if key.code == .Esc {
+        app.focus = .Composer
+        return
+    }
+
+    // Tab cycles focus, except when the composer's slash-command menu is open:
+    // there Tab completes the selected command (handled in handle_composer).
+    if key.code == .Tab || key.code == .BackTab {
+        let slash_menu_open = app.focus == .Composer && !slash_menu_items(app).is_empty()
+        if !slash_menu_open {
+            cycle_focus(mut app, key.code == .BackTab)
+            return
+        }
+    }
+
+    match app.focus {
+        .Composer => handle_composer(mut app, key)
+        .Terminal => handle_terminal(mut app, key)
+        .Projects | .Threads => handle_sidebar(mut app, key)
+        .Timeline => handle_timeline(mut app, key)
+    }
+}
+
+/// Insert pasted text into the focused input. `tui` reports a paste as one event, where r1code
+/// saw separate key presses, so newlines are kept instead of submitting the draft.
+pub fn handle_paste(mut app: AppState, text: str) {
+    app.quit_armed = false
+    let one_line = plain(text).replace("\n", " ")
+    if app.overlay == .CommandPalette {
+        app.command_palette_query.push(one_line)
+        app.command_palette_index = 0
+    } else if app.overlay == .None && app.focus == .Composer {
+        app.composer.push(plain(text))
+        app.slash_menu_index = 0
+    } else if app.overlay == .None && app.focus == .Terminal {
+        app.terminal_input.push(one_line)
+    }
+}
+
+fn handle_ctrl_c(mut app: AppState) {
+    if app.quit_armed {
+        app.should_quit = true
+        return
+    }
+    let clears = input.should_clear_composer_on_ctrl_c(
+        .Some("c"), .Some(true), app.focus == .Composer, !app.composer.is_empty(),
+    )
+    if clears {
+        app.composer = ""
+        app.status = .Some("Cleared draft")
+        return
+    }
+    app.quit_armed = true
+    app.status = .Some("Press Ctrl+C again to quit")
+}
+
+fn cycle_focus(mut app: AppState, backward: bool) {
+    let order: Vec<FocusArea> = [.Projects, .Threads, .Timeline, .Composer]
+    if app.terminal_open { order.push(.Terminal) }
+    let count = order.len()
+    let focus = app.focus
+    let current = order.find_index { area => area == focus } ?? (count - 1)
+    app.focus = order[if backward { (current + count - 1) % count } else { (current + 1) % count }]
+}
+
+fn handle_command_palette(mut app: AppState, key: Key) needs { std.sys.Clock } {
+    match key.code {
+        .Esc => { app.overlay = .None }
+        .Up => { app.command_palette_index = sub_sat(app.command_palette_index, 1) }
+        .Down => {
+            let count = filtered_palette_for(app.command_palette_query).len()
+            if count > 0 { app.command_palette_index = std.num.min(app.command_palette_index + 1, count - 1) }
+        }
+        .Enter => {
+            let actions = filtered_palette_for(app.command_palette_query)
+            if app.command_palette_index < actions.len() {
+                app.overlay = .None
+                app.run_command(actions[app.command_palette_index].command)
+            }
+        }
+        .Backspace => {
+            app.command_palette_query = without_last_char(app.command_palette_query)
+            app.command_palette_index = 0
+        }
+        .Char(c) => {
+            push_scalar(mut app.command_palette_query, c)
+            app.command_palette_index = 0
+        }
+        _ => ()
+    }
+}
+
+fn handle_model_picker(mut app: AppState, key: Key) {
+    match key.code {
+        .Esc => { app.overlay = .None }
+        .Left => {
+            if app.model_picker_provider > 0 {
+                app.model_picker_provider = app.model_picker_provider - 1
+                app.model_picker_model = 0
+            }
+        }
+        .Right => {
+            if app.model_picker_provider + 1 < provider.provider_catalog().len() {
+                app.model_picker_provider = app.model_picker_provider + 1
+                app.model_picker_model = 0
+            }
+        }
+        .Up => { app.model_picker_model = sub_sat(app.model_picker_model, 1) }
+        .Down => {
+            let count = app.picker_model_count()
+            if count > 0 { app.model_picker_model = std.num.min(app.model_picker_model + 1, count - 1) }
+        }
+        .Char(c) => {
+            // `1` to `9` pick a model.
+            if c >= 49 && c <= 57 && (c - 49).to_u64() < app.picker_model_count() {
+                app.model_picker_model = (c - 49).to_u64()
+            }
+        }
+        .Enter => app.commit_model_picker()
+        _ => ()
+    }
+}
+
+fn handle_composer(mut app: AppState, key: Key) needs { std.sys.Clock } {
+    // When the slash menu is open, arrow/Tab/Enter drive it.
+    let items = slash_menu_items(app)
+    if !items.is_empty() {
+        match key.code {
+            .Up => {
+                app.slash_menu_index = sub_sat(app.slash_menu_index, 1)
+                return
+            }
+            .Down => {
+                app.slash_menu_index = std.num.min(app.slash_menu_index + 1, items.len() - 1)
+                return
+            }
+            .Tab | .Enter => {
+                if app.slash_menu_index < items.len() { app.composer = items[app.slash_menu_index].template.clone() }
+                if key.code == .Enter { app.slash_menu_index = 0 }
+                return
+            }
+            _ => ()
+        }
+    }
+
+    match key.code {
+        .Enter => {
+            if key.shift {
+                app.composer.push("\n")
+            } else {
+                app.submit_composer()
+                app.slash_menu_index = 0
+            }
+        }
+        .Backspace => { app.composer = without_last_char(app.composer) }
+        .Char(c) => {
+            push_scalar(mut app.composer, c)
+            app.slash_menu_index = 0
+        }
+        .Up => { app.focus = .Timeline }
+        _ => ()
+    }
+}
+
+fn handle_terminal(mut app: AppState, key: Key) {
+    match key.code {
+        .Enter => { app.status = .Some("$$ ${std.mem.take(mut app.terminal_input)}") }
+        .Backspace => { app.terminal_input = without_last_char(app.terminal_input) }
+        .Char(c) => push_scalar(mut app.terminal_input, c)
+        _ => ()
+    }
+}
+
+fn handle_sidebar(mut app: AppState, key: Key) {
+    match key.code {
+        .Up => app.step_thread(false)
+        .Down => app.step_thread(true)
+        .Left | .Right => app.toggle_selected_project()
+        .Enter => { app.focus = .Composer }
+        _ => ()
+    }
+}
+
+fn scroll_down(mut app: AppState, rows: u64) {
+    app.timeline_scroll = if app.timeline_scroll > SCROLL_BOTTOM - rows { SCROLL_BOTTOM } else { app.timeline_scroll + rows }
+}
+
+fn handle_timeline(mut app: AppState, key: Key) {
+    match key.code {
+        .Up | .Char(107) => { app.timeline_scroll = sub_sat(app.timeline_scroll, 1) }
+        .Down | .Char(106) => scroll_down(mut app, 1)
+        .PageUp => { app.timeline_scroll = sub_sat(app.timeline_scroll, 10) }
+        .PageDown => scroll_down(mut app, 10)
+        .Home => { app.timeline_scroll = 0 }
+        .End => { app.timeline_scroll = SCROLL_BOTTOM }
+        _ => ()
+    }
+}

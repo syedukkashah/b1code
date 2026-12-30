@@ -1,0 +1,146 @@
+namespace app
+
+/// No child process may start in these tests: every provider is the mock.
+layer NoProcess: backend.AgentProcess {
+    fn detect(bin: str) -> bool { false }
+    fn stream(command: std.sys.Command, on_line: |str| -> ()) -> backend.StreamResult {
+        .StartFailed { reason: "tests start no process" }
+    }
+}
+
+fn demo() -> AppState needs { std.sys.Clock } {
+    AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), "/work/demo")
+}
+
+test "demo data seeds a selected project and thread" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        assert app.selected_project.is_some()
+        assert app.selected_thread.is_some()
+        let projects = app.engine.model().projects
+        assert projects.len() == 2
+        assert projects[0].title == "demo"
+        assert projects[0].workspace_root == "/work/demo"
+    }
+}
+
+test "submitting streams a full assistant reply" {
+    provide { std.sys.Clock.Fixed, NoProcess, MockProvider } {
+        let app = demo()
+        app.composer = "add a feature flag"
+        app.submit_composer()
+        assert app.is_streaming()
+        assert app.composer.is_empty()
+        assert app.status == Option.Some("Codex is working… (offline demo)")
+
+        app.drain_turn()
+        assert !app.is_streaming()
+        assert app.status.is_none()
+
+        let .Some(thread) = app.active_thread() else { assert false; return }
+        assert thread.messages.len() == 2
+        assert thread.messages[0].role == .User
+        assert thread.messages[1].role == .Assistant
+        assert thread.messages[1].text == orchestration.compose_reply(.Codex, "add a feature flag")
+        assert thread.messages[1].text.contains("```rust")
+        assert !thread.is_running()
+        // The thread title was derived from the first prompt.
+        assert thread.title == "add a feature flag"
+    }
+}
+
+test "the pending turn carries the request and is taken once" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "  ship it  "
+        app.submit_composer()
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        assert turn.adapter == .Fallback { kind: .Codex }
+        assert turn.request.prompt == "ship it"
+        assert turn.request.cwd == "/work/demo"
+        assert app.take_pending().is_none()
+
+        // A second prompt waits for the first turn to end.
+        app.composer = "again"
+        app.submit_composer()
+        assert app.take_pending().is_none()
+        assert app.composer == "again"
+        assert app.status == Option.Some("A turn is already running")
+    }
+}
+
+test "a failed turn shows its reason and frees the composer" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "go"
+        app.submit_composer()
+        app.apply_provider_event(.Failed("boom"))
+        assert !app.is_streaming()
+        assert app.status == Option.Some("⚠ boom")
+        // Late events are ignored.
+        app.apply_provider_event(.AssistantDelta("late"))
+        let .Some(thread) = app.active_thread() else { assert false; return }
+        assert thread.messages.len() == 1
+    }
+}
+
+test "inline provider command switches draft" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "/provider claude"
+        app.submit_composer()
+        assert app.draft_provider == .ClaudeAgent
+        assert app.draft_model == "claude-fable-5"
+        // No turn was started.
+        assert !app.is_streaming()
+        let .Some(thread) = app.active_thread() else { assert false; return }
+        assert thread.messages.is_empty()
+    }
+}
+
+test "command palette and model picker toggle" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.run_command("commandPalette.toggle")
+        assert app.overlay == .CommandPalette
+        app.run_command("commandPalette.toggle")
+        assert app.overlay == .None
+
+        app.run_command("modelPicker.toggle")
+        assert app.overlay == .ModelPicker
+        app.model_picker_provider = 1 // Claude
+        app.model_picker_model = 0 // Claude Fable 5 (latest)
+        app.commit_model_picker()
+        assert app.draft_provider == .ClaudeAgent
+        assert app.draft_model == "claude-fable-5"
+        assert app.overlay == .None
+    }
+}
+
+test "terminal toggle moves focus" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.run_command("terminal.toggle")
+        assert app.terminal_open
+        assert app.focus == .Terminal
+        app.run_command("terminal.toggle")
+        assert !app.terminal_open
+        assert app.focus == .Composer
+    }
+}
+
+test "thread navigation wraps" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        let project_id = app.selected_project.clone() ?? ""
+        app.create_thread(project_id)
+        app.create_thread(project_id)
+        // 3 threads now. Jump and step.
+        app.jump_thread(0)
+        let first = app.selected_thread.clone()
+        app.step_thread(false) // wrap to last
+        assert app.selected_thread != first
+        app.step_thread(true) // back to first
+        assert app.selected_thread == first
+    }
+}

@@ -1,0 +1,29 @@
+// b1code: a Blood port of r1code's terminal UI.
+//
+// Run `b1code.exe` in a terminal for the interactive UI. Environment variables:
+// - `B1CODE_MOCK=1`: answer every turn from the offline mock, even when a CLI is installed.
+// - `B1CODE_HEADLESS=1`: stream one turn without a terminal and print the conversation
+//   (`B1CODE_PROMPT`, `B1CODE_PROVIDER` and `B1CODE_MODEL` adjust it).
+// - `B1CODE_DUMP=1`: print one rendered 120x40 frame of a mock conversation.
+namespace app
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
+        terminal.HostSys, terminal.TermWakeCtlSys, backend.SystemAgentProcess, MockProvider,
+    } {
+        if env_or("B1CODE_DUMP", "") == "1" {
+            return print_out(dump_frame(env_or("B1CODE_PROMPT", "summarize the orchestration engine"), 120, 40))
+        }
+        if env_or("B1CODE_HEADLESS", "") == "1" {
+            return print_out(run_headless(env_or("B1CODE_PROMPT", "Walk me through how the orchestration engine works")))
+        }
+        run_interactive()
+    }
+}
+
+/// Print `text`, returning the process exit code.
+fn print_out(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$text\n") catch { _ => return 1 }
+    0
+}

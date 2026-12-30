@@ -1,0 +1,528 @@
+// The application: state and update logic. Ported from r1code `src/app/mod.rs`.
+//
+// `AppState` owns the orchestration engine, the UI selection, drafts and overlays, and applies
+// streamed provider events. r1code kept the event receiver inside the state and spawned a thread
+// from `submit_composer`. Blood tasks are scoped and channels are linear, so here
+// `submit_composer` leaves a `PendingTurn` in the state. The event loop (`run.blood`) hands it to
+// a worker task, and `drain_turn` runs it in place.
+namespace app
+
+/// Scroll offset that means "stick to the bottom"; drawing clamps it.
+pub const SCROLL_BOTTOM: u64 = std.u64.MAX
+
+/// Which pane currently owns keyboard focus.
+@derive(Copy, Eq, Show)
+pub enum FocusArea { Projects, Threads, Composer, Timeline, Terminal }
+
+/// The active modal overlay, if any.
+@derive(Copy, Eq, Show)
+pub enum Overlay { None, CommandPalette, ModelPicker }
+
+/// A command-palette action.
+@derive(Eq, Show)
+pub struct PaletteAction { pub label: str, pub command: str }
+
+/// The list of command-palette actions.
+pub const PALETTE_ACTIONS: [PaletteAction; 7] = [
+    PaletteAction { label: "New thread", command: "chat.new" },
+    PaletteAction { label: "New thread (new env)", command: "chat.newLocal" },
+    PaletteAction { label: "Toggle terminal drawer", command: "terminal.toggle" },
+    PaletteAction { label: "Open model picker", command: "modelPicker.toggle" },
+    PaletteAction { label: "Next thread", command: "thread.next" },
+    PaletteAction { label: "Previous thread", command: "thread.previous" },
+    PaletteAction { label: "Quit b1code", command: "app.quit" },
+]
+
+/// Command-palette actions filtered by a case-insensitive substring query.
+pub fn filtered_palette_for(query: str) -> Vec<PaletteAction> {
+    let needle = query.lower()
+    let found: Vec<PaletteAction> = []
+    for action in PALETTE_ACTIONS {
+        if needle.is_empty() || action.label.lower().contains(needle) { found.push(action.clone()) }
+    }
+    found
+}
+
+/// A turn that has been recorded but not yet handed to its provider adapter.
+pub struct PendingTurn { pub adapter: backend.ProviderAdapter, pub request: backend.TurnRequest }
+
+/// A turn currently streaming from a provider adapter.
+struct ActiveTurn {
+    thread_id: str,
+    turn_id: str,
+    assistant_message_id: str,
+    assistant_started: bool,
+    provider: provider.ProviderKind,
+    runtime_mode: provider.RuntimeMode,
+}
+
+/// The full application state.
+pub struct AppState {
+    pub engine: orchestration.Engine,
+    pub palette: present.Palette,
+    pub keybindings: Vec<input.ResolvedKeybindingRule>,
+
+    pub selected_project: Option<str>,
+    pub selected_thread: Option<str>,
+    pub expanded_projects: std.BTreeSet<str>,
+    pub focus: FocusArea,
+    pub overlay: Overlay,
+
+    pub composer: str,
+    pub draft_provider: provider.ProviderKind,
+    pub draft_model: str,
+    pub draft_runtime: provider.RuntimeMode,
+    pub draft_interaction: provider.InteractionMode,
+
+    pub terminal_open: bool,
+    pub terminal_input: str,
+
+    pub status: Option<str>,
+    pub timeline_scroll: u64,
+    pub viewport_columns: u16,
+
+    pub command_palette_query: str,
+    pub command_palette_index: u64,
+    pub model_picker_provider: u64,
+    pub model_picker_model: u64,
+    pub slash_menu_index: u64,
+
+    pub quit_armed: bool,
+    pub should_quit: bool,
+
+    /// The turn the event loop must start next.
+    pub pending_turn: Option<PendingTurn>,
+    registry: backend.AdapterRegistry,
+    active_turn: Option<ActiveTurn>,
+}
+
+/// Create an empty app with default drafts and keybindings, backed by `registry`.
+pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
+    AppState {
+        engine: orchestration.Engine.new(),
+        palette: present.Palette.default_dark(),
+        keybindings: input.default_resolved_keybindings(),
+        selected_project: .None,
+        selected_thread: .None,
+        expanded_projects: std.BTreeSet.new(),
+        focus: .Composer,
+        overlay: .None,
+        composer: "",
+        draft_provider: .Codex,
+        draft_model: provider.catalog_entry(.Codex).default_model().slug,
+        draft_runtime: .FullAccess,
+        draft_interaction: .Default,
+        terminal_open: false,
+        terminal_input: "",
+        status: .None,
+        timeline_scroll: 0,
+        viewport_columns: 120,
+        command_palette_query: "",
+        command_palette_index: 0,
+        model_picker_provider: 0,
+        model_picker_model: 0,
+        slash_menu_index: 0,
+        quit_armed: false,
+        should_quit: false,
+        pending_turn: .None,
+        registry,
+        active_turn: .None,
+    }
+}
+
+/// An app with a demo thread in a project at `cwd`, plus an empty second project.
+pub fn AppState.with_demo_data(move registry: backend.AdapterRegistry, cwd: str) -> AppState needs { std.sys.Clock } {
+    let app = AppState.new(move registry)
+    let title = std.path.file_name_in(std.path.host_flavor(), cwd) catch { _ => "workspace" }
+    let project_id = app.create_project(title, cwd)
+    app.create_project("playground", "/tmp/playground")
+    if project_id is .Some(id) {
+        app.create_thread(id)
+        app.expanded_projects.insert(id.clone())
+    }
+    app.focus = .Composer
+    app
+}
+
+/// Wall-clock milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+}
+
+/// Dispatch a command, surfacing invariant errors in the status line.
+fn AppState.dispatch(mut app: AppState, command: orchestration.Command) -> Vec<orchestration.Event> needs { std.sys.Clock } {
+    let now = now_ms()
+    app.engine.dispatch(command, now) catch {
+        orchestration.InvariantError { message } => {
+            app.status = .Some("⚠ $message")
+            []
+        }
+    }
+}
+
+/// Create a project, returning its id.
+pub fn AppState.create_project(mut app: AppState, title: str, workspace_root: str) -> Option<str> needs { std.sys.Clock } {
+    let project_id = app.engine.mint_id("project")
+    let events = app.dispatch(.ProjectCreate {
+        project_id: project_id.clone(),
+        title: title.clone(),
+        workspace_root: workspace_root.clone(),
+    })
+    if events.is_empty() { return .None }
+    if app.selected_project.is_none() { app.selected_project = .Some(project_id.clone()) }
+    app.expanded_projects.insert(project_id.clone())
+    .Some(project_id)
+}
+
+/// Create a thread in a project, returning its id, and select it.
+pub fn AppState.create_thread(mut app: AppState, project_id: str) -> Option<str> needs { std.sys.Clock } {
+    let thread_id = app.engine.mint_id("thread")
+    let events = app.dispatch(.ThreadCreate {
+        thread_id: thread_id.clone(),
+        project_id: project_id.clone(),
+        title: present.DEFAULT_THREAD_TITLE.clone(),
+        provider: app.draft_provider,
+        model: app.draft_model.clone(),
+        runtime_mode: app.draft_runtime,
+        interaction_mode: app.draft_interaction,
+    })
+    if events.is_empty() { return .None }
+    app.selected_project = .Some(project_id.clone())
+    app.selected_thread = .Some(thread_id.clone())
+    app.expanded_projects.insert(project_id.clone())
+    app.focus = .Composer
+    .Some(thread_id)
+}
+
+/// The currently active thread, if any.
+pub fn AppState.active_thread(app: AppState) -> Option<view orchestration.Thread> {
+    if app.selected_thread is .Some(id) { app.engine.model().thread(id) } else { .None }
+}
+
+/// Whether a turn is currently streaming.
+pub fn AppState.is_streaming(app: AppState) -> bool { app.active_turn.is_some() }
+
+/// Whether the active draft provider is backed by a real CLI.
+pub fn AppState.provider_is_real(app: AppState) -> bool { app.registry.is_real(app.draft_provider) }
+
+/// The working directory for a thread's project.
+fn AppState.thread_cwd(app: AppState, thread_id: str) -> str {
+    let model = app.engine.model()
+    let .Some(thread) = model.thread(thread_id) else { return "." }
+    let .Some(project) = model.project(thread.project_id) else { return "." }
+    project.workspace_root.clone()
+}
+
+/// Ensure there is a thread to submit into, creating a project/thread when
+/// necessary. Returns the thread id.
+fn AppState.ensure_thread(mut app: AppState) -> Option<str> needs { std.sys.Clock } {
+    if app.active_thread() is .Some(thread) { return .Some(thread.id.clone()) }
+    let project_id = app.selected_project.clone() ?? ""
+    if app.engine.model().project(project_id).is_none() {
+        project_id = app.create_project("workspace", ".")?
+    }
+    app.create_thread(project_id)
+}
+
+/// Submit the composer: handle inline slash-commands, otherwise start a turn and
+/// queue it for its provider.
+pub fn AppState.submit_composer(mut app: AppState) needs { std.sys.Clock } {
+    let text = app.composer.trim()
+    if text.is_empty() { return }
+    if app.apply_inline_command(text) {
+        app.composer = ""
+        return
+    }
+    if app.is_streaming() {
+        app.status = .Some("A turn is already running")
+        return
+    }
+    let .Some(thread_id) = app.ensure_thread() else { return }
+
+    let kind = app.draft_provider
+    let user_msg_id = app.engine.mint_id("msg")
+
+    // Give the thread a title from its first prompt if it's still the default.
+    let untitled = match app.engine.model().thread(thread_id) {
+        .Some(thread) => thread.title == present.DEFAULT_THREAD_TITLE && thread.messages.is_empty()
+        .None => false
+    }
+    if untitled {
+        app.dispatch(.ThreadMetaUpdate {
+            thread_id: thread_id.clone(),
+            title: .Some(present.truncate_title(text, 50)),
+            model: .None,
+        })
+    }
+
+    let events = app.dispatch(.ThreadTurnStart {
+        thread_id: thread_id.clone(),
+        message_id: user_msg_id,
+        text: text.clone(),
+        provider: kind,
+        model: app.draft_model.clone(),
+        runtime_mode: app.draft_runtime,
+        interaction_mode: app.draft_interaction,
+    })
+    let started: Option<str> = .None
+    for event in events {
+        if event.payload is .ThreadTurnStartRequested { turn_id, .. } { started = .Some(turn_id.clone()) }
+    }
+    // No event: dispatch failed and already set the status.
+    let .Some(turn_id) = started else { return }
+
+    let assistant_message_id = app.engine.mint_id("msg")
+    app.pending_turn = .Some(PendingTurn {
+        adapter: app.registry.adapter(kind),
+        request: backend.TurnRequest {
+            prompt: text.clone(),
+            cwd: app.thread_cwd(thread_id),
+            model: app.draft_model.clone(),
+            runtime_mode: app.draft_runtime,
+            interaction_mode: app.draft_interaction,
+        },
+    })
+    app.active_turn = .Some(ActiveTurn {
+        thread_id,
+        turn_id,
+        assistant_message_id,
+        assistant_started: false,
+        provider: kind,
+        runtime_mode: app.draft_runtime,
+    })
+    app.composer = ""
+    app.timeline_scroll = SCROLL_BOTTOM
+    let suffix = if app.registry.is_real(kind) { "" } else { " (offline demo)" }
+    app.status = .Some("${kind.display_name()} is working…$suffix")
+}
+
+/// Take the turn waiting to be started, if any.
+pub fn AppState.take_pending(mut app: AppState) -> Option<PendingTurn> { std.mem.take(mut app.pending_turn) }
+
+/// Apply one streamed provider event to the active turn. Events that arrive with
+/// no active turn are ignored.
+pub fn AppState.apply_provider_event(mut app: AppState, event: backend.ProviderEvent) needs { std.sys.Clock } {
+    let .Some(active) = std.mem.take(mut app.active_turn) else { return }
+    match event {
+        .SessionReady { .. } => {
+            app.dispatch(.ThreadSessionSet {
+                thread_id: active.thread_id.clone(),
+                session: orchestration.Session {
+                    status: .Running,
+                    provider: active.provider,
+                    runtime_mode: active.runtime_mode,
+                    active_turn_id: .Some(active.turn_id.clone()),
+                    last_error: .None,
+                    updated_at: 0,
+                },
+            })
+        }
+        .Activity { tone, summary } => {
+            let activity_id = app.engine.mint_id("act")
+            app.dispatch(.ThreadActivityAppend {
+                thread_id: active.thread_id.clone(),
+                activity_id,
+                tone: tone.clone(),
+                summary: summary.clone(),
+                turn_id: .Some(active.turn_id.clone()),
+            })
+            app.timeline_scroll = SCROLL_BOTTOM
+        }
+        .AssistantDelta(delta) => {
+            app.dispatch(.ThreadMessageAssistantDelta {
+                thread_id: active.thread_id.clone(),
+                message_id: active.assistant_message_id.clone(),
+                turn_id: active.turn_id.clone(),
+                delta: delta.clone(),
+            })
+            active.assistant_started = true
+            app.timeline_scroll = SCROLL_BOTTOM
+        }
+        .Completed => {
+            app.finish_turn(active)
+            return
+        }
+        .Failed(message) => {
+            app.dispatch(.ThreadTurnError {
+                thread_id: active.thread_id.clone(),
+                turn_id: active.turn_id.clone(),
+                message: message.clone(),
+            })
+            app.status = .Some("⚠ $message")
+            return
+        }
+    }
+    app.active_turn = .Some(active)
+}
+
+fn AppState.finish_turn(mut app: AppState, active: ActiveTurn) needs { std.sys.Clock } {
+    if active.assistant_started {
+        app.dispatch(.ThreadMessageAssistantComplete {
+            thread_id: active.thread_id.clone(),
+            message_id: active.assistant_message_id.clone(),
+            turn_id: active.turn_id.clone(),
+        })
+    }
+    app.dispatch(.ThreadTurnComplete {
+        thread_id: active.thread_id.clone(),
+        turn_id: active.turn_id.clone(),
+    })
+    app.status = .None
+}
+
+/// Run the pending turn in place, applying every event before returning. Used by
+/// the headless runner and tests; with a real CLI it blocks on the subprocess.
+pub fn AppState.drain_turn(mut app: AppState) needs { std.sys.Clock, backend.AgentProcess, backend.FallbackProvider } {
+    let .Some(turn) = app.take_pending() else { return }
+    turn.adapter.run(turn.request) { event => app.apply_provider_event(event) }
+}
+
+/// Apply an inline composer command (`/plan`, `/default`, `/provider …`,
+/// `/runtime …`). Returns whether the input was consumed as a command.
+fn AppState.apply_inline_command(mut app: AppState, text: str) -> bool needs { std.sys.Clock } {
+    if input.parse_standalone_composer_mode_command(text) is .Some(mode) {
+        app.draft_interaction = match mode {
+            .Plan => .Plan
+            .Default => .Default
+        }
+        if app.selected_thread.clone() is .Some(thread_id) {
+            app.dispatch(.ThreadInteractionModeSet { thread_id: thread_id.clone(), interaction_mode: app.draft_interaction })
+        }
+        app.status = .Some("Interaction mode: ${app.draft_interaction.label()}")
+        return true
+    }
+    if text.starts_with("/provider ") {
+        if provider.ProviderKind.from_id(text[10..text.len()].clone()) is .Some(kind) {
+            app.select_provider(kind)
+            app.status = .Some("Provider: ${kind.display_name()}")
+            return true
+        }
+    }
+    if text.starts_with("/runtime ") {
+        if provider.RuntimeMode.from_label(text[9..text.len()].clone()) is .Some(mode) {
+            app.draft_runtime = mode
+            app.status = .Some("Runtime: ${mode.label()}")
+            return true
+        }
+    }
+    false
+}
+
+/// Select the draft provider and reset to its default model.
+pub fn AppState.select_provider(mut app: AppState, kind: provider.ProviderKind) {
+    app.draft_provider = kind
+    app.draft_model = provider.catalog_entry(kind).default_model().slug
+}
+
+/// The ids of the threads in the selected project.
+fn AppState.project_threads(app: AppState) -> Vec<str> {
+    let ids: Vec<str> = []
+    if app.selected_project is .Some(project_id) {
+        for thread in app.engine.model().threads_for_project(project_id) { ids.push(thread.id.clone()) }
+    }
+    ids
+}
+
+/// Move thread selection within the active project.
+pub fn AppState.step_thread(mut app: AppState, forward: bool) {
+    let threads = app.project_threads()
+    let count = threads.len()
+    if count == 0 { return }
+    let current: u64 = 0
+    if app.selected_thread is .Some(selected) { current = threads.find_index { id => id == selected } ?? 0 }
+    let next = if forward { (current + 1) % count } else { (current + count - 1) % count }
+    app.selected_thread = .Some(threads[next].clone())
+    app.timeline_scroll = SCROLL_BOTTOM
+}
+
+/// Jump to the Nth thread (0-based) in the active project.
+pub fn AppState.jump_thread(mut app: AppState, index: u64) {
+    let threads = app.project_threads()
+    if index >= threads.len() { return }
+    app.selected_thread = .Some(threads[index].clone())
+    app.timeline_scroll = SCROLL_BOTTOM
+}
+
+/// Toggle expansion of the selected project in the sidebar.
+pub fn AppState.toggle_selected_project(mut app: AppState) {
+    if app.selected_project.clone() is .Some(project_id) {
+        app.expanded_projects = present.resolve_project_expansion_on_row_press(app.expanded_projects, project_id, true)
+    }
+}
+
+/// Run a resolved keybinding/palette command.
+pub fn AppState.run_command(mut app: AppState, command: str) needs { std.sys.Clock } {
+    match command {
+        "terminal.toggle" => {
+            app.terminal_open = !app.terminal_open
+            app.focus = if app.terminal_open { .Terminal } else { .Composer }
+        }
+        "commandPalette.toggle" => app.toggle_command_palette()
+        "modelPicker.toggle" => app.toggle_model_picker()
+        "chat.new" | "chat.newLocal" => {
+            if app.selected_project.clone() is .Some(project_id) {
+                app.create_thread(project_id)
+            } else {
+                app.ensure_thread()
+            }
+            ()
+        }
+        "thread.next" => app.step_thread(true)
+        "thread.previous" => app.step_thread(false)
+        "diff.toggle" => { app.status = .Some("Diff view is not implemented in this build") }
+        "editor.openFavorite" => { app.status = .Some("No external editor configured") }
+        "app.quit" => { app.should_quit = true }
+        _ => {
+            if input.thread_jump_index_from_command(command) is .Some(index) { app.jump_thread(index) }
+            if input.model_picker_jump_index_from_command(command) is .Some(index) { app.model_picker_jump(index) }
+        }
+    }
+}
+
+fn AppState.toggle_command_palette(mut app: AppState) {
+    if app.overlay == .CommandPalette {
+        app.overlay = .None
+        return
+    }
+    app.command_palette_query = ""
+    app.command_palette_index = 0
+    app.overlay = .CommandPalette
+}
+
+fn AppState.toggle_model_picker(mut app: AppState) {
+    if app.overlay == .ModelPicker {
+        app.overlay = .None
+        return
+    }
+    // Position the picker on the current draft selection.
+    let kind = app.draft_provider
+    let slug = app.draft_model.clone()
+    let catalog = provider.provider_catalog()
+    app.model_picker_provider = catalog.find_index { entry => entry.kind == kind } ?? 0
+    app.model_picker_model = catalog[app.model_picker_provider].models.find_index { m => m.slug == slug } ?? 0
+    app.overlay = .ModelPicker
+}
+
+/// How many models the provider highlighted in the picker has.
+pub fn AppState.picker_model_count(app: AppState) -> u64 {
+    let catalog = provider.provider_catalog()
+    if app.model_picker_provider < catalog.len() { catalog[app.model_picker_provider].models.len() } else { 0 }
+}
+
+fn AppState.model_picker_jump(mut app: AppState, index: u64) {
+    if index >= app.picker_model_count() { return }
+    app.model_picker_model = index
+    app.draft_model = provider.provider_catalog()[app.model_picker_provider].models[index].slug.clone()
+}
+
+/// Commit the model-picker selection to the draft and close it.
+pub fn AppState.commit_model_picker(mut app: AppState) {
+    let catalog = provider.provider_catalog()
+    if app.model_picker_provider < catalog.len() {
+        app.select_provider(catalog[app.model_picker_provider].kind)
+        app.model_picker_jump(app.model_picker_model)
+    }
+    app.overlay = .None
+    app.status = .Some("${app.draft_provider.display_name()} · ${app.draft_model}")
+}

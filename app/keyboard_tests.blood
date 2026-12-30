@@ -1,0 +1,142 @@
+namespace app
+
+fn press(mut app: AppState, code: KeyCode) needs { std.sys.Clock } { handle_key(mut app, Key { code }) }
+
+fn press_ctrl(mut app: AppState, c: u32) needs { std.sys.Clock } { handle_key(mut app, Key { code: .Char(c), ctrl: true }) }
+
+fn type_text(mut app: AppState, text: str) needs { std.sys.Clock } {
+    for c: u32 in text.chars() { press(mut app, .Char(c)) }
+}
+
+test "typing into the composer appends characters" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        type_text(mut app, "hi")
+        assert app.composer == "hi"
+    }
+}
+
+test "backspace removes one whole character" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        type_text(mut app, "hé")
+        press(mut app, .Backspace)
+        assert app.composer == "h"
+        press(mut app, .Backspace)
+        press(mut app, .Backspace)
+        assert app.composer.is_empty()
+    }
+}
+
+test "enter submits the composer and shift+enter adds a line" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        type_text(mut app, "ship")
+        handle_key(mut app, Key { code: .Enter, shift: true })
+        type_text(mut app, "it")
+        assert app.composer == "ship\nit"
+        press(mut app, .Enter)
+        assert app.is_streaming()
+        assert app.composer.is_empty()
+    }
+}
+
+test "ctrl+c clears then arms then quits" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "draft"
+        // First Ctrl+C clears the non-empty draft.
+        press_ctrl(mut app, 'c')
+        assert app.composer.is_empty()
+        assert !app.quit_armed
+        // Next arms quit, then confirms.
+        press_ctrl(mut app, 'c')
+        assert app.quit_armed
+        press_ctrl(mut app, 'c')
+        assert app.should_quit
+    }
+}
+
+test "ctrl+k opens command palette" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        press_ctrl(mut app, 'k')
+        assert app.overlay == .CommandPalette
+        // Esc closes it.
+        press(mut app, .Esc)
+        assert app.overlay == .None
+    }
+}
+
+test "the command palette filters and runs an action" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        press_ctrl(mut app, 'k')
+        type_text(mut app, "QUIT")
+        press(mut app, .Enter)
+        assert app.overlay == .None
+        assert app.should_quit
+    }
+}
+
+test "ctrl+j toggles terminal" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        press_ctrl(mut app, 'j')
+        assert app.terminal_open
+    }
+}
+
+test "slash menu tab completes a command" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        type_text(mut app, "/cl")
+        press(mut app, .Tab)
+        assert app.composer == "/clone "
+    }
+}
+
+test "tab cycles focus both ways" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        press(mut app, .Tab)
+        assert app.focus == .Projects
+        press(mut app, .BackTab)
+        assert app.focus == .Composer
+    }
+}
+
+test "timeline keys scroll without overflow" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.focus = .Timeline
+        press(mut app, .End)
+        press(mut app, .PageDown)
+        assert app.timeline_scroll == SCROLL_BOTTOM
+        press(mut app, .Home)
+        press(mut app, .Up)
+        assert app.timeline_scroll == 0
+        press(mut app, .Char('j'))
+        assert app.timeline_scroll == 1
+    }
+}
+
+test "terminal events become keys" {
+    let press_kind = terminal.KEY_PRESS
+    assert key_from_event(.Key { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT, kind: press_kind })
+        == Option.Some(Key { code: .BackTab, shift: true })
+    assert key_from_event(.Key { code: 'm', mods: terminal.MOD_CTRL | terminal.MOD_SHIFT, kind: press_kind })
+        == Option.Some(Key { code: .Char('m'), ctrl: true, shift: true })
+    assert key_from_event(.Key { code: terminal.KEY_F1, mods: 0, kind: press_kind }) == Option.Some(Key { code: .Other })
+    assert key_from_event(.Key { code: 'a', mods: 0, kind: terminal.KEY_RELEASE }).is_none()
+    assert key_from_event(.Focus { gained: true }).is_none()
+}
+
+test "a paste keeps newlines and drops escape sequences" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        handle_paste(mut app, "one\n\u{1b}[31mtwo")
+        assert app.composer == "one\ntwo"
+        assert !app.is_streaming()
+    }
+}

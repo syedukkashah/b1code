@@ -1,0 +1,18 @@
+/// The terminal UI: application state, rendering, keyboard routing and the event loop.
+Package {
+    name: "app"
+    entry: "app.main"
+    // `main` provides the C-backed terminal services.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "provider" },
+        Dep { name: "orchestration" },
+        Dep { name: "backend" },
+        Dep { name: "input" },
+        Dep { name: "present" },
+        Dep { name: "ui.tokens", source: .Blood },
+        // The host services and key events that `tui.run` takes. No authority beyond `tui`'s own.
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+    ]
+}

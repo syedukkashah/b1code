@@ -1,0 +1,148 @@
+// Renderer smoke tests: drive the real draw path into memory across a range of states and
+// terminal sizes. Ported from r1code `tests/render_smoke.rs`, with checks of the drawn text.
+namespace app
+
+/// Draw a frame and check that no row overflows the screen.
+fn render(mut app: AppState, cols: u16, rows: u16) -> str needs { std.sys.Clock } {
+    let text = render_text(mut app, cols, rows)
+    for row in text.lines() { assert cells(row) <= cols.to_u64() }
+    text
+}
+
+test "renders default state at several sizes" {
+    provide { std.sys.Clock.Fixed } {
+        let sizes: Vec<(u16, u16)> = [(120, 40), (80, 24), (60, 20), (40, 15), (200, 60)]
+        for size in sizes {
+            let app = demo()
+            let text = render(mut app, size.0, size.1)
+            assert text.contains("Ask anything to get started.")
+            assert text.contains("Ask anything or @tag")
+        }
+        let app = demo()
+        let wide = render(mut app, 120, 40)
+        assert wide.contains("B1 Code  ALPHA")
+        assert wide.contains("New thread")
+        assert !render(mut app, 60, 20).contains("B1 Code")
+    }
+}
+
+test "renders tiny sizes without trapping" {
+    provide { std.sys.Clock.Fixed } {
+        let sizes: Vec<(u16, u16)> = [(1, 1), (2, 2), (5, 3), (10, 6), (120, 4)]
+        for size in sizes {
+            let app = demo()
+            app.composer = "/"
+            app.run_command("terminal.toggle")
+            render(mut app, size.0, size.1)
+            app.run_command("commandPalette.toggle")
+            render(mut app, size.0, size.1)
+            app.run_command("modelPicker.toggle")
+            render(mut app, size.0, size.1)
+        }
+    }
+}
+
+test "renders mid stream conversation" {
+    provide { std.sys.Clock.Fixed, NoProcess, MockProvider } {
+        let app = demo()
+        app.composer = "explain the projector"
+        app.submit_composer()
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        let events: Vec<backend.ProviderEvent> = []
+        turn.adapter.run(turn.request) { event => events.push(event.clone()) }
+
+        // Apply a few events so a partial assistant message is on screen.
+        for i in 0..6 { app.apply_provider_event(events[i]) }
+        let partial = render(mut app, 120, 40)
+        assert partial.contains("explain the projector")
+        assert partial.contains("Codex  ▌")
+        assert partial.contains("■")
+        assert partial.contains("working")
+
+        // And after the full turn drains.
+        for i in 6..events.len() { app.apply_provider_event(events[i]) }
+        let done = render(mut app, 120, 40)
+        assert !done.contains("▌")
+        assert done.contains("↑")
+        assert done.contains("Let me know if you'd like me to keep going.")
+    }
+}
+
+test "renders overlays and terminal drawer" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+
+        app.run_command("commandPalette.toggle")
+        assert app.overlay == .CommandPalette
+        let palette = render(mut app, 120, 40)
+        assert palette.contains("╭ Command Palette ─")
+        assert palette.contains("Toggle terminal drawer")
+
+        app.run_command("commandPalette.toggle")
+        app.run_command("modelPicker.toggle")
+        assert app.overlay == .ModelPicker
+        assert render(mut app, 120, 40).contains("❯ GPT-5.4")
+        render(mut app, 50, 18) // narrow
+
+        app.overlay = .None
+        app.run_command("terminal.toggle")
+        assert render(mut app, 120, 40).contains("b1code terminal drawer")
+    }
+}
+
+test "renders slash menu in composer" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "/"
+        assert render(mut app, 120, 40).contains("Show available composer commands")
+        app.composer = "/pro"
+        assert render(mut app, 100, 30).contains("/provider")
+    }
+}
+
+test "the end of a wrapped reply stays in view" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "go"
+        app.submit_composer()
+        app.apply_provider_event(.AssistantDelta("${std.text.repeat("word ", 600)}LAST"))
+        assert render(mut app, 80, 24).contains("LAST")
+        app.timeline_scroll = 0
+        assert !render(mut app, 80, 24).contains("LAST")
+    }
+}
+
+test "control sequences in a reply are not drawn" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "go"
+        app.submit_composer()
+        app.apply_provider_event(.AssistantDelta("a\u{1b}[2Jb"))
+        assert render(mut app, 80, 24).contains("ab")
+    }
+}
+
+test "lines fit by cells, not characters" {
+    let bg = ui.tokens.PackedColor.default()
+    assert take_cells("日本語", 5) == "日本"
+    let line = fit_line(line_of(span("日本語", bg)), 5, bg)
+    let text = ""
+    for s in line.spans { text.push(s.text) }
+    assert cells(text) == 5
+}
+
+test "wrapping keeps indentation and splits long words" {
+    assert wrap_cells("  let x = 1", 80) == ["  let x = 1"]
+    assert wrap_cells("one two three", 7) == ["one two", "three"]
+    assert wrap_cells("abcdefgh", 3) == ["abc", "def", "gh"]
+    assert wrap_cells("", 5) == [""]
+}
+
+test "relative times" {
+    assert relative_time(0, 99) == ""
+    assert relative_time(1000, 2000) == "now"
+    assert relative_time(1000, 31_000) == "30s"
+    assert relative_time(1000, 121_000) == "2m"
+    assert relative_time(1000, 7_201_000) == "2h"
+    assert relative_time(1000, 172_801_000) == "2d"
+}

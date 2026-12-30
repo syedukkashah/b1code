@@ -1,0 +1,147 @@
+// The terminal event loop, plus headless runners for verification without a terminal.
+// Ported from r1code `src/app/run.rs` and `examples/dump.rs`.
+namespace app
+
+/// How often the loop wakes to apply streamed events, as in r1code.
+const TICK_MS: u64 = 80
+
+/// The adapters to use. `B1CODE_MOCK=1` never looks for a CLI, so no turn can reach a real provider.
+fn registry_from_env() -> backend.AdapterRegistry needs { std.sys.Env, backend.AgentProcess } {
+    if env_or("B1CODE_MOCK", "") == "1" { backend.AdapterRegistry.all_fallback() } else { backend.AdapterRegistry.production() }
+}
+
+/// An environment variable, or `fallback` when it is not set.
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.os.env(name) catch { _ => fallback.clone() }
+}
+
+fn demo_app(move registry: backend.AdapterRegistry) -> AppState needs { std.sys.Clock, std.sys.Fs } {
+    let cwd = std.path.resolve(".") catch { _ => "." }
+    AppState.with_demo_data(move registry, cwd)
+}
+
+/// Runs queued turns one at a time until `turns` closes, streaming their events into `events`.
+fn run_turns(
+    turns: std.sync.Channel<PendingTurn>,
+    events: std.sync.Channel<backend.ProviderEvent>,
+) needs { backend.AgentProcess, backend.FallbackProvider } {
+    let sink = events.sink()
+    loop {
+        let turn = turns.recv() catch { _ => break }
+        turn.adapter.start(turn.request, sink)
+    }
+    std.sync.Sink.release(move sink)
+}
+
+/// Run the interactive TUI. Returns the process exit code.
+///
+/// The turns run on a worker task and their events come back through a channel that `tui.run`
+/// drains, so the UI keeps drawing and taking keys during a turn. Quitting cancels a running turn.
+pub fn run_interactive() -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.FallbackProvider,
+} {
+    let app = demo_app(registry_from_env())
+    // r1code did not capture the mouse, which leaves text selection to the terminal.
+    let config = tui.RunConfig { title: "b1code", mouse: false, tick_ms: TICK_MS }
+    let rt = tui.Runtime.new<backend.ProviderEvent>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let events = std.sync.Channel.new<backend.ProviderEvent>(0)
+    defer std.sync.Channel.release(move events)
+    let turns = std.sync.Channel.new<PendingTurn>(0)
+    defer std.sync.Channel.release(move turns)
+
+    let status = scope {
+        let worker = fork { run_turns(turns, events) }
+        let status = tui.run(
+            mut rt, mut app, config, wake, events,
+            { mut app, mut v => draw(mut app, mut v) },
+            { mut app, move event =>
+                app.apply_provider_event(event)
+                .Redraw
+            },
+            { mut app, event, bytes => on_terminal_event(mut app, event, bytes, turns) },
+        )
+        std.sync.Channel.close(turns)
+        std.sync.Channel.close(events)
+        std.tasks.Task.cancel(move worker)
+        status
+    }
+    if status == 0 { return 0 }
+    std.sys.Stdio.eprintln("b1code: the terminal could not be opened or was lost (code $status)")
+    1
+}
+
+fn on_terminal_event(
+    mut app: AppState,
+    event: terminal.Event,
+    bytes: [u8],
+    turns: std.sync.Channel<PendingTurn>,
+) -> tui.Action needs { std.sys.Clock } {
+    if key_from_event(event) is .Some(key) {
+        handle_key(mut app, key)
+    } else if event is .Paste { span } {
+        let from = span.off.to_u64()
+        handle_paste(mut app, std.text.from_utf8_lossy(bytes[from..from + span.len.to_u64()]))
+    } else {
+        return .None
+    }
+    if app.take_pending() is .Some(turn) {
+        // The channel is unbounded and closes only after the loop ends.
+        let _ = turns.try_send(PendingTurn { adapter: turn.adapter, request: turn.request.clone() })
+    }
+    if app.should_quit { .Quit } else { .Redraw }
+}
+
+/// Run a scripted, non-interactive smoke: seed demo data, send a prompt, drain the reply and
+/// return the resulting conversation. `B1CODE_PROVIDER` and `B1CODE_MODEL` pick the draft.
+pub fn run_headless(prompt: str) -> str needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, backend.AgentProcess, backend.FallbackProvider,
+} {
+    let app = demo_app(registry_from_env())
+    if provider.ProviderKind.from_id(env_or("B1CODE_PROVIDER", "")) is .Some(kind) { app.select_provider(kind) }
+    let model = env_or("B1CODE_MODEL", "")
+    if !model.is_empty() { app.draft_model = model }
+
+    let out = "provider: ${app.draft_provider.display_name()} (real CLI: ${app.provider_is_real()})\n"
+    app.composer = prompt.clone()
+    app.submit_composer()
+    app.drain_turn()
+
+    out.push("=== b1code headless smoke ===\n")
+    let read_model = app.engine.model()
+    out.push("projects: ${read_model.projects.len()}  threads: ${read_model.threads.len()}\n")
+    if app.active_thread() is .Some(thread) {
+        out.push("thread: ${thread.title} (${thread.provider.display_name()} · ${thread.model})\n---\n")
+        for message in thread.messages {
+            let who = match message.role {
+                .User => "you"
+                .Assistant => "assistant"
+                .System => "system"
+            }
+            out.push("[$who]\n${message.text}\n\n")
+        }
+        out.push("turn complete: ${!thread.is_running()}  streaming: ${app.is_streaming()}\n")
+    }
+    out
+}
+
+/// Draw one frame of a finished demo conversation in memory and return it as text. Always uses
+/// the offline mock.
+pub fn dump_frame(prompt: str, cols: u16, rows: u16) -> str needs {
+    std.sys.Clock, std.sys.Fs, backend.AgentProcess, backend.FallbackProvider,
+} {
+    let app = demo_app(backend.AdapterRegistry.all_fallback())
+    app.composer = prompt.clone()
+    app.submit_composer()
+    app.drain_turn()
+    render_text(mut app, cols, rows)
+}
+
+/// The current frame as text, one line per row.
+pub fn render_text(mut app: AppState, cols: u16, rows: u16) -> str needs { std.sys.Clock } {
+    let screen = tui.TestApp.new<backend.ProviderEvent>(cols, rows)
+    screen.draw { mut v => draw(mut app, mut v) }
+    screen.text()
+}

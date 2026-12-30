@@ -1,0 +1,143 @@
+// Styled lines: what r1code got from ratatui's `Line`, `Span`, `Block` and `Paragraph`.
+//
+// Every line is padded or cut to an exact cell width before it is drawn, so `tui` only stacks
+// finished rows. Widths are terminal cells, not characters.
+namespace app
+
+/// A run of text in one style. A default `bg` takes the background of its line.
+pub struct Span {
+    pub text: str,
+    pub fg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub bg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub bold: bool = false,
+}
+
+/// One row of spans.
+pub struct Line { pub spans: Vec<Span>, pub right: bool = false }
+
+/// Text from a user, a model or a file: escape sequences and control characters are removed.
+pub fn plain(text: str) -> str { terminal.sanitize(text) }
+
+fn span(text: str, fg: ui.tokens.PackedColor) -> Span { Span { text: text.clone(), fg } }
+
+fn line_of(move only: Span) -> Line { Line { spans: [move only] } }
+
+fn blank_line() -> Line { Line { spans: [] } }
+
+fn cells(text: str) -> u64 { std.text.str_width(text) }
+
+fn sub_sat(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// The longest prefix of `text` that fits in `width` cells, cut between characters.
+fn take_cells(text: str, width: u64) -> str {
+    if cells(text) <= width { return text.clone() }
+    let kept = ""
+    for c in text.chars() {
+        let next = kept.clone()
+        next.push_char(c)
+        if cells(next) > width { break }
+        kept = next
+    }
+    kept
+}
+
+/// `line` cut or padded to exactly `width` cells over `bg`.
+fn fit_line(line: Line, width: u64, bg: ui.tokens.PackedColor) -> Line {
+    let spans: Vec<Span> = []
+    let used: u64 = 0
+    for s in line.spans {
+        if used >= width { break }
+        let text = take_cells(s.text, width - used)
+        used = used + cells(text)
+        if text.is_empty() { continue }
+        spans.push(Span { text, fg: s.fg, bg: if s.bg.is_default() { bg } else { s.bg }, bold: s.bold })
+    }
+    if used < width {
+        let pad = Span { text: std.text.repeat(" ", width - used), bg }
+        if line.right { spans.insert(0, move pad) catch { _ => () } } else { spans.push(move pad) }
+    }
+    Line { spans }
+}
+
+/// `lines` as a block of exactly `width` by `height` cells; extra lines are cut.
+fn fit_block(lines: Vec<Line>, width: u64, height: u64, bg: ui.tokens.PackedColor) -> Vec<Line> {
+    let block: Vec<Line> = []
+    for i in 0..height {
+        block.push(if i < lines.len() { fit_line(lines[i], width, bg) } else { fit_line(blank_line(), width, bg) })
+    }
+    block
+}
+
+/// A rounded box of `width` by `height` cells around `body`, with an optional title.
+fn boxed(
+    title: Option<Span>,
+    body: Vec<Line>,
+    width: u64,
+    height: u64,
+    border: ui.tokens.PackedColor,
+    bg: ui.tokens.PackedColor,
+) -> Vec<Line> {
+    if width < 2 || height < 2 { return fit_block([], width, height, bg) }
+    let inner = width - 2
+    let block: Vec<Line> = []
+
+    let top: Vec<Span> = [span("╭", border)]
+    let used: u64 = 0
+    if title is .Some(t) {
+        let text = take_cells(t.text, inner)
+        used = cells(text)
+        top.push(span(text, t.fg))
+    }
+    top.push(span(std.text.repeat("─", inner - used), border))
+    top.push(span("╮", border))
+    block.push(fit_line(Line { spans: top }, width, bg))
+
+    for row in fit_block(body, inner, height - 2, bg) {
+        let spans: Vec<Span> = [span("│", border)]
+        for s in row.spans { spans.push(s.clone()) }
+        spans.push(span("│", border))
+        block.push(fit_line(Line { spans }, width, bg))
+    }
+
+    let bottom = "╰${std.text.repeat("─", inner)}╯"
+    block.push(fit_line(line_of(span(bottom, border)), width, bg))
+    block
+}
+
+/// Word-wrap one paragraph to `width` cells, keeping its leading spaces. A word wider than a
+/// whole row is split.
+fn wrap_cells(text: str, width: u64) -> Vec<str> {
+    let limit = if width == 0 { 1 } else { width }
+    let rows: Vec<str> = []
+    let row = ""
+    let first = true
+    for word in text.split(" ") {
+        let joined = if first { word.clone() } else { "$row $word" }
+        first = false
+        if cells(joined) <= limit {
+            row = joined
+            continue
+        }
+        if !row.trim().is_empty() { rows.push(row) }
+        row = word.clone()
+        while cells(row) > limit {
+            let head = take_cells(row, limit)
+            // A character wider than the row still has to make progress.
+            if head.is_empty() { break }
+            let rest = row[head.len()..row.len()].clone()
+            rows.push(head)
+            row = rest
+        }
+    }
+    rows.push(row)
+    rows
+}
+
+/// Draw finished lines, one row each.
+fn draw_lines(mut v: tui.View<backend.ProviderEvent>, lines: Vec<Line>, width: u16) {
+    for line in lines {
+        v.rich(.{ width: tui.Sizing.fixed(width), height: tui.Sizing.fixed(1) }) { mut v =>
+            for s in line.spans { v.span(s.text, .{ foreground: s.fg, background: s.bg, bold: s.bold }) }
+        }
+    }
+}
