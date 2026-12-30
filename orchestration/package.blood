@@ -1,0 +1,4 @@
+Package {
+    name: "orchestration"
+    deps: [Dep { name: "provider" }]
+}

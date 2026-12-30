@@ -1,0 +1,3 @@
+Workspace {
+    members: ["provider", "orchestration", "backend", "input", "present"]
+}

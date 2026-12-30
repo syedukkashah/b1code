@@ -1,0 +1,173 @@
+// The provider catalog and provider-option-selection logic.
+// Ported from r1code `src/provider.rs`.
+namespace provider
+
+/// A coding-agent provider kind.
+@derive(Copy, Eq, Show)
+pub enum ProviderKind { Codex, ClaudeAgent, Cursor, OpenCode }
+
+/// The stable string id used in config and on the wire.
+pub fn ProviderKind.id(k: ProviderKind) -> str {
+    match k {
+        .Codex => "codex"
+        .ClaudeAgent => "claudeAgent"
+        .Cursor => "cursor"
+        .OpenCode => "opencode"
+    }
+}
+
+pub fn ProviderKind.display_name(k: ProviderKind) -> str {
+    match k {
+        .Codex => "Codex"
+        .ClaudeAgent => "Claude"
+        .Cursor => "Cursor"
+        .OpenCode => "OpenCode"
+    }
+}
+
+/// Parse a provider id from a slash-command argument or config value.
+pub fn ProviderKind.from_id(value: str) -> Option<ProviderKind> {
+    match value.trim().lower() {
+        "codex" => .Some(.Codex)
+        "claude" | "claudeagent" | "claude-agent" => .Some(.ClaudeAgent)
+        "cursor" => .Some(.Cursor)
+        "opencode" => .Some(.OpenCode)
+        _ => .None
+    }
+}
+
+/// The runtime/sandbox mode for a turn.
+@derive(Copy, Eq, Show)
+pub enum RuntimeMode { ApprovalRequired, FullAccess }
+
+pub fn RuntimeMode.label(m: RuntimeMode) -> str {
+    match m {
+        .ApprovalRequired => "approval-required"
+        .FullAccess => "full-access"
+    }
+}
+
+pub fn RuntimeMode.from_label(value: str) -> Option<RuntimeMode> {
+    match value.trim().lower() {
+        "approval-required" | "approval" => .Some(.ApprovalRequired)
+        "full-access" | "full" => .Some(.FullAccess)
+        _ => .None
+    }
+}
+
+/// The interaction mode (chat vs. plan).
+@derive(Copy, Eq, Show)
+pub enum InteractionMode { Default, Plan }
+
+pub fn InteractionMode.label(m: InteractionMode) -> str {
+    match m {
+        .Default => "default"
+        .Plan => "plan"
+    }
+}
+
+/// A model exposed by a provider.
+@derive(Eq, Show)
+pub struct ProviderModel { pub slug: str, pub name: str }
+
+/// A provider entry in the catalog.
+@derive(Show)
+pub struct ProviderCatalogEntry { pub kind: ProviderKind, pub models: Vec<ProviderModel> }
+
+/// The default (first) model for this provider.
+pub fn ProviderCatalogEntry.default_model(e: ProviderCatalogEntry) -> ProviderModel {
+    e.models[0].clone()
+}
+
+fn model(slug: str, name: str) -> ProviderModel {
+    ProviderModel { slug: slug.clone(), name: name.clone() }
+}
+
+/// Look up the catalog entry for a provider kind.
+pub fn catalog_entry(kind: ProviderKind) -> ProviderCatalogEntry {
+    let models: Vec<ProviderModel> = match kind {
+        .Codex => [
+            model("gpt-5.4", "GPT-5.4"),
+            model("gpt-5.4-mini", "GPT-5.4 mini"),
+            model("gpt-5.3-codex", "GPT-5.3 Codex"),
+            model("gpt-5.3-codex-spark", "GPT-5.3 Codex Spark"),
+            model("gpt-5.2-codex", "GPT-5.2 Codex"),
+            model("gpt-5.2", "GPT-5.2"),
+        ]
+        .ClaudeAgent => [
+            model("claude-fable-5", "Claude Fable 5"),
+            model("claude-opus-4-8", "Claude Opus 4.8"),
+            model("claude-opus-4-7", "Claude Opus 4.7"),
+            model("claude-opus-4-6", "Claude Opus 4.6"),
+            model("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            model("claude-haiku-4-5", "Claude Haiku 4.5"),
+        ]
+        .Cursor => [model("cursor-fast", "Cursor Fast"), model("cursor-max", "Cursor Max")]
+        .OpenCode => [model("opencode-default", "OpenCode Default")]
+    }
+    ProviderCatalogEntry { kind, models }
+}
+
+/// The built-in provider catalog.
+pub fn provider_catalog() -> Vec<ProviderCatalogEntry> {
+    [catalog_entry(.Codex), catalog_entry(.ClaudeAgent), catalog_entry(.Cursor), catalog_entry(.OpenCode)]
+}
+
+/// A provider-option value: a string choice or a boolean toggle.
+@derive(Eq, Show)
+pub enum ProviderOptionValue { Str(str), Bool(bool) }
+
+/// A single provider-option selection (`id` + chosen value).
+@derive(Eq, Show)
+pub struct ProviderOptionSelection { pub id: str, pub value: ProviderOptionValue }
+
+fn upsert(mut list: Vec<ProviderOptionSelection>, move next: ProviderOptionSelection) {
+    for existing in mut list {
+        if existing.id == next.id {
+            existing.value = next.value.clone()
+            return
+        }
+    }
+    list.push(next)
+}
+
+/// Merge two selection lists, preserving base insertion order and letting the
+/// override list win on conflicting ids. Returns `.None` when empty.
+pub fn merge_provider_option_selections(
+    base: Vec<ProviderOptionSelection>,
+    overrides: Vec<ProviderOptionSelection>,
+) -> Option<Vec<ProviderOptionSelection>> {
+    let result = base.clone()
+    for selection in overrides {
+        upsert(mut result, selection.clone())
+    }
+    if result.len() == 0 { .None } else { .Some(result) }
+}
+
+/// Set a single selection, preserving the order of existing selections.
+pub fn set_provider_option_selection(
+    selections: Vec<ProviderOptionSelection>,
+    move next: ProviderOptionSelection,
+) -> Vec<ProviderOptionSelection> {
+    let result = selections.clone()
+    upsert(mut result, next)
+    result
+}
+
+/// Keep only selections whose id appears in `descriptor_ids`. Returns `.None`
+/// when the filtered result is empty.
+pub fn filter_provider_option_selections_for_descriptors(
+    selections: Vec<ProviderOptionSelection>,
+    descriptor_ids: Vec<str>,
+) -> Option<Vec<ProviderOptionSelection>> {
+    let filtered: Vec<ProviderOptionSelection> = []
+    for s in selections {
+        for id in descriptor_ids {
+            if id == s.id {
+                filtered.push(s.clone())
+                break
+            }
+        }
+    }
+    if filtered.len() == 0 { .None } else { .Some(filtered) }
+}

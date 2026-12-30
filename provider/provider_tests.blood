@@ -1,0 +1,50 @@
+namespace provider
+
+fn sel(id: str, move value: ProviderOptionValue) -> ProviderOptionSelection {
+    ProviderOptionSelection { id: id.clone(), value }
+}
+
+fn text(v: str) -> ProviderOptionValue { .Str(v.clone()) }
+
+test "catalog has all providers with models" {
+    let catalog = provider_catalog()
+    assert catalog.len() == 4
+    for entry in catalog { assert entry.models.len() > 0 }
+    assert catalog_entry(.Codex).default_model().slug == "gpt-5.4"
+    assert catalog_entry(.ClaudeAgent).default_model().slug == "claude-fable-5"
+}
+
+test "parses provider and runtime ids" {
+    assert ProviderKind.from_id("claude") == Option.Some(ProviderKind.ClaudeAgent)
+    assert ProviderKind.from_id("Codex") == Option.Some(ProviderKind.Codex)
+    assert ProviderKind.from_id("nope") == .None
+    assert RuntimeMode.from_label("full-access") == Option.Some(RuntimeMode.FullAccess)
+}
+
+test "merge preserves order and overrides values" {
+    let base: Vec<ProviderOptionSelection> = [sel("effort", text("high")), sel("fastMode", .Bool(true))]
+    let overrides: Vec<ProviderOptionSelection> = [sel("effort", text("low")), sel("thinking", .Bool(true))]
+    let merged = merge_provider_option_selections(base, overrides) ?? []
+    assert merged[0] == sel("effort", text("low"))
+    assert merged[1] == sel("fastMode", .Bool(true))
+    assert merged[2] == sel("thinking", .Bool(true))
+}
+
+test "merge of empties is none" {
+    assert merge_provider_option_selections([], []) == .None
+}
+
+test "set selection updates in place" {
+    let selections: Vec<ProviderOptionSelection> = [sel("effort", text("high"))]
+    let next = set_provider_option_selection(selections, sel("effort", text("max")))
+    assert next == [sel("effort", text("max"))]
+}
+
+test "filter keeps only known descriptors" {
+    let selections: Vec<ProviderOptionSelection> = [sel("effort", text("high")), sel("ghost", .Bool(true))]
+    let wanted: Vec<str> = ["effort"]
+    let missing: Vec<str> = ["none"]
+    let filtered = filter_provider_option_selections_for_descriptors(selections, wanted) ?? []
+    assert filtered == [sel("effort", text("high"))]
+    assert filter_provider_option_selections_for_descriptors(selections, missing) == .None
+}
