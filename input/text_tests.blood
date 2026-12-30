@@ -1,0 +1,8 @@
+namespace input
+
+// Not in r1code: covers the Unicode trimming that Blood's `str.trim()` does not do.
+test "trims unicode whitespace" {
+    assert trim_unicode("\u{a0} a b\u{3000}\n") == "a b"
+    assert trim_unicode(" \t ") == ""
+    assert trim_start_unicode("\u{a0}a ") == "a "
+}

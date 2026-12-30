@@ -1,0 +1,405 @@
+// The keybinding system: shortcut and `when` parsing, the default bindings and the matcher.
+// Ported from r1code `src/keybindings.rs`.
+namespace input
+
+pub const MAX_WHEN_EXPRESSION_DEPTH: u64 = 64
+
+pub const THREAD_JUMP_KEYBINDING_COMMANDS: [str; 9] = [
+    "thread.jump.1",
+    "thread.jump.2",
+    "thread.jump.3",
+    "thread.jump.4",
+    "thread.jump.5",
+    "thread.jump.6",
+    "thread.jump.7",
+    "thread.jump.8",
+    "thread.jump.9",
+]
+
+pub const MODEL_PICKER_JUMP_KEYBINDING_COMMANDS: [str; 9] = [
+    "modelPicker.jump.1",
+    "modelPicker.jump.2",
+    "modelPicker.jump.3",
+    "modelPicker.jump.4",
+    "modelPicker.jump.5",
+    "modelPicker.jump.6",
+    "modelPicker.jump.7",
+    "modelPicker.jump.8",
+    "modelPicker.jump.9",
+]
+
+/// A parsed keyboard shortcut: a base key plus modifier flags.
+@derive(Eq, Show)
+pub struct KeybindingShortcut {
+    pub key: str
+    pub meta_key: bool = false
+    pub ctrl_key: bool = false
+    pub shift_key: bool = false
+    pub alt_key: bool = false
+    pub mod_key: bool = false
+}
+
+/// A `when` clause AST node.
+@derive(Eq, Show)
+pub enum WhenNode {
+    Identifier(str)
+    Not(WhenNode)
+    And(WhenNode, WhenNode)
+    Or(WhenNode, WhenNode)
+}
+
+/// A keybinding rule as written in config.
+@derive(Eq, Show)
+pub struct KeybindingRule { pub key: str, pub command: str, pub when: Option<str> }
+
+/// A compiled keybinding rule with a parsed shortcut and `when` AST.
+@derive(Eq, Show)
+pub struct ResolvedKeybindingRule {
+    pub command: str
+    pub shortcut: KeybindingShortcut
+    pub when_ast: Option<WhenNode>
+}
+
+/// Target platform; only "is mac" matters for `mod` resolution.
+@derive(Copy, Eq, Show)
+pub enum Platform { Mac, Other }
+
+fn Platform.is_mac(p: Platform) -> bool { p is .Mac }
+
+/// The current build's platform.
+pub fn Platform.current() -> Platform {
+    if std.os.target() is .MacOs { .Mac } else { .Other }
+}
+
+// Shortcut parsing
+
+/// Parse a shortcut string such as `mod+shift+k` into a `KeybindingShortcut`.
+pub fn parse_keybinding_shortcut(value: str) -> Option<KeybindingShortcut> {
+    let tokens: Vec<str> = []
+    for raw in value.lower().split("+") { tokens.push(trim_unicode(raw)) }
+
+    // A trailing run of empty tokens means the binding ends in `+` (the plus key).
+    let kept = tokens.len()
+    while kept > 0 && tokens[kept - 1].is_empty() { kept -= 1 }
+    if kept < tokens.len() {
+        tokens.truncate(kept)
+        tokens.push("+")
+    }
+
+    let shortcut = KeybindingShortcut { key: "" }
+    for token in tokens {
+        match token {
+            "" => return .None
+            "cmd" | "meta" => { shortcut.meta_key = true }
+            "ctrl" | "control" => { shortcut.ctrl_key = true }
+            "shift" => { shortcut.shift_key = true }
+            "alt" | "option" => { shortcut.alt_key = true }
+            "mod" => { shortcut.mod_key = true }
+            _ => {
+                if !shortcut.key.is_empty() { return .None }
+                shortcut.key = match token {
+                    "space" => " "
+                    "esc" => "escape"
+                    _ => token.clone()
+                }
+            }
+        }
+    }
+    if shortcut.key.is_empty() { .None } else { .Some(shortcut) }
+}
+
+// `when` expression parsing
+
+@derive(Eq, Show)
+enum WhenToken { And, Or, Not, LParen, RParen, Identifier(str) }
+
+fn is_identifier_start(c: u32) -> bool { is_ascii_alpha(c) || c == 95 }
+
+fn is_identifier_part(c: u32) -> bool { is_identifier_start(c) || is_ascii_digit(c) || c == 46 || c == 45 }
+
+fn tokenize_when_expression(expression: str) -> Option<Vec<WhenToken>> {
+    let tokens: Vec<WhenToken> = []
+    let n = expression.len()
+    let index: u64 = 0
+    while index < n {
+        let current = std.text.decode_char(expression, index)
+        let rest = expression[index..n].clone()
+        if std.text.is_whitespace(current.c) {
+            index += current.len
+        } else if rest.starts_with("&&") {
+            tokens.push(.And)
+            index += 2
+        } else if rest.starts_with("||") {
+            tokens.push(.Or)
+            index += 2
+        } else if rest.starts_with("!") {
+            tokens.push(.Not)
+            index += 1
+        } else if rest.starts_with("(") {
+            tokens.push(.LParen)
+            index += 1
+        } else if rest.starts_with(")") {
+            tokens.push(.RParen)
+            index += 1
+        } else {
+            if !is_identifier_start(current.c) { return .None }
+            let end = index + 1
+            while end < n && is_identifier_part(expression.byte(end).to_u32()) { end += 1 }
+            tokens.push(.Identifier(expression[index..end].clone()))
+            index = end
+        }
+    }
+    .Some(tokens)
+}
+
+struct WhenParser { tokens: Vec<WhenToken>, index: u64 }
+
+/// Consume the next token if it equals `token`.
+fn WhenParser.eat(mut p: WhenParser, token: WhenToken) -> bool {
+    if p.index >= p.tokens.len() || p.tokens[p.index] != token { return false }
+    p.index += 1
+    true
+}
+
+fn WhenParser.parse_primary(mut p: WhenParser, depth: u64) -> Option<WhenNode> {
+    if depth > MAX_WHEN_EXPRESSION_DEPTH { return .None }
+    if p.eat(.LParen) {
+        let node = p.parse_or(depth + 1)?
+        return if p.eat(.RParen) { .Some(node) } else { .None }
+    }
+    match p.tokens.get_cloned(p.index)? {
+        .Identifier(value) => {
+            p.index += 1
+            .Some(.Identifier(value.clone()))
+        }
+        .And | .Or | .Not | .LParen | .RParen => .None
+    }
+}
+
+fn WhenParser.parse_unary(mut p: WhenParser, depth: u64) -> Option<WhenNode> {
+    let not_count: u64 = 0
+    while p.eat(.Not) {
+        not_count += 1
+        if not_count > MAX_WHEN_EXPRESSION_DEPTH { return .None }
+    }
+    let node = p.parse_primary(depth)?
+    for _ in 0..not_count { node = WhenNode.Not(node) }
+    .Some(node)
+}
+
+fn WhenParser.parse_and(mut p: WhenParser, depth: u64) -> Option<WhenNode> {
+    let left = p.parse_unary(depth)?
+    while p.eat(.And) {
+        let right = p.parse_unary(depth)?
+        left = WhenNode.And(left, right)
+    }
+    .Some(left)
+}
+
+fn WhenParser.parse_or(mut p: WhenParser, depth: u64) -> Option<WhenNode> {
+    let left = p.parse_and(depth)?
+    while p.eat(.Or) {
+        let right = p.parse_and(depth)?
+        left = WhenNode.Or(left, right)
+    }
+    .Some(left)
+}
+
+/// Parse a `when` expression string into a `WhenNode` AST.
+pub fn parse_keybinding_when_expression(expression: str) -> Option<WhenNode> {
+    let tokens = tokenize_when_expression(expression)?
+    let parser = WhenParser { tokens, index: 0 }
+    let ast = parser.parse_or(0)?
+    if parser.index != parser.tokens.len() { return .None }
+    .Some(ast)
+}
+
+/// Compile a `KeybindingRule`, or `.None` when its shortcut or `when` clause fails to parse.
+pub fn compile_resolved_keybinding_rule(rule: KeybindingRule) -> Option<ResolvedKeybindingRule> {
+    let shortcut = parse_keybinding_shortcut(rule.key)?
+    let when_ast: Option<WhenNode> = match rule.when {
+        .Some(when) => .Some(parse_keybinding_when_expression(when)?)
+        .None => .None
+    }
+    .Some(ResolvedKeybindingRule { command: rule.command.clone(), shortcut, when_ast })
+}
+
+/// Compile a list of rules, silently skipping any that fail to parse.
+pub fn compile_resolved_keybindings_config(config: Vec<KeybindingRule>) -> Vec<ResolvedKeybindingRule> {
+    let resolved: Vec<ResolvedKeybindingRule> = []
+    for rule in config {
+        let compiled = compile_resolved_keybinding_rule(rule)
+        if move compiled is .Some(r) { resolved.push(r) }
+    }
+    resolved
+}
+
+fn always(key: str, command: str) -> KeybindingRule {
+    KeybindingRule { key: key.clone(), command: command.clone(), when: .None }
+}
+
+fn only_when(key: str, command: str, when: str) -> KeybindingRule {
+    KeybindingRule { key: key.clone(), command: command.clone(), when: .Some(when.clone()) }
+}
+
+/// The default keybindings (mirrors `DEFAULT_KEYBINDINGS`).
+pub fn default_keybindings() -> Vec<KeybindingRule> {
+    let rules: Vec<KeybindingRule> = [
+        always("mod+j", "terminal.toggle"),
+        only_when("mod+d", "terminal.split", "terminalFocus"),
+        only_when("mod+n", "terminal.new", "terminalFocus"),
+        only_when("mod+w", "terminal.close", "terminalFocus"),
+        only_when("mod+d", "diff.toggle", "!terminalFocus"),
+        only_when("mod+k", "commandPalette.toggle", "!terminalFocus"),
+        only_when("mod+n", "chat.new", "!terminalFocus"),
+        only_when("mod+shift+o", "chat.new", "!terminalFocus"),
+        only_when("mod+shift+n", "chat.newLocal", "!terminalFocus"),
+        only_when("mod+shift+m", "modelPicker.toggle", "!terminalFocus"),
+        always("mod+o", "editor.openFavorite"),
+        always("mod+shift+[", "thread.previous"),
+        always("mod+shift+]", "thread.next"),
+    ]
+    for i in 0..THREAD_JUMP_KEYBINDING_COMMANDS.len() {
+        rules.push(always("mod+${i + 1}", THREAD_JUMP_KEYBINDING_COMMANDS[i]))
+    }
+    for i in 0..MODEL_PICKER_JUMP_KEYBINDING_COMMANDS.len() {
+        rules.push(only_when("mod+${i + 1}", MODEL_PICKER_JUMP_KEYBINDING_COMMANDS[i], "modelPickerOpen"))
+    }
+    rules
+}
+
+/// The compiled default keybindings.
+pub fn default_resolved_keybindings() -> Vec<ResolvedKeybindingRule> {
+    compile_resolved_keybindings_config(default_keybindings())
+}
+
+// TUI shortcut matching
+
+/// A keyboard event in the shape the matcher consumes. The app layer translates terminal
+/// key events into this, as r1code's `app/keyboard.rs` does for crossterm.
+@derive(Eq, Show)
+pub struct ShortcutEvent {
+    pub key_name: str
+    pub sequence: Option<str> = .None
+    pub ctrl: bool = false
+    pub meta: bool = false
+    pub super_key: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+}
+
+/// The letter of a raw control byte (0x01 is `a`), except carriage return.
+fn control_key_from_sequence(sequence: Option<str>) -> Option<str> {
+    let .Some(seq) = sequence else { return .None }
+    if seq.len() != 1 { return .None }
+    let code = seq.byte(0)
+    if code < 1 || code > 26 || code == 13 { return .None }
+    let key = ""
+    key.push_byte(code + 96)
+    .Some(key)
+}
+
+fn normalize_event_key(event: ShortcutEvent) -> str {
+    let name = event.key_name.lower()
+    if name == "esc" { return "escape" }
+    if name == "space" { return " " }
+    if event.ctrl || event.meta || event.super_key || event.alt { return name }
+    if control_key_from_sequence(event.sequence) is .Some(key) { return key.clone() }
+    if event.sequence is .Some(seq) {
+        if std.text.char_count(seq) == 1 { return seq.lower() }
+    }
+    name
+}
+
+fn matches_shortcut(event: ShortcutEvent, shortcut: KeybindingShortcut, platform: Platform) -> bool {
+    if normalize_event_key(event) != shortcut.key { return false }
+    let mac = platform.is_mac()
+    let event_meta = event.meta || event.super_key
+    let event_ctrl = event.ctrl || (!mac && control_key_from_sequence(event.sequence).is_some())
+    event_meta == (shortcut.meta_key || (shortcut.mod_key && mac))
+        && event_ctrl == (shortcut.ctrl_key || (shortcut.mod_key && !mac))
+        && event.shift == shortcut.shift_key
+        && event.alt == shortcut.alt_key
+}
+
+/// Evaluation context for a `when` clause: a map of context flags.
+pub struct ShortcutContext {
+    pub terminal_focus: bool = false
+    pub terminal_open: bool = false
+    pub model_picker_open: bool = false
+    pub extra: Map<str, bool> = Map.new()
+}
+
+fn ShortcutContext.lookup(c: ShortcutContext, name: str) -> bool {
+    match name {
+        "terminalFocus" => c.terminal_focus
+        "terminalOpen" => c.terminal_open
+        "modelPickerOpen" => c.model_picker_open
+        _ => c.extra.get(name) ?? false
+    }
+}
+
+fn evaluate_when_node(node: WhenNode, context: ShortcutContext) -> bool {
+    match node {
+        .Identifier(name) => match name {
+            "true" => true
+            "false" => false
+            _ => context.lookup(name)
+        }
+        .Not(inner) => !evaluate_when_node(inner, context)
+        .And(left, right) => evaluate_when_node(left, context) && evaluate_when_node(right, context)
+        .Or(left, right) => evaluate_when_node(left, context) || evaluate_when_node(right, context)
+    }
+}
+
+fn matches_when_clause(when_ast: Option<WhenNode>, context: ShortcutContext) -> bool {
+    match when_ast {
+        .None => true
+        .Some(node) => evaluate_when_node(node, context)
+    }
+}
+
+/// Resolve a key event to a command using the compiled keybindings. The last
+/// matching rule in array order wins, so we iterate from the end.
+pub fn resolve_tui_shortcut_command(
+    event: ShortcutEvent,
+    keybindings: Vec<ResolvedKeybindingRule>,
+    platform: Platform,
+    context: ShortcutContext,
+) -> Option<str> {
+    let i = keybindings.len()
+    while i > 0 {
+        i -= 1
+        if matches_when_clause(keybindings[i].when_ast, context)
+            && matches_shortcut(event, keybindings[i].shortcut, platform) {
+            return .Some(keybindings[i].command.clone())
+        }
+    }
+    .None
+}
+
+fn position(commands: [str], command: str) -> Option<u64> {
+    for i in 0..commands.len() {
+        if commands[i] == command { return .Some(i) }
+    }
+    .None
+}
+
+/// `modelPicker.jump.N` to a zero-based index.
+pub fn model_picker_jump_index_from_command(command: str) -> Option<u64> {
+    position(MODEL_PICKER_JUMP_KEYBINDING_COMMANDS, command)
+}
+
+/// `thread.jump.N` to a zero-based index.
+pub fn thread_jump_index_from_command(command: str) -> Option<u64> {
+    position(THREAD_JUMP_KEYBINDING_COMMANDS, command)
+}
+
+/// Direction for `thread.previous` / `thread.next`.
+pub fn thread_traversal_direction_from_command(command: str) -> Option<str> {
+    match command {
+        "thread.previous" => .Some("previous")
+        "thread.next" => .Some("next")
+        _ => .None
+    }
+}

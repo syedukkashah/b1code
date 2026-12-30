@@ -1,0 +1,126 @@
+// Server connection info, the attach command and advertised-endpoint status strings.
+// Ported from r1code `src/connections.rs`.
+namespace input
+
+/// Parsed connection info from a `ws://`/`wss://` URL.
+@derive(Eq, Show)
+pub struct ServerConnectionInfo { pub host: str, pub port: str, pub auth_token: Option<str> }
+
+fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i).to_u32()) { return false }
+    }
+    !s.is_empty()
+}
+
+/// The first `token=` value of a query string, or `.None` when missing or blank.
+fn query_token(query: str) -> Option<str> {
+    for pair in query.split("&") {
+        if pair.starts_with("token=") {
+            let token = trim_unicode(pair[6..pair.len()])
+            return if token.is_empty() { .None } else { .Some(token) }
+        }
+    }
+    .None
+}
+
+/// Parse a `ws://host:port/?token=…` URL into `ServerConnectionInfo`.
+///
+/// Returns `.None` for non-websocket schemes or unparseable URLs.
+pub fn parse_server_connection(raw_url: str) -> Option<ServerConnectionInfo> {
+    let is_wss = raw_url.starts_with("wss://")
+    if !is_wss && !raw_url.starts_with("ws://") { return .None }
+    let scheme_len: u64 = if is_wss { 6 } else { 5 }
+    let rest = raw_url[scheme_len..raw_url.len()].clone()
+
+    // Split authority from the path/query remainder.
+    let query_start = rest.find("?") ?? rest.len()
+    let authority_end = std.num.min(rest.find("/") ?? rest.len(), query_start)
+    if authority_end == 0 { return .None }
+
+    // Only host:port is supported (no IPv6), which is all the server emits.
+    let host = rest[0..authority_end].clone()
+    let port = if is_wss { "443" } else { "80" }
+    let colon = std.text.rfind(host, ":") ?? host.len()
+    if colon < host.len() && all_digits(host[colon + 1..host.len()]) {
+        port = host[colon + 1..host.len()].clone()
+        host = host[0..colon].clone()
+    }
+
+    let auth_token: Option<str> = if query_start < rest.len() {
+        query_token(rest[query_start + 1..rest.len()])
+    } else {
+        .None
+    }
+    .Some(ServerConnectionInfo { host, port, auth_token })
+}
+
+fn shell_quote(value: str) -> str {
+    let escaped = value.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+/// Build the `env … r1code` attach command for the given connection.
+pub fn build_attach_command(info: ServerConnectionInfo) -> str {
+    let out = "env R1CODE_TUI_ATTACH_ONLY='1'"
+    out.push(" R1CODE_HOST=${shell_quote(info.host)}")
+    out.push(" R1CODE_PORT=${shell_quote(info.port)}")
+    if info.auth_token is .Some(token) { out.push(" R1CODE_AUTH_TOKEN=${shell_quote(token)}") }
+    out.push(" r1code")
+    out
+}
+
+/// Like `build_attach_command` but masks the auth token.
+pub fn format_attach_command_preview(info: ServerConnectionInfo) -> str {
+    let masked = info.clone()
+    if info.auth_token.is_some() { masked.auth_token = .Some("••••••••") }
+    build_attach_command(masked)
+}
+
+/// Endpoint availability status.
+@derive(Copy, Eq, Show)
+pub enum EndpointStatus { Available, Unavailable, Unknown }
+
+/// Endpoint reachability classification.
+@derive(Copy, Eq, Show)
+pub enum EndpointReachability { Loopback, Lan, PrivateNetwork, Public }
+
+/// Hosted-HTTPS compatibility classification.
+@derive(Copy, Eq, Show)
+pub enum HostedHttpsCompatibility { Compatible, MixedContentBlocked, RequiresConfiguration, Unknown }
+
+/// A minimal advertised endpoint, matching the fields the formatters read.
+@derive(Show)
+pub struct AdvertisedEndpoint {
+    pub status: EndpointStatus
+    pub reachability: EndpointReachability
+    pub hosted_https_app: HostedHttpsCompatibility
+    pub desktop_app: str
+}
+
+/// Format `"Status · Reachability"`.
+pub fn format_endpoint_status(endpoint: AdvertisedEndpoint) -> str {
+    let status = match endpoint.status {
+        .Available => "Available"
+        .Unavailable => "Unavailable"
+        .Unknown => "Unknown"
+    }
+    let reachability = match endpoint.reachability {
+        .Loopback => "Loopback"
+        .Lan => "LAN"
+        .PrivateNetwork => "Private network"
+        .Public => "Public"
+    }
+    "$status · $reachability"
+}
+
+/// Format the hosted-HTTPS + desktop compatibility line.
+pub fn format_endpoint_compatibility(endpoint: AdvertisedEndpoint) -> str {
+    let hosted = match endpoint.hosted_https_app {
+        .Compatible => "Hosted HTTPS compatible"
+        .MixedContentBlocked => "Hosted HTTPS blocked"
+        .RequiresConfiguration => "Hosted HTTPS needs setup"
+        .Unknown => "Hosted HTTPS unknown"
+    }
+    "$hosted · Desktop ${endpoint.desktop_app}"
+}

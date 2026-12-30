@@ -1,0 +1,64 @@
+namespace input
+
+fn esc() -> str {
+    let s = ""
+    s.push_byte(27)
+    s
+}
+
+fn snapshot() -> TerminalSessionSnapshot {
+    let e = esc()
+    TerminalSessionSnapshot {
+        terminal_id: "t1"
+        cwd: "/repo"
+        status: "running"
+        pid: .Some(42)
+        history: "boot ${e}[31mred${e}[0m done"
+        exit_code: .None
+        exit_signal: .None
+        updated_at: "t0"
+    }
+}
+
+test "strips ansi from history" {
+    let session = terminal_session_from_snapshot(snapshot())
+    assert session.output == "boot red done"
+    assert session.pid == Option.Some(42i64)
+}
+
+test "appends output events" {
+    let session = terminal_session_from_snapshot(snapshot())
+    let e = esc()
+    let event = TerminalEvent.Output { terminal_id: "t1", created_at: "t1", data: " more${e}[0m" }
+    let next = apply_terminal_event(.Some(session), event)
+    assert next.output == "boot red done more"
+}
+
+test "handles exit and error and clear" {
+    let session = terminal_session_from_snapshot(snapshot())
+    let exited = TerminalEvent.Exited {
+        terminal_id: "t1", created_at: "t2", exit_code: .Some(2), exit_signal: .None,
+    }
+    session = apply_terminal_event(.Some(session), exited)
+    assert session.status == "exited"
+    assert format_terminal_status(.Some(session.clone())) == "Exited 2"
+
+    session = apply_terminal_event(.Some(session), TerminalEvent.Cleared { terminal_id: "t1", created_at: "t3" })
+    assert session.output == ""
+}
+
+test "formats status variants" {
+    assert format_terminal_status(.None) == "Not started"
+    let running = terminal_session_from_snapshot(snapshot())
+    assert format_terminal_status(.Some(running)) == "Running · pid 42"
+}
+
+// Not in r1code: this port trims by byte offset, so check that it caps on whole characters.
+test "caps output on character boundaries" {
+    let data = "é"
+    while data.len() < 2 * TUI_TERMINAL_MAX_OUTPUT_CHARS { data.push(data.clone()) }
+    let event = TerminalEvent.Output { terminal_id: "t1", created_at: "t1", data: "${data}end" }
+    let next = apply_terminal_event(.None, event)
+    assert std.text.char_count(next.output) == TUI_TERMINAL_MAX_OUTPUT_CHARS
+    assert next.output.ends_with("éend")
+}

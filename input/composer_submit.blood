@@ -1,0 +1,128 @@
+// Composer submit helpers: home-path expansion, inline image paths and whitespace cleanup.
+// Ported from r1code `src/composer_submit.rs`.
+namespace input
+
+const IMAGE_EXTENSIONS: [str; 11] = [
+    ".avif", ".bmp", ".gif", ".heic", ".heif", ".jpeg", ".jpg", ".png", ".svg", ".tiff", ".webp",
+]
+
+/// A scanned inline image-path candidate with its byte span in the source text.
+@derive(Eq, Show)
+pub struct InlineImagePathCandidate { pub raw_path: str, pub start: u64, pub end: u64 }
+
+/// Join paths with the host's separator, as Rust's `Path::join` does.
+priv fn join_path(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+/// Expand a leading `~` / `~/` to the given home directory.
+pub fn expand_home_path(input_path: str, home_dir: str) -> str {
+    if input_path == "~" { return home_dir.clone() }
+    if input_path.starts_with("~/") { return join_path(home_dir, input_path[2..input_path.len()].clone()) }
+    input_path.clone()
+}
+
+fn token_is_image_path(token: str) -> bool {
+    if !token.starts_with("~") && !token.starts_with("/") { return false }
+    let lower = token.lower()
+    for ext in IMAGE_EXTENSIONS {
+        // Require at least one char between the leading ~ or / and the `.ext`,
+        // mirroring `(?:~|/)\S+\.ext`.
+        if lower.ends_with(ext) && token.len() >= ext.len() + 2 { return true }
+    }
+    false
+}
+
+/// ASCII whitespace as Rust's `is_ascii_whitespace` defines it (no vertical tab).
+fn is_token_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 12 || b == 13 }
+
+/// Scan the composer text for inline image-path candidates.
+pub fn scan_inline_image_path_candidates(input: str) -> Vec<InlineImagePathCandidate> {
+    let candidates: Vec<InlineImagePathCandidate> = []
+    let n = input.len()
+    let index: u64 = 0
+    while index < n {
+        if is_token_space(input.byte(index)) {
+            index += 1
+            continue
+        }
+        // Read a maximal non-whitespace token.
+        let start = index
+        while index < n && !is_token_space(input.byte(index)) { index += 1 }
+        if token_is_image_path(input[start..index]) {
+            candidates.push(InlineImagePathCandidate { raw_path: input[start..index].clone(), start, end: index })
+        }
+    }
+    candidates
+}
+
+fn is_blank(b: u8) -> bool { b == 32 || b == 9 }
+
+/// Drop spaces and tabs that touch a newline: `[ \t]+\n` and `\n[ \t]+` become `\n`.
+fn trim_around_newlines(input: str) -> str {
+    let out = ""
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        if is_blank(input.byte(i)) {
+            while i < n && is_blank(input.byte(i)) { i += 1 }
+            let after_newline = start > 0 && input.byte(start - 1) == 10
+            let before_newline = i < n && input.byte(i) == 10
+            if !after_newline && !before_newline { out.push(input[start..i]) }
+        } else {
+            while i < n && !is_blank(input.byte(i)) { i += 1 }
+            out.push(input[start..i])
+        }
+    }
+    out
+}
+
+/// Replace runs of at least `min` bytes from `set` (ASCII) with `replacement`.
+fn replace_runs(input: str, min: u64, set: str, replacement: str) -> str {
+    let out = ""
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        if in_set(set, input.byte(i)) {
+            while i < n && in_set(set, input.byte(i)) { i += 1 }
+            if i - start >= min { out.push(replacement) } else { out.push(input[start..i]) }
+        } else {
+            while i < n && !in_set(set, input.byte(i)) { i += 1 }
+            out.push(input[start..i])
+        }
+    }
+    out
+}
+
+fn in_set(set: str, b: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == b { return true }
+    }
+    false
+}
+
+/// Normalize prompt whitespace, mirroring `collapsePromptWhitespace`.
+pub fn collapse_prompt_whitespace(input: str) -> str {
+    let lines = trim_around_newlines(input)
+    // [ \t]{2,} -> " "
+    let spaced = replace_runs(lines, 2, " \t", " ")
+    // \n{3,} -> "\n\n"
+    trim_unicode(replace_runs(spaced, 3, "\n", "\n\n"))
+}
+
+/// Remove every scanned inline image path from `input`, replacing each with a
+/// single space, then collapse whitespace.
+pub fn strip_inline_image_paths(input: str) -> str {
+    // The scanner yields candidates in order and without overlap, so no sort is needed.
+    let output = ""
+    let cursor: u64 = 0
+    for candidate in scan_inline_image_path_candidates(input) {
+        output.push(input[cursor..candidate.start])
+        output.push(" ")
+        cursor = candidate.end
+    }
+    output.push(input[cursor..input.len()])
+    collapse_prompt_whitespace(output)
+}

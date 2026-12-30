@@ -1,0 +1,41 @@
+namespace input
+
+fn scanned_paths(input: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for c in scan_inline_image_path_candidates(input) { paths.push(c.raw_path.clone()) }
+    paths
+}
+
+/// Path text with `/` separators, because Rust's `PathBuf` equality ignores which
+/// separator Windows uses.
+priv fn slashes(path: str) -> str {
+    if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() }
+}
+
+test "expands home paths" {
+    assert slashes(expand_home_path("~", "/home/me")) == "/home/me"
+    assert slashes(expand_home_path("~/pics/a.png", "/home/me")) == "/home/me/pics/a.png"
+    assert slashes(expand_home_path("/abs/a.png", "/home/me")) == "/abs/a.png"
+}
+
+test "scans inline image paths" {
+    assert scanned_paths("see /tmp/shot.png and ~/p/img.JPEG here") == ["/tmp/shot.png", "~/p/img.JPEG"]
+}
+
+test "ignores non-image and relative tokens" {
+    // relative/x.png does not start with ~ or /; notes.txt is not an image;
+    // /a.png is valid (prefix "/a" has length 2).
+    assert scanned_paths("relative/x.png /abs/notes.txt /a.png") == ["/a.png"]
+}
+
+test "collapses whitespace" {
+    assert collapse_prompt_whitespace("a   b") == "a b"
+    assert collapse_prompt_whitespace("a \n  b") == "a\nb"
+    assert collapse_prompt_whitespace("a\n\n\n\nb") == "a\n\nb"
+    assert collapse_prompt_whitespace("  trimmed  ") == "trimmed"
+}
+
+test "strips image paths and normalizes" {
+    assert strip_inline_image_paths("look at /tmp/shot.png please") == "look at please"
+    assert strip_inline_image_paths("no images here") == "no images here"
+}

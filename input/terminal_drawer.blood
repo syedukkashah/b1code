@@ -1,0 +1,205 @@
+// Terminal drawer session state: ANSI stripping, output capping and event folding.
+// Ported from r1code `src/terminal_drawer.rs`.
+namespace input
+
+pub const TUI_TERMINAL_DEFAULT_ROWS: u16 = 12
+pub const TUI_TERMINAL_MAX_OUTPUT_CHARS: u64 = 60_000
+
+/// A snapshot of a terminal session from the server.
+@derive(Eq, Show)
+pub struct TerminalSessionSnapshot {
+    pub terminal_id: str
+    pub cwd: str
+    pub status: str
+    pub pid: Option<i64>
+    pub history: str
+    pub exit_code: Option<i32>
+    pub exit_signal: Option<i32>
+    pub updated_at: str
+}
+
+/// A terminal event pushed from the server.
+@derive(Eq, Show)
+pub enum TerminalEvent {
+    Started { snapshot: TerminalSessionSnapshot }
+    Restarted { snapshot: TerminalSessionSnapshot }
+    Output { terminal_id: str, created_at: str, data: str }
+    Exited { terminal_id: str, created_at: str, exit_code: Option<i32>, exit_signal: Option<i32> }
+    Error { terminal_id: str, created_at: str, message: str }
+    Cleared { terminal_id: str, created_at: str }
+    Subprocess { terminal_id: str, created_at: str, has_running_subprocess: bool }
+}
+
+/// The TUI's view of a terminal session.
+@derive(Eq, Show)
+pub struct TerminalSession {
+    pub terminal_id: str
+    pub cwd: str
+    pub status: str
+    pub pid: Option<i64>
+    pub output: str
+    pub exit_code: Option<i32>
+    pub exit_signal: Option<i32>
+    pub error: Option<str>
+    pub has_running_subprocess: bool
+    pub updated_at: str
+}
+
+/// Keep only the last `TUI_TERMINAL_MAX_OUTPUT_CHARS` scalars.
+fn trim_terminal_output(output: str) -> str {
+    let count = std.text.char_count(output)
+    if count <= TUI_TERMINAL_MAX_OUTPUT_CHARS { return output.clone() }
+    let skip = count - TUI_TERMINAL_MAX_OUTPUT_CHARS
+    let bytes: [u8] = output
+    let seen: u64 = 0
+    for i in 0..bytes.len() {
+        // Count the first byte of each scalar, not its continuation bytes.
+        if bytes[i] < 128 || bytes[i] >= 192 {
+            if seen == skip { return output[i..bytes.len()].clone() }
+            seen += 1
+        }
+    }
+    ""
+}
+
+fn skip_range(bytes: [u8], from: u64, low: u8, high: u8) -> u64 {
+    let j = from
+    while j < bytes.len() && bytes[j] >= low && bytes[j] <= high { j += 1 }
+    j
+}
+
+/// Strip ANSI escape sequences. Every byte of a sequence is ASCII, so scanning bytes is safe.
+pub fn strip_terminal_ansi_sequences(value: str) -> str {
+    let bytes: [u8] = value
+    let n = bytes.len()
+    let out = ""
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] != 0x1b || i + 1 >= n {
+            i += 1
+            continue
+        }
+        let c = bytes[i + 1]
+        let end = if (c >= 0x40 && c <= 0x5a) || (c >= 0x5c && c <= 0x5f) {
+            // Two-char escapes: ESC followed by @-Z or \-_.
+            i + 2
+        } else if c == 0x5b {
+            // CSI: ESC [ params intermediates final.
+            let params = skip_range(bytes, i + 2, 0x30, 0x3f)
+            let j = skip_range(bytes, params, 0x20, 0x2f)
+            if j < n && bytes[j] >= 0x40 && bytes[j] <= 0x7e { j + 1 } else { j }
+        } else {
+            // Unmatched ESC stays.
+            i
+        }
+        if end == i {
+            i += 1
+            continue
+        }
+        out.push(value[kept..i])
+        kept = end
+        i = end
+    }
+    out.push(value[kept..n])
+    out
+}
+
+/// Build a `TerminalSession` from a server snapshot.
+pub fn terminal_session_from_snapshot(snapshot: TerminalSessionSnapshot) -> TerminalSession {
+    TerminalSession {
+        terminal_id: snapshot.terminal_id.clone()
+        cwd: snapshot.cwd.clone()
+        status: snapshot.status.clone()
+        pid: snapshot.pid
+        output: trim_terminal_output(strip_terminal_ansi_sequences(snapshot.history))
+        exit_code: snapshot.exit_code
+        exit_signal: snapshot.exit_signal
+        error: .None
+        has_running_subprocess: false
+        updated_at: snapshot.updated_at.clone()
+    }
+}
+
+fn starting_session(terminal_id: str, updated_at: str) -> TerminalSession {
+    TerminalSession {
+        terminal_id: terminal_id.clone()
+        cwd: ""
+        status: "starting"
+        pid: .None
+        output: ""
+        exit_code: .None
+        exit_signal: .None
+        error: .None
+        has_running_subprocess: false
+        updated_at: updated_at.clone()
+    }
+}
+
+/// Apply a terminal event to a session, returning the next session state.
+pub fn apply_terminal_event(move session: Option<TerminalSession>, event: TerminalEvent) -> TerminalSession {
+    match event {
+        .Started { snapshot } => terminal_session_from_snapshot(snapshot)
+        .Restarted { snapshot } => terminal_session_from_snapshot(snapshot)
+        .Output { terminal_id, created_at, data } => {
+            let next = session ?? starting_session(terminal_id, created_at)
+            next.output.push(strip_terminal_ansi_sequences(data))
+            next.output = trim_terminal_output(next.output)
+            next.updated_at = created_at.clone()
+            next
+        }
+        .Exited { terminal_id, created_at, exit_code, exit_signal } => {
+            let next = session ?? starting_session(terminal_id, created_at)
+            next.status = "exited"
+            next.exit_code = exit_code
+            next.exit_signal = exit_signal
+            next.has_running_subprocess = false
+            next.updated_at = created_at.clone()
+            next
+        }
+        .Error { terminal_id, created_at, message } => {
+            let next = session ?? starting_session(terminal_id, created_at)
+            next.output.push("\n[terminal] $message\n")
+            next.output = trim_terminal_output(next.output)
+            next.status = "error"
+            next.error = .Some(message.clone())
+            next.has_running_subprocess = false
+            next.updated_at = created_at.clone()
+            next
+        }
+        .Cleared { terminal_id, created_at } => {
+            let next = session ?? starting_session(terminal_id, created_at)
+            next.output = ""
+            next.updated_at = created_at.clone()
+            next
+        }
+        .Subprocess { terminal_id, created_at, has_running_subprocess } => {
+            let next = session ?? starting_session(terminal_id, created_at)
+            next.has_running_subprocess = has_running_subprocess
+            next.updated_at = created_at.clone()
+            next
+        }
+    }
+}
+
+/// Format a human-readable status string for a terminal session.
+pub fn format_terminal_status(session: Option<TerminalSession>) -> str {
+    match session {
+        .None => "Not started"
+        .Some(s) => match s.status {
+            "running" => {
+                if s.has_running_subprocess { return "Running command" }
+                match s.pid {
+                    .Some(pid) => "Running · pid $pid"
+                    .None => "Running"
+                }
+            }
+            "exited" => match s.exit_code {
+                .None => "Exited"
+                .Some(code) => "Exited $code"
+            }
+            "error" => "Error"
+            _ => "Starting"
+        }
+    }
+}

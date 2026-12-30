@@ -1,0 +1,88 @@
+namespace input
+
+fn event(key_name: str) -> ShortcutEvent { ShortcutEvent { key_name: key_name.clone() } }
+
+fn shortcut_key(value: str) -> str {
+    match parse_keybinding_shortcut(value) {
+        .Some(s) => s.key.clone()
+        .None => "<none>"
+    }
+}
+
+test "parses modifier shortcuts" {
+    let expected = KeybindingShortcut { key: "k", mod_key: true, shift_key: true }
+    assert parse_keybinding_shortcut("mod+shift+k") == Option.Some(expected)
+}
+
+test "normalizes special key tokens" {
+    assert shortcut_key("space") == " "
+    assert shortcut_key("esc") == "escape"
+    assert shortcut_key("mod++") == "+"
+}
+
+test "rejects shortcuts with two base keys" {
+    assert parse_keybinding_shortcut("a+b").is_none()
+}
+
+test "empty string parses to the plus key" {
+    // Mirrors the original: the trailing-empty handling turns "" into "+".
+    assert shortcut_key("") == "+"
+}
+
+test "parses when expressions" {
+    let not_focus = WhenNode.Not(WhenNode.Identifier("terminalFocus"))
+    assert parse_keybinding_when_expression("!terminalFocus") == Option.Some(not_focus.clone())
+    let both = WhenNode.And(WhenNode.Identifier("terminalOpen"), not_focus)
+    assert parse_keybinding_when_expression("terminalOpen && !terminalFocus") == Option.Some(both)
+    assert parse_keybinding_when_expression("(a || b)").is_some()
+    assert parse_keybinding_when_expression("a &&").is_none()
+    assert parse_keybinding_when_expression("(a").is_none()
+}
+
+test "resolves mod to meta on mac and ctrl elsewhere" {
+    let bindings = default_resolved_keybindings()
+    let ctx = ShortcutContext {}
+    let mac_event = ShortcutEvent { meta: true, ..event("j") }
+    assert resolve_tui_shortcut_command(mac_event, bindings, .Mac, ctx) == Option.Some("terminal.toggle")
+    let other_event = ShortcutEvent { ctrl: true, ..event("j") }
+    assert resolve_tui_shortcut_command(other_event, bindings, .Other, ctx) == Option.Some("terminal.toggle")
+}
+
+test "respects when clauses for last rule wins" {
+    let bindings = default_resolved_keybindings()
+    // mod+d maps to terminal.split when terminalFocus, else diff.toggle.
+    let ev = ShortcutEvent { meta: true, ..event("d") }
+    let focused = ShortcutContext { terminal_focus: true }
+    assert resolve_tui_shortcut_command(ev, bindings, .Mac, focused) == Option.Some("terminal.split")
+    let unfocused = ShortcutContext {}
+    assert resolve_tui_shortcut_command(ev, bindings, .Mac, unfocused) == Option.Some("diff.toggle")
+}
+
+test "model picker jump overrides thread jump when open" {
+    let bindings = default_resolved_keybindings()
+    let ev = ShortcutEvent { meta: true, ..event("1") }
+    let closed = ShortcutContext {}
+    assert resolve_tui_shortcut_command(ev, bindings, .Mac, closed) == Option.Some("thread.jump.1")
+    let open = ShortcutContext { model_picker_open: true }
+    assert resolve_tui_shortcut_command(ev, bindings, .Mac, open) == Option.Some("modelPicker.jump.1")
+}
+
+test "control sequence is treated as ctrl off mac" {
+    // A raw control byte (0x01 = ctrl+a) with ctrl flag unset, off-mac.
+    let raw = ""
+    raw.push_byte(1)
+    let ev = ShortcutEvent { key_name: "a", sequence: .Some(raw) }
+    let rules: Vec<KeybindingRule> = [KeybindingRule { key: "mod+a", command: "test.command", when: .None }]
+    let bindings = compile_resolved_keybindings_config(rules)
+    let ctx = ShortcutContext {}
+    assert resolve_tui_shortcut_command(ev, bindings, .Other, ctx) == Option.Some("test.command")
+}
+
+test "command index helpers" {
+    assert thread_jump_index_from_command("thread.jump.3") == Option.Some(2u64)
+    assert model_picker_jump_index_from_command("modelPicker.jump.9") == Option.Some(8u64)
+    assert thread_jump_index_from_command("nope") == .None
+    assert thread_traversal_direction_from_command("thread.next") == Option.Some("next")
+    assert thread_traversal_direction_from_command("thread.previous") == Option.Some("previous")
+    assert thread_traversal_direction_from_command("x") == .None
+}

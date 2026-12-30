@@ -1,0 +1,61 @@
+// The keybinding guide content and the Ctrl+C composer-clear predicate.
+// Ported from r1code `src/keyboard_behavior.rs`.
+namespace input
+
+/// A single shortcut row in the keybinding guide.
+@derive(Eq, Show)
+pub struct KeybindingGuideItem { pub shortcut: str, pub action: str, pub note: Option<str> }
+
+/// A titled section of the keybinding guide.
+@derive(Eq, Show)
+pub struct KeybindingGuideSection { pub title: str, pub items: Vec<KeybindingGuideItem> }
+
+fn item(shortcut: str, action: str) -> KeybindingGuideItem {
+    KeybindingGuideItem { shortcut: shortcut.clone(), action: action.clone(), note: .None }
+}
+
+/// The keybinding guide sections shown in the help view.
+pub fn keybinding_guide_sections() -> Vec<KeybindingGuideSection> {
+    let global: Vec<KeybindingGuideItem> = [
+        item("Ctrl+C", "Open the quit prompt; press Ctrl+C again to confirm exit"),
+        item("Esc", "Close the active dialog, overlay, or image preview"),
+    ]
+    let projects_threads: Vec<KeybindingGuideItem> = [
+        item("Ctrl+K", "Open the command palette"),
+        item("Ctrl+N", "Create a new thread"),
+        item("↑ / ↓", "Move through threads"),
+        item("← / →", "Collapse or expand projects, or move focus between panes"),
+        item("Ctrl+1..9", "Jump to the Nth thread"),
+    ]
+    let composer: Vec<KeybindingGuideItem> = [
+        item("Enter", "Send the current message"),
+        item("Shift+Enter", "Insert a newline"),
+        item("Ctrl+C", "Clear the current draft"),
+        item("/", "Open the slash-command menu"),
+    ]
+    let timeline: Vec<KeybindingGuideItem> = [
+        item("↑ / ↓ / PageUp / PageDown / Home / End / j / k", "Scroll the timeline"),
+        item("Ctrl+J", "Toggle the terminal drawer"),
+    ]
+    [
+        KeybindingGuideSection { title: "Global", items: global },
+        KeybindingGuideSection { title: "Projects and Threads", items: projects_threads },
+        KeybindingGuideSection { title: "Composer", items: composer },
+        KeybindingGuideSection { title: "Timeline and Terminal", items: timeline },
+    ]
+}
+
+/// Whether a key event is Ctrl+C.
+pub fn is_ctrl_c(key_name: Option<str>, ctrl: Option<bool>) -> bool {
+    (ctrl ?? false) && key_name == Option.Some("c")
+}
+
+/// Whether Ctrl+C should clear the composer (focused + non-empty draft).
+pub fn should_clear_composer_on_ctrl_c(
+    key_name: Option<str>,
+    ctrl: Option<bool>,
+    composer_focused: bool,
+    has_composer_text: bool,
+) -> bool {
+    is_ctrl_c(key_name, ctrl) && composer_focused && has_composer_text
+}

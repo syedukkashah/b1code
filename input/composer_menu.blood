@@ -1,0 +1,69 @@
+// The composer slash-command menu and standalone composer commands.
+// Ported from r1code `src/composer_menu.rs`.
+namespace input
+
+pub const TUI_SLASH_COMMAND_MENU_LIMIT: u64 = 8
+
+/// The resolved slash-command menu: the active query and the matched items.
+@derive(Eq, Show)
+pub struct SlashCommandMenu { pub query: str, pub items: Vec<SlashCommandDefinition> }
+
+/// Resolve the slash-command menu for the current composer state, or `.None` when
+/// the menu should be hidden.
+pub fn resolve_slash_command_menu(
+    composer: str,
+    focused: bool,
+    blocked: bool,
+    limit: Option<u64>,
+) -> Option<SlashCommandMenu> {
+    if !focused || blocked { return .None }
+    let .Some(query) = extract_slash_command_query(composer) else { return .None }
+    let items = match_slash_commands(query)
+    let max = limit ?? TUI_SLASH_COMMAND_MENU_LIMIT
+    if items.len() > max { items.truncate(max) }
+    .Some(SlashCommandMenu { query, items })
+}
+
+/// Clamp a selected index into the visible menu bounds.
+pub fn clamp_slash_command_menu_index(index: i64, item_count: u64) -> u64 {
+    if item_count == 0 || index <= 0 { return 0 }
+    std.num.min(index.to_u64(), item_count - 1)
+}
+
+/// The interaction mode requested by a standalone `/plan` or `/default` command.
+@derive(Copy, Eq, Show)
+pub enum ComposerModeCommand { Plan, Default }
+
+/// Parse a standalone `/plan` or `/default` composer command.
+pub fn parse_standalone_composer_mode_command(text: str) -> Option<ComposerModeCommand> {
+    match trim_unicode(text).lower() {
+        "/plan" => .Some(.Plan)
+        "/default" => .Some(.Default)
+        _ => .None
+    }
+}
+
+/// An approval decision parsed from a `/approve <decision>` command.
+@derive(Copy, Eq, Show)
+pub enum ApprovalDecision { Accept, AcceptForSession, Decline, Cancel }
+
+/// Parse an `/approve <decision>` composer command. `/approve` itself is case-sensitive.
+pub fn parse_approval_response_command(text: str) -> Option<ApprovalDecision> {
+    let trimmed = trim_unicode(text)
+    if !trimmed.starts_with("/approve") { return .None }
+    let rest = trimmed[8..trimmed.len()].clone()
+    // Require at least one whitespace, then a single `[a-z-]+` token.
+    if rest.is_empty() || !std.text.is_whitespace(std.text.decode_char(rest, 0).c) { return .None }
+    let token = trim_unicode(rest)
+    for i in 0..token.len() {
+        let c = token.byte(i).to_u32()
+        if !is_ascii_alpha(c) && c != 45 { return .None }
+    }
+    match token.lower() {
+        "accept" => .Some(.Accept)
+        "accept-for-session" | "acceptforsession" => .Some(.AcceptForSession)
+        "decline" => .Some(.Decline)
+        "cancel" => .Some(.Cancel)
+        _ => .None
+    }
+}

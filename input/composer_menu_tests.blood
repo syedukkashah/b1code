@@ -1,0 +1,43 @@
+namespace input
+
+test "shows commands for empty slash query" {
+    let .Some(menu) = resolve_slash_command_menu("/", true, false, .None) else { assert false; return }
+    assert menu.query == ""
+    assert menu.items.any { i => i.command == "help" }
+}
+
+test "menu filters by typed prefix" {
+    let .Some(menu) = resolve_slash_command_menu("/cl", true, false, .None) else { assert false; return }
+    assert menu.items.len() == 1
+    assert menu.items[0].command == "clone"
+}
+
+test "hidden when unfocused, blocked or not a prefix" {
+    assert resolve_slash_command_menu("/", false, false, .None).is_none()
+    assert resolve_slash_command_menu("/", true, true, .None).is_none()
+    assert resolve_slash_command_menu("/clone repo", true, false, .None).is_none()
+}
+
+test "clamps index into bounds" {
+    assert clamp_slash_command_menu_index(-1, 3) == 0
+    assert clamp_slash_command_menu_index(2, 3) == 2
+    assert clamp_slash_command_menu_index(5, 3) == 2
+    assert clamp_slash_command_menu_index(5, 0) == 0
+}
+
+test "parses mode commands" {
+    assert parse_standalone_composer_mode_command("/plan") == Option.Some(ComposerModeCommand.Plan)
+    assert parse_standalone_composer_mode_command("  /DEFAULT  ") == Option.Some(ComposerModeCommand.Default)
+    assert parse_standalone_composer_mode_command("/plan now") == .None
+    assert parse_standalone_composer_mode_command("plan") == .None
+}
+
+test "parses approval commands" {
+    assert parse_approval_response_command("/approve accept") == Option.Some(ApprovalDecision.Accept)
+    assert parse_approval_response_command("/approve accept-for-session")
+        == Option.Some(ApprovalDecision.AcceptForSession)
+    assert parse_approval_response_command("/approve decline") == Option.Some(ApprovalDecision.Decline)
+    assert parse_approval_response_command("/approve cancel") == Option.Some(ApprovalDecision.Cancel)
+    assert parse_approval_response_command("/approve") == .None
+    assert parse_approval_response_command("/approve maybe") == .None
+}

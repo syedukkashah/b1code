@@ -1,0 +1,19 @@
+namespace input
+
+test "detects ctrl c" {
+    assert is_ctrl_c(.Some("c"), .Some(true))
+    assert !is_ctrl_c(.Some("c"), .Some(false))
+    assert !is_ctrl_c(.Some("x"), .Some(true))
+}
+
+test "clears only when focused and non-empty" {
+    assert should_clear_composer_on_ctrl_c(.Some("c"), .Some(true), true, true)
+    assert !should_clear_composer_on_ctrl_c(.Some("c"), .Some(true), false, true)
+    assert !should_clear_composer_on_ctrl_c(.Some("c"), .Some(true), true, false)
+}
+
+test "guide sections are populated" {
+    let sections = keybinding_guide_sections()
+    assert !sections.is_empty()
+    for section in sections { assert !section.items.is_empty() }
+}

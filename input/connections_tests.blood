@@ -1,0 +1,45 @@
+namespace input
+
+fn port_of(url: str) -> str {
+    match parse_server_connection(url) {
+        .Some(info) => info.port.clone()
+        .None => "<none>"
+    }
+}
+
+test "parses ws url with token" {
+    let expected = ServerConnectionInfo { host: "127.0.0.1", port: "5173", auth_token: .Some("secret") }
+    assert parse_server_connection("ws://127.0.0.1:5173/ws?token=secret") == Option.Some(expected)
+}
+
+test "defaults port by scheme" {
+    assert port_of("ws://localhost/") == "80"
+    assert port_of("wss://example.com/") == "443"
+}
+
+test "rejects non-websocket schemes" {
+    assert parse_server_connection("http://localhost:80").is_none()
+}
+
+test "builds and masks attach command" {
+    let info = ServerConnectionInfo { host: "127.0.0.1", port: "5173", auth_token: .Some("secret") }
+    let command = build_attach_command(info)
+    assert command.contains("R1CODE_HOST='127.0.0.1'")
+    assert command.contains("R1CODE_AUTH_TOKEN='secret'")
+    assert command.ends_with("r1code")
+
+    let preview = format_attach_command_preview(info)
+    assert preview.contains("••••••••")
+    assert !preview.contains("secret")
+}
+
+test "formats endpoint lines" {
+    let endpoint = AdvertisedEndpoint {
+        status: .Available
+        reachability: .Lan
+        hosted_https_app: .MixedContentBlocked
+        desktop_app: "compatible"
+    }
+    assert format_endpoint_status(endpoint) == "Available · LAN"
+    assert format_endpoint_compatibility(endpoint) == "Hosted HTTPS blocked · Desktop compatible"
+}

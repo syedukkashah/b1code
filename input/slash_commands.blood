@@ -1,0 +1,167 @@
+// Composer slash commands: definitions, parsing and matching.
+// Ported from r1code `src/slash_commands.rs`.
+namespace input
+
+/// A composer slash-command definition.
+@derive(Eq, Show)
+pub struct SlashCommandDefinition {
+    pub command: str
+    pub usage: str
+    pub description: str
+    pub template: str
+}
+
+/// All built-in slash commands, in display order.
+pub const SLASH_COMMAND_DEFINITIONS: [SlashCommandDefinition; 12] = [
+    SlashCommandDefinition {
+        command: "help"
+        usage: "/help"
+        description: "Show available composer commands"
+        template: "/help"
+    },
+    SlashCommandDefinition {
+        command: "project"
+        usage: "/project add <path>"
+        description: "Add a project from a path or use /project cwd"
+        template: "/project add "
+    },
+    SlashCommandDefinition {
+        command: "clone"
+        usage: "/clone owner/repo [path] [provider=github|gitlab|azure-devops|bitbucket]"
+        description: "Clone a hosted repository and add it as a project"
+        template: "/clone "
+    },
+    SlashCommandDefinition {
+        command: "thread"
+        usage: "/thread new [title]"
+        description: "Create a new thread in the active project"
+        template: "/thread new "
+    },
+    SlashCommandDefinition {
+        command: "provider"
+        usage: "/provider codex"
+        description: "Switch provider to codex or claude"
+        template: "/provider codex"
+    },
+    SlashCommandDefinition {
+        command: "runtime"
+        usage: "/runtime full-access"
+        description: "Switch runtime between full-access and approval-required"
+        template: "/runtime full-access"
+    },
+    SlashCommandDefinition {
+        command: "interaction"
+        usage: "/interaction plan"
+        description: "Switch interaction mode between chat and plan"
+        template: "/interaction plan"
+    },
+    SlashCommandDefinition {
+        command: "diff"
+        usage: "/diff"
+        description: "Open the diff rail and refresh the latest diff"
+        template: "/diff"
+    },
+    SlashCommandDefinition {
+        command: "publish"
+        usage: "/publish owner/repo [provider=github|gitlab|azure-devops|bitbucket]"
+        description: "Create a hosted repository and push the current Git repo"
+        template: "/publish "
+    },
+    SlashCommandDefinition {
+        command: "implement-plan"
+        usage: "/implement-plan"
+        description: "Load the latest proposed plan into the composer"
+        template: "/implement-plan"
+    },
+    SlashCommandDefinition {
+        command: "approve"
+        usage: "/approve accept"
+        description: "Respond to the current approval request"
+        template: "/approve accept"
+    },
+    SlashCommandDefinition {
+        command: "answer"
+        usage: "/answer key=value"
+        description: "Submit answers for the current pending input"
+        template: "/answer "
+    },
+]
+
+fn is_command_char(c: u32) -> bool { is_ascii_alpha(c) || is_ascii_digit(c) || c == 45 }
+
+/// The byte length of the leading `[A-Za-z0-9-]*` run of `s`.
+fn command_run_len(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && is_command_char(s.byte(i).to_u32()) { i += 1 }
+    i
+}
+
+/// A parsed slash command: the lowercased name and everything after it.
+@derive(Eq, Show)
+pub struct SlashCommandInput { pub command: str, pub args: str }
+
+/// Parse a complete slash-command input. Returns `.None` for non-commands or
+/// unknown commands.
+pub fn parse_slash_command_input(input: str) -> Option<SlashCommandInput> {
+    let trimmed = trim_unicode(input)
+    if !trimmed.starts_with("/") { return .None }
+    let rest = trimmed[1..trimmed.len()].clone()
+
+    // /^\/([a-z0-9-]+)(?:\s+([\s\S]*))?$/i
+    let name_end = command_run_len(rest)
+    if name_end == 0 { return .None }
+    // The first non-name char must be whitespace, else the whole input is invalid.
+    if name_end < rest.len() && !std.text.is_whitespace(std.text.decode_char(rest, name_end).c) {
+        return .None
+    }
+    let command = rest[0..name_end].lower()
+    for d in SLASH_COMMAND_DEFINITIONS {
+        if d.command == command {
+            // Args = everything after the whitespace run following the command.
+            return .Some(SlashCommandInput { command, args: trim_start_unicode(rest[name_end..rest.len()]) })
+        }
+    }
+    .None
+}
+
+/// Whether any `[A-Za-z0-9-]+` token of `usage` starts with `query`.
+fn usage_matches(usage: str, query: str) -> bool {
+    let lowered = usage.lower()
+    let i: u64 = 0
+    while i < lowered.len() {
+        let len = command_run_len(lowered[i..lowered.len()])
+        if len > 0 && lowered[i..i + len].starts_with(query) { return true }
+        i += len + 1
+    }
+    false
+}
+
+/// Filter slash commands by a query, matching against the command name and the
+/// tokens of the usage string.
+pub fn match_slash_commands(query: str) -> Vec<SlashCommandDefinition> {
+    let normalized = trim_unicode(query).lower()
+    let matched: Vec<SlashCommandDefinition> = []
+    for item in SLASH_COMMAND_DEFINITIONS {
+        if normalized.is_empty() || item.command.starts_with(normalized) || usage_matches(item.usage, normalized) {
+            matched.push(item.clone())
+        }
+    }
+    matched
+}
+
+/// Extract the active slash-command query from composer text, or `.None` if the
+/// composer is not currently a bare slash-command prefix.
+pub fn extract_slash_command_query(input: str) -> Option<str> {
+    let trimmed = trim_start_unicode(input)
+    if !trimmed.starts_with("/") { return .None }
+    let line_end = trimmed.find("\n") ?? trimmed.len()
+    // /^\/([a-z0-9-]*)$/i
+    let body = trimmed[1..line_end].clone()
+    if command_run_len(body) != body.len() { return .None }
+    let query = body.lower()
+    if query.is_empty() { return .Some(query) }
+    for item in SLASH_COMMAND_DEFINITIONS {
+        if item.command.starts_with(query) { return .Some(query) }
+    }
+    .None
+}

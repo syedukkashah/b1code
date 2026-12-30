@@ -1,0 +1,28 @@
+namespace input
+
+test "parses known commands with args" {
+    // Args are everything after the command token, so "add ~/code" is the whole argument string.
+    assert parse_slash_command_input("/project add ~/code")
+        == Option.Some(SlashCommandInput { command: "project", args: "add ~/code" })
+    assert parse_slash_command_input("/diff") == Option.Some(SlashCommandInput { command: "diff", args: "" })
+    assert parse_slash_command_input("/unknown foo") == .None
+    assert parse_slash_command_input("not a command") == .None
+}
+
+test "matches all for empty query" {
+    assert match_slash_commands("").len() == SLASH_COMMAND_DEFINITIONS.len()
+}
+
+test "filters by command prefix" {
+    let matched = match_slash_commands("cl")
+    assert matched.len() == 1
+    assert matched[0].command == "clone"
+}
+
+test "extracts query for bare slash prefix" {
+    assert extract_slash_command_query("/") == Option.Some("")
+    assert extract_slash_command_query("/cl") == Option.Some("cl")
+    assert extract_slash_command_query("/clone repo") == .None
+    assert extract_slash_command_query("hello") == .None
+    assert extract_slash_command_query("/zzz") == .None
+}

@@ -1,0 +1,71 @@
+// The per-user data/config/state paths the TUI reads and writes, honoring the
+// `R1CODE_*` and XDG environment overrides.
+// Ported from r1code `src/config.rs`.
+namespace input
+
+const APP_DIR_NAME: str = "r1code"
+
+/// The resolved on-disk paths the TUI uses.
+@derive(Eq, Show)
+pub struct TuiPaths {
+    pub user_home_dir: str
+    pub home_dir: str
+    pub config_home_dir: str
+    pub state_home_dir: str
+    pub prefs_path: str
+    pub log_path: str
+    pub images_dir: str
+}
+
+/// The trimmed value of `key`, or `.None` when unset or blank.
+fn trimmed_env(env: Map<str, str>, key: str) -> Option<str> {
+    let value = trim_unicode(env.get(key) ?? "")
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// An explicit `R1CODE_*` directory, else the app folder in an XDG directory, else `fallback`.
+fn resolve_dir(env: Map<str, str>, own_key: str, xdg_key: str, fallback: str) -> str {
+    if trimmed_env(env, own_key) is .Some(dir) { return dir.clone() }
+    if trimmed_env(env, xdg_key) is .Some(dir) { return join_path(dir, APP_DIR_NAME) }
+    fallback.clone()
+}
+
+/// Resolve the TUI paths from an environment map, home directory, and platform.
+pub fn resolve_tui_paths(env: Map<str, str>, home: str, is_linux: bool) -> TuiPaths {
+    let config_fallback = join_path(join_path(home, ".config"), APP_DIR_NAME)
+    let config_home_dir = resolve_dir(env, "R1CODE_CONFIG_HOME", "XDG_CONFIG_HOME", config_fallback)
+
+    // The XDG data and state directories only apply on Linux.
+    let home_dir = if is_linux {
+        let fallback = join_path(join_path(join_path(home, ".local"), "share"), APP_DIR_NAME)
+        resolve_dir(env, "R1CODE_HOME", "XDG_DATA_HOME", fallback)
+    } else {
+        trimmed_env(env, "R1CODE_HOME") ?? join_path(home, ".r1")
+    }
+    let state_home_dir = if is_linux {
+        let fallback = join_path(join_path(join_path(home, ".local"), "state"), APP_DIR_NAME)
+        resolve_dir(env, "R1CODE_STATE_HOME", "XDG_STATE_HOME", fallback)
+    } else {
+        trimmed_env(env, "R1CODE_STATE_HOME") ?? config_home_dir.clone()
+    }
+
+    TuiPaths {
+        user_home_dir: home.clone()
+        home_dir
+        prefs_path: join_path(config_home_dir, "prefs.json")
+        log_path: join_path(state_home_dir, "tui.log")
+        images_dir: join_path(state_home_dir, "images")
+        config_home_dir
+        state_home_dir
+    }
+}
+
+/// Resolve the TUI paths from the live process environment.
+///
+/// Entries that are not valid UTF-8 are skipped; Rust's `std::env::vars` panics on them.
+pub fn resolve_tui_paths_from_process() -> TuiPaths needs { std.sys.Env } {
+    let env: Map<str, str> = Map.new()
+    for entry in std.sys.Env.vars() { env.insert(entry.0.clone(), entry.1.clone()) }
+    let home = std.os.env("HOME") ?? "."
+    resolve_tui_paths(env, home, std.os.target() is .Linux)
+}

@@ -1,0 +1,41 @@
+// Text helpers shared by the input modules.
+//
+// `str.trim()` in Blood strips ASCII whitespace only, while Rust's `str::trim` strips Unicode
+// White_Space. These helpers keep the Rust behavior.
+//
+// Known difference: `str.lower()` maps one scalar to one scalar, while Rust's `to_lowercase`
+// uses the full Unicode mapping. They differ only for `İ` and a word-final `Σ`.
+namespace input
+
+/// `s` without leading Unicode whitespace.
+priv fn trim_start_unicode(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(d.c) { break }
+        i += d.len
+    }
+    s[i..s.len()].clone()
+}
+
+/// `s` without leading or trailing Unicode whitespace.
+priv fn trim_unicode(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let seen = false
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        i += d.len
+        if !std.text.is_whitespace(d.c) {
+            if !seen { start = i - d.len }
+            seen = true
+            end = i
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn is_ascii_alpha(c: u32) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+priv fn is_ascii_digit(c: u32) -> bool { c >= 48 && c <= 57 }
