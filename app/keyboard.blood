@@ -52,6 +52,12 @@ pub fn key_from_event(event: terminal.Event) -> Option<Key> {
     })
 }
 
+/// Puts back the modifiers a console dropped from a bare Enter (see `held_keys.blood`).
+pub fn restore_modifiers(key: Key, shift: bool, ctrl: bool) -> Key {
+    if key.code != .Enter || key.shift || key.ctrl || key.alt || !shift { return key }
+    if ctrl { Key { code: .Char('m'), ctrl: true, shift: true } } else { Key { code: .Enter, shift: true } }
+}
+
 fn to_shortcut_event(key: Key) -> input.ShortcutEvent {
     let sequence: Option<str> = .None
     let key_name = match key.code {

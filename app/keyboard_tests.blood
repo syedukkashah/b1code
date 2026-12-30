@@ -140,3 +140,11 @@ test "a paste keeps newlines and drops escape sequences" {
         assert !app.is_streaming()
     }
 }
+
+test "a bare Enter gets back the modifiers held on the keyboard" {
+    let enter = Key { code: .Enter }
+    assert restore_modifiers(enter.clone(), false, false) == enter
+    assert restore_modifiers(enter.clone(), true, false) == Key { code: .Enter, shift: true }
+    assert restore_modifiers(enter.clone(), true, true) == Key { code: .Char('m'), ctrl: true, shift: true }
+    assert restore_modifiers(Key { code: .Tab }, true, false) == Key { code: .Tab }
+}

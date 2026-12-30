@@ -1,0 +1,18 @@
+// Which modifiers are physically down. Without the kitty keyboard protocol a Windows console
+// reports Shift+Enter and Ctrl+Shift+M as a bare Enter, which would submit the draft, so the
+// keyboard is asked directly. A remote session has no physical key to see and reads as not held.
+namespace app
+
+const VK_SHIFT: i32 = 0x10
+const VK_CONTROL: i32 = 0x11
+
+pub extern service HeldKeys {
+    @target(os: "windows")
+    fn key_state(vkey: i32) -> i16 = "GetAsyncKeyState"
+}
+
+/// (Shift, Ctrl). The high bit, the sign, means the key is down.
+fn held_modifiers() -> (bool, bool) needs { HeldKeys } {
+    if std.os.target() != .Windows { return (false, false) }
+    (HeldKeys.key_state(VK_SHIFT) < 0, HeldKeys.key_state(VK_CONTROL) < 0)
+}

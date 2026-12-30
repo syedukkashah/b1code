@@ -52,7 +52,7 @@ fn report_logins(
 /// task the same way. Quitting cancels both.
 pub fn run_interactive() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
-    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.FallbackProvider,
+    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.FallbackProvider, HeldKeys,
 } {
     let registry = registry_from_env()
     let app = demo_app(registry.clone())
@@ -94,9 +94,10 @@ fn on_terminal_event(
     event: terminal.Event,
     bytes: [u8],
     turns: std.sync.Channel<PendingTurn>,
-) -> tui.Action needs { std.sys.Clock } {
+) -> tui.Action needs { std.sys.Clock, HeldKeys } {
     if key_from_event(event) is .Some(key) {
-        handle_key(mut app, key)
+        let (shift, ctrl) = held_modifiers()
+        handle_key(mut app, restore_modifiers(key, shift, ctrl))
     } else if event is .Paste { span } {
         let from = span.off.to_u64()
         handle_paste(mut app, std.text.from_utf8_lossy(bytes[from..from + span.len.to_u64()]))

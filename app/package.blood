@@ -3,7 +3,7 @@ Package {
     name: "app"
     entry: "app.main"
     // `main` provides the C-backed terminal services.
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["GetAsyncKeyState"], windows: Link { libs: ["user32"] } }
     deps: [
         Dep { name: "provider" },
         Dep { name: "orchestration" },
