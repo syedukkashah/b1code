@@ -1,4 +1,4 @@
 Package {
     name: "present"
-    deps: [Dep { name: "provider" }, Dep { name: "orchestration" }]
+    deps: [Dep { name: "provider" }]
 }
