@@ -44,8 +44,8 @@ blood test <package>
 - Resuming a provider session between prompts
 - Saving threads to disk
 - Real `codex`, `claude` and `opencode` turns have not been tested
-- Over SSH, without kitty keyboard protocol support, Shift+Enter and Ctrl+Shift+M act as Enter
-  and submit the draft
+- Over SSH, without kitty keyboard protocol support, chords can lose modifiers: Shift+Enter and
+  Ctrl+Shift+M act as Enter and submit the draft
 
 ## Provider logins
 

@@ -52,10 +52,23 @@ pub fn key_from_event(event: terminal.Event) -> Option<Key> {
     })
 }
 
-/// Puts back the modifiers a console dropped from a bare Enter (see `held_keys.blood`).
-pub fn restore_modifiers(key: Key, shift: bool, ctrl: bool) -> Key {
-    if key.code != .Enter || key.shift || key.ctrl || key.alt || !shift { return key }
-    if ctrl { Key { code: .Char('m'), ctrl: true, shift: true } } else { Key { code: .Enter, shift: true } }
+/// Puts back the modifiers a console dropped or garbled (see `held_keys.blood`): a bare Enter for
+/// Shift+Enter, a plain digit for Ctrl+1, Ctrl+O for Ctrl+Shift+O, Escape for Ctrl+Shift+[.
+/// With Alt down nothing changes, so characters typed with AltGr stay characters.
+pub fn restore_modifiers(key: Key, shift: bool, ctrl: bool, alt: bool) -> Key {
+    if alt || key.alt { return key }
+    match key.code {
+        .Enter => {
+            if key.shift || key.ctrl || !shift { return key }
+            if ctrl { Key { code: .Char('m'), ctrl: true, shift: true } } else { Key { code: .Enter, shift: true } }
+        }
+        .Esc => if ctrl && shift { Key { code: .Char('['), ctrl: true, shift: true } } else { key }
+        .Char(c) => {
+            let chord = key.ctrl || (c >= '1' && c <= '9')
+            if ctrl && chord { Key { code: .Char(c), ctrl: true, shift } } else { key }
+        }
+        _ => key
+    }
 }
 
 fn to_shortcut_event(key: Key) -> input.ShortcutEvent {

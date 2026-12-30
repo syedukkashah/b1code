@@ -141,10 +141,16 @@ test "a paste keeps newlines and drops escape sequences" {
     }
 }
 
-test "a bare Enter gets back the modifiers held on the keyboard" {
+test "chords get back the modifiers held on the keyboard" {
     let enter = Key { code: .Enter }
-    assert restore_modifiers(enter.clone(), false, false) == enter
-    assert restore_modifiers(enter.clone(), true, false) == Key { code: .Enter, shift: true }
-    assert restore_modifiers(enter.clone(), true, true) == Key { code: .Char('m'), ctrl: true, shift: true }
-    assert restore_modifiers(Key { code: .Tab }, true, false) == Key { code: .Tab }
+    assert restore_modifiers(enter.clone(), false, false, false) == enter
+    assert restore_modifiers(enter.clone(), true, false, false) == Key { code: .Enter, shift: true }
+    assert restore_modifiers(enter.clone(), true, true, false) == Key { code: .Char('m'), ctrl: true, shift: true }
+    assert restore_modifiers(Key { code: .Char('1') }, false, true, false) == Key { code: .Char('1'), ctrl: true }
+    assert restore_modifiers(Key { code: .Char('o'), ctrl: true }, true, true, false) == Key { code: .Char('o'), ctrl: true, shift: true }
+    assert restore_modifiers(Key { code: .Esc }, true, true, false) == Key { code: .Char('['), ctrl: true, shift: true }
+    // Typed text, AltGr characters and other keys are left alone.
+    assert restore_modifiers(Key { code: .Char('1') }, false, false, false) == Key { code: .Char('1') }
+    assert restore_modifiers(Key { code: .Char('[') }, false, true, true) == Key { code: .Char('[') }
+    assert restore_modifiers(Key { code: .Tab }, true, false, false) == Key { code: .Tab }
 }

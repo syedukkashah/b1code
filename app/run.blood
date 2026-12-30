@@ -96,8 +96,8 @@ fn on_terminal_event(
     turns: std.sync.Channel<PendingTurn>,
 ) -> tui.Action needs { std.sys.Clock, HeldKeys } {
     if key_from_event(event) is .Some(key) {
-        let (shift, ctrl) = held_modifiers()
-        handle_key(mut app, restore_modifiers(key, shift, ctrl))
+        let (shift, ctrl, alt) = held_modifiers()
+        handle_key(mut app, restore_modifiers(key, shift, ctrl, alt))
     } else if event is .Paste { span } {
         let from = span.off.to_u64()
         handle_paste(mut app, std.text.from_utf8_lossy(bytes[from..from + span.len.to_u64()]))
