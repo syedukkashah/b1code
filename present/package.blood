@@ -1,4 +1,7 @@
 Package {
     name: "present"
-    deps: [Dep { name: "provider" }]
+    deps: [
+        Dep { name: "provider" },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
 }

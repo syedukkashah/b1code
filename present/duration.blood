@@ -1,0 +1,26 @@
+// Converts the duration shapes server settings can hold into whole seconds. Missing values fall
+// back to zero instead of failing the initial render. Ported from r1code `src/duration.rs`.
+namespace present
+
+/// The possible duration encodings the TUI may receive from server settings.
+@derive(Copy, Show)
+pub enum DurationInput {
+    /// A live/raw millisecond value.
+    Millis(f64),
+    /// A JSON-decoded `{ _tag: "Millis", millis }` record.
+    JsonMillis(f64),
+    /// A missing value.
+    None,
+}
+
+/// Convert a duration value into whole seconds, rounding to the nearest second.
+/// Non-finite and missing values collapse to `0`.
+pub fn duration_to_seconds(duration: DurationInput) -> i64 {
+    let millis = match duration {
+        .Millis(value) => value
+        .JsonMillis(value) => value
+        .None => return 0
+    }
+    if !millis.is_finite() { return 0 }
+    (millis / 1000.0).round().to_i64()
+}

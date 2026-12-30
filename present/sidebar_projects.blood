@@ -1,0 +1,54 @@
+// Pure helpers for managing the set of expanded projects in the sidebar and for deciding what
+// pressing a project row should do. Ported from r1code `src/sidebar_projects.rs`.
+//
+// Blood has no plain type aliases, so r1code's `ExpandedProjectIds` is written out as
+// `std.BTreeSet<str>`, an ordered set.
+namespace present
+
+/// Ensure `project_id` is in the expanded set, returning the (possibly unchanged) set.
+pub fn ensure_project_expanded(expanded: std.BTreeSet<str>, project_id: str) -> std.BTreeSet<str> {
+    let next = expanded.clone()
+    next.insert(project_id.clone())
+    next
+}
+
+/// Remove `project_id` from the expanded set.
+pub fn collapse_project(expanded: std.BTreeSet<str>, project_id: str) -> std.BTreeSet<str> {
+    let next = expanded.clone()
+    next.remove(project_id)
+    next
+}
+
+/// Drop expanded ids that are no longer present in `project_ids`.
+pub fn prune_expanded_projects(expanded: std.BTreeSet<str>, project_ids: Vec<str>) -> std.BTreeSet<str> {
+    let next: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in project_ids {
+        if expanded.contains(id) { next.insert(id.clone()) }
+    }
+    next
+}
+
+/// Toggle expansion when a project row is pressed.
+pub fn resolve_project_expansion_on_row_press(
+    expanded: std.BTreeSet<str>,
+    project_id: str,
+    is_project_active: bool,
+) -> std.BTreeSet<str> {
+    if !expanded.contains(project_id) { return ensure_project_expanded(expanded, project_id) }
+    if is_project_active { collapse_project(expanded, project_id) } else { expanded.clone() }
+}
+
+/// The primary action a project's enter/press should perform.
+@derive(Copy, Eq, Show)
+pub enum ProjectPrimaryAction { OpenProjectPath, ExpandProject, FocusThreads, CreateThread }
+
+/// Decide the primary action for the active project.
+pub fn resolve_project_primary_action(
+    active_project_id: Option<str>,
+    expanded: std.BTreeSet<str>,
+    thread_count: u64,
+) -> ProjectPrimaryAction {
+    let .Some(active) = active_project_id else { return .OpenProjectPath }
+    if !expanded.contains(active) { return .ExpandProject }
+    if thread_count > 0 { .FocusThreads } else { .CreateThread }
+}

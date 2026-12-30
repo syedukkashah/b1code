@@ -1,0 +1,39 @@
+namespace present
+
+test "request kind takes priority" {
+    let e = WorkLogEntry {}
+    e.request_kind = .Some("command")
+    assert resolve_work_entry_icon(e) == "\u{f0185}"
+    e.request_kind = .Some("file-read")
+    assert resolve_work_entry_icon(e) == "\u{f0208}"
+    e.request_kind = .Some("file-change")
+    assert resolve_work_entry_icon(e) == "\u{f03eb}"
+}
+
+test "item type web and image" {
+    let e = WorkLogEntry {}
+    e.item_type = .Some("web_search")
+    assert resolve_work_entry_icon(e) == "\u{f059f}"
+    e.item_type = .Some("image_view")
+    assert resolve_work_entry_icon(e) == "\u{f02e9}"
+}
+
+test "command label heuristic" {
+    let e = WorkLogEntry { label: "Run tests complete" }
+    assert resolve_work_entry_icon(e) == "\u{f0185}"
+}
+
+test "changed files implies file change" {
+    let e = WorkLogEntry { label: "did something", changed_files: ["a.rs"] }
+    assert resolve_work_entry_icon(e) == "\u{f03eb}"
+}
+
+test "falls back to tone then default" {
+    // "pondering" matches no heuristic, so it falls to tone.
+    let e = WorkLogEntry { label: "pondering", tone: .Some("error") }
+    assert resolve_work_entry_icon(e) == "\u{f0026}"
+    e.tone = .Some("thinking")
+    assert resolve_work_entry_icon(e) == "\u{f06a9}"
+    e.tone = .None
+    assert resolve_work_entry_icon(e) == "\u{f04c5}"
+}

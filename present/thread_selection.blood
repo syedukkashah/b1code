@@ -1,0 +1,32 @@
+// Draft and pending thread selection rules. Ported from r1code `src/thread_selection.rs`.
+namespace present
+
+pub const DRAFT_THREAD_ID_PREFIX: str = "draft-thread:"
+
+/// Whether a thread id refers to a not-yet-persisted draft thread.
+pub fn is_draft_thread_id(thread_id: Option<str>) -> bool {
+    if thread_id is .Some(id) { id.starts_with(DRAFT_THREAD_ID_PREFIX) } else { false }
+}
+
+/// Inputs for [[should_clear_pending_created_thread]].
+pub struct ClearPendingInput {
+    pub pending_created_thread_id: Option<str>,
+    pub selected_thread_id: Option<str>,
+    pub thread_ids: Vec<str>,
+}
+
+/// Whether the "pending created thread" bookkeeping should be cleared.
+pub fn should_clear_pending_created_thread(input: ClearPendingInput) -> bool {
+    let .Some(pending) = input.pending_created_thread_id else { return false }
+    if input.thread_ids.contains(pending) { return true }
+    let .Some(selected) = input.selected_thread_id else { return false }
+    selected != pending && !selected.starts_with(DRAFT_THREAD_ID_PREFIX)
+}
+
+/// Whether the welcome-bootstrap selection should be applied.
+pub fn should_apply_welcome_bootstrap_selection(
+    has_handled_welcome_bootstrap: bool,
+    current_selection_id: Option<str>,
+) -> bool {
+    !has_handled_welcome_bootstrap && current_selection_id.is_none()
+}

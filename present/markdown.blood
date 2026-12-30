@@ -1,0 +1,131 @@
+// Splits message text into markdown and fenced-code segments and resolves code-fence info
+// strings to syntax-highlight filetypes. Ported from r1code `src/markdown.rs`.
+namespace present
+
+/// A segment of a rendered message: either inline markdown or a fenced code block.
+@derive(Eq, Show)
+pub enum MessageMarkdownSegment {
+    Markdown { content: str },
+    Code { content: str, language: Option<str> },
+}
+
+struct FenceState { marker: u8, length: u64, language: Option<str> }
+
+/// The number of `marker` bytes in `line` starting at byte `from`.
+fn run_length(line: str, from: u64, marker: u8) -> u64 {
+    let at = from
+    while at < line.len() && line.byte(at) == marker { at = at + 1 }
+    at - from
+}
+
+/// The first whitespace- or `{`-delimited token of a fence's info string.
+fn fence_language(info: str) -> Option<str> {
+    let token = ""
+    for c in info.trim().chars() {
+        if std.text.is_whitespace(c) || c == '{' { break }
+        token.push_char(c)
+    }
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+/// Parse a code-fence opener (three or more backticks or tildes, up to 3 leading spaces).
+fn parse_fence_start(line: str) -> Option<FenceState> {
+    let indent = run_length(line, 0, ' ')
+    if indent > 3 || indent == line.len() { return .None }
+    let marker = line.byte(indent)
+    if marker != '`' && marker != '~' { return .None }
+    let length = run_length(line, indent, marker)
+    if length < 3 { return .None }
+    .Some(FenceState { marker, length, language: fence_language(line[indent + length..line.len()]) })
+}
+
+/// Whether `line` closes the fence described by `state`.
+fn is_fence_end(line: str, state: FenceState) -> bool {
+    let indent = run_length(line, 0, ' ')
+    if indent > 3 { return false }
+    let run = run_length(line, indent, state.marker)
+    if run < state.length { return false }
+    line[indent + run..line.len()].trim().is_empty()
+}
+
+fn flush_markdown(mut segments: Vec<MessageMarkdownSegment>, mut lines: Vec<str>) {
+    if lines.is_empty() { return }
+    segments.push(.Markdown { content: std.text.join(lines, "\n") })
+    lines.clear()
+}
+
+/// Split message text into markdown and fenced-code segments.
+pub fn parse_message_markdown_segments(content: str) -> Vec<MessageMarkdownSegment> {
+    let segments: Vec<MessageMarkdownSegment> = []
+    if content.is_empty() { return segments }
+
+    let markdown_lines: Vec<str> = []
+    let code_lines: Vec<str> = []
+    let fence_state: Option<FenceState> = .None
+
+    // Split on \r\n or \n (mirrors the JS `/\r?\n/`).
+    for line in content.replace("\r\n", "\n").split("\n") {
+        if fence_state is .Some(state) {
+            if is_fence_end(line, state) {
+                segments.push(.Code { content: std.text.join(code_lines, "\n"), language: state.language.clone() })
+                code_lines.clear()
+                fence_state = .None
+            } else {
+                code_lines.push(line.clone())
+            }
+            continue
+        }
+        match parse_fence_start(line) {
+            .None => markdown_lines.push(line.clone())
+            .Some(next) => {
+                flush_markdown(mut segments, mut markdown_lines)
+                fence_state = .Some(next)
+            }
+        }
+    }
+
+    if fence_state is .Some(state) {
+        // An unclosed fence is code until the end.
+        segments.push(.Code { content: std.text.join(code_lines, "\n"), language: state.language.clone() })
+    } else {
+        flush_markdown(mut segments, mut markdown_lines)
+    }
+    segments
+}
+
+/// Resolve an info string's first token to a filetype, or `.None` when it has no token.
+pub fn info_string_to_filetype(info_string: str) -> Option<str> {
+    let words = info_string.split_whitespace()
+    if words.is_empty() { return .None }
+    let token = words[0].lower()
+    while token.starts_with(".") { token = token.strip_prefix(".") ?? "" }
+    if token.is_empty() { return .None }
+    if token == "dockerfile" { return .Some(token) }
+    let parts = token.split(".")
+    match parts[parts.len() - 1] {
+        "go" => .Some("go")
+        "js" => .Some("javascript")
+        "jsx" => .Some("javascriptreact")
+        "md" => .Some("markdown")
+        "patch" => .Some("diff")
+        "py" => .Some("python")
+        "rs" => .Some("rust")
+        "ts" => .Some("typescript")
+        "tsx" => .Some("typescriptreact")
+        _ => .Some(token)
+    }
+}
+
+/// Resolve a fence language to a syntax-highlight filetype.
+pub fn resolve_code_block_filetype(language: Option<str>) -> Option<str> {
+    let .Some(info) = language else { return .None }
+    let normalized = info.trim().lower()
+    if normalized.is_empty() { return .None }
+    if normalized == "udiff" || normalized == "unified-diff" { return .Some("diff") }
+    .Some(info_string_to_filetype(info) ?? normalized)
+}
+
+/// Whether a resolved filetype should be rendered with diff styling.
+pub fn is_diff_like_code_block_filetype(filetype: Option<str>) -> bool {
+    if filetype is .Some(name) { name == "diff" } else { false }
+}

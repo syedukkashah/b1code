@@ -1,0 +1,21 @@
+namespace present
+
+test "accepts live durations" {
+    assert duration_to_seconds(.Millis(30000.0)) == 30
+}
+
+test "accepts json decoded millisecond durations" {
+    assert duration_to_seconds(.JsonMillis(45000.0)) == 45
+}
+
+test "accepts raw millisecond values" {
+    assert duration_to_seconds(.Millis(12500.0)) == 13
+}
+
+test "falls back to zero for missing values" {
+    assert duration_to_seconds(.None) == 0
+}
+
+test "falls back to zero for non finite" {
+    assert duration_to_seconds(.Millis(std.f64.NAN)) == 0
+}

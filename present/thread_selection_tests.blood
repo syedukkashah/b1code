@@ -1,0 +1,37 @@
+namespace present
+
+test "recognizes draft thread ids" {
+    assert is_draft_thread_id(.Some("${DRAFT_THREAD_ID_PREFIX}abc"))
+    assert !is_draft_thread_id(.Some("thread-123"))
+    assert !is_draft_thread_id(.None)
+}
+
+test "keeps pending while draft still selected" {
+    assert !should_clear_pending_created_thread(ClearPendingInput {
+        pending_created_thread_id: .Some("thread-new"),
+        selected_thread_id: .Some("${DRAFT_THREAD_ID_PREFIX}thread-new"),
+        thread_ids: ["thread-a", "thread-b"],
+    })
+}
+
+test "clears pending once created thread exists" {
+    assert should_clear_pending_created_thread(ClearPendingInput {
+        pending_created_thread_id: .Some("thread-new"),
+        selected_thread_id: .Some("thread-new"),
+        thread_ids: ["thread-a", "thread-new"],
+    })
+}
+
+test "clears pending after navigating to another real thread" {
+    assert should_clear_pending_created_thread(ClearPendingInput {
+        pending_created_thread_id: .Some("thread-new"),
+        selected_thread_id: .Some("thread-a"),
+        thread_ids: ["thread-a", "thread-b"],
+    })
+}
+
+test "applies welcome bootstrap only before own selection" {
+    assert should_apply_welcome_bootstrap_selection(false, .None)
+    assert !should_apply_welcome_bootstrap_selection(true, .None)
+    assert !should_apply_welcome_bootstrap_selection(false, .Some("thread-a"))
+}

@@ -1,0 +1,38 @@
+namespace present
+
+fn expanded_set(values: Vec<str>) -> std.BTreeSet<str> {
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for value in values { ids.insert(value.clone()) }
+    ids
+}
+
+test "expands collapsed active project" {
+    let expanded = resolve_project_expansion_on_row_press(expanded_set([]), "project-a", true)
+    assert expanded == expanded_set(["project-a"])
+}
+
+test "collapses expanded active project" {
+    let expanded = resolve_project_expansion_on_row_press(expanded_set(["project-a"]), "project-a", true)
+    assert expanded == expanded_set([])
+}
+
+test "keeps expanded inactive project open" {
+    let expanded = resolve_project_expansion_on_row_press(expanded_set(["project-a"]), "project-a", false)
+    assert expanded == expanded_set(["project-a"])
+}
+
+test "prunes deleted projects" {
+    let expanded = prune_expanded_projects(expanded_set(["project-a", "project-b"]), ["project-a"])
+    assert expanded == expanded_set(["project-a"])
+}
+
+test "reopens collapsed active project before focusing threads" {
+    assert resolve_project_primary_action(.Some("project-a"), expanded_set([]), 3) == .ExpandProject
+}
+
+test "focuses threads only when expanded" {
+    let expanded = expanded_set(["project-a"])
+    assert resolve_project_primary_action(.Some("project-a"), expanded, 3) == .FocusThreads
+    assert resolve_project_primary_action(.Some("project-a"), expanded, 0) == .CreateThread
+    assert resolve_project_primary_action(.None, expanded_set([]), 0) == .OpenProjectPath
+}

@@ -1,0 +1,23 @@
+// Thread title truncation. Ported from r1code `src/thread_title.rs`.
+namespace present
+
+pub const DEFAULT_THREAD_TITLE: str = "New thread"
+
+/// Trim `text` and truncate it to `max_length` characters, appending `...` when
+/// it overflows. Length is measured in Unicode scalar values.
+pub fn truncate_title(text: str, max_length: u64) -> str {
+    let trimmed = text.trim()
+    let head = ""
+    let count: u64 = 0
+    for c in trimmed.chars() {
+        if count == max_length { return "$head..." }
+        head.push_char(c)
+        count = count + 1
+    }
+    trimmed
+}
+
+/// Truncate a title for display at an explicit width.
+pub fn truncate_title_for_display(text: str, max_length: u64) -> str {
+    truncate_title(text, max_length)
+}

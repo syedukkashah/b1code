@@ -1,0 +1,56 @@
+namespace present
+
+fn md(content: str) -> MessageMarkdownSegment { .Markdown { content: content.clone() } }
+
+fn code(content: str, language: str) -> MessageMarkdownSegment {
+    .Code { content: content.clone(), language: .Some(language.clone()) }
+}
+
+fn resolves_to(language: str, filetype: str) -> bool {
+    resolve_code_block_filetype(.Some(language.clone())) == Option.Some(filetype.clone())
+}
+
+test "keeps plain markdown as a single segment" {
+    assert parse_message_markdown_segments("hello\n\nworld") == [md("hello\n\nworld")]
+}
+
+test "extracts fenced code blocks and language" {
+    assert parse_message_markdown_segments("before\n```ts\nconst x = 1;\n```\nafter")
+        == [md("before"), code("const x = 1;", "ts"), md("after")]
+}
+
+test "supports tilde fences and ignores extra info strings" {
+    assert parse_message_markdown_segments("~~~typescript title=example.ts\nconsole.log(1)\n~~~")
+        == [code("console.log(1)", "typescript")]
+}
+
+test "treats unclosed fences as code until end" {
+    assert parse_message_markdown_segments("```js\nconsole.log('x')") == [code("console.log('x')", "js")]
+}
+
+test "normalizes patch style fences to diff" {
+    assert resolves_to("patch", "diff")
+    assert resolves_to("udiff", "diff")
+    assert resolves_to("unified-diff", "diff")
+}
+
+test "normalizes info strings through filetype resolution" {
+    assert resolves_to("js", "javascript")
+    assert resolves_to("jsx", "javascriptreact")
+    assert resolves_to("ts", "typescript")
+    assert resolves_to("tsx", "typescriptreact")
+    assert resolves_to("py", "python")
+    assert resolves_to("main.rs", "rust")
+    assert resolves_to("Dockerfile", "dockerfile")
+    assert resolves_to("go", "go")
+}
+
+test "detects diff like filetypes" {
+    assert is_diff_like_code_block_filetype(.Some("diff"))
+    assert !is_diff_like_code_block_filetype(.Some("typescript"))
+    assert !is_diff_like_code_block_filetype(.None)
+}
+
+test "empty content yields no segments" {
+    assert parse_message_markdown_segments("").is_empty()
+}

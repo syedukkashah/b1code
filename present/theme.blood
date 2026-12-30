@@ -1,0 +1,246 @@
+// The default dark and light palettes and theme details.
+// Ported from r1code `src/theme.rs`. ratatui's `Color` becomes `ui.tokens.PackedColor`, the color
+// type `tui` styles take. `Color::Reset` becomes `PackedColor.default()`.
+namespace present
+
+pub const DEFAULT_TUI_THEME_ID: str = "default"
+pub const TERMINAL_MATCH_THEME_ID: str = "terminal-match"
+
+/// Light or dark mode.
+@derive(Copy, Eq, Show)
+pub enum ThemeMode { Dark, Light }
+
+fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let c = std.text.ascii_lower(b)
+    if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else { .None }
+}
+
+/// The color channel written by the hex digits at bytes `hi` and `lo` of `hex`.
+fn hex_channel(hex: str, hi: u64, lo: u64) -> Option<u8> {
+    match (hex_digit(hex.byte(hi)), hex_digit(hex.byte(lo))) {
+        (.Some(h), .Some(l)) => .Some(h * 16 + l)
+        _ => .None
+    }
+}
+
+/// Parse a CSS-style hex color (`#rgb`, `#rrggbb`, or `#rrggbbaa`). Alpha is ignored.
+/// `transparent` and malformed values resolve to the terminal's default color.
+pub fn parse_hex_color(value: str) -> ui.tokens.PackedColor {
+    let trimmed = value.trim()
+    if trimmed.eq_ignore_ascii_case("transparent") { return ui.tokens.PackedColor.default() }
+    let hex = trimmed.strip_prefix("#") ?? trimmed.clone()
+    let channels = match hex.len() {
+        3 => (hex_channel(hex, 0, 0), hex_channel(hex, 1, 1), hex_channel(hex, 2, 2))
+        6 | 8 => (hex_channel(hex, 0, 1), hex_channel(hex, 2, 3), hex_channel(hex, 4, 5))
+        _ => return ui.tokens.PackedColor.default()
+    }
+    match channels {
+        (.Some(r), .Some(g), .Some(b)) => ui.tokens.PackedColor.rgb(r, g, b)
+        _ => ui.tokens.PackedColor.default()
+    }
+}
+
+/// The full color palette (every key from `DEFAULT_DARK_PALETTE`) plus the
+/// theme-detail colors the renderer needs.
+@derive(Copy, Show)
+pub struct Palette {
+    pub mode: ThemeMode,
+    // Surfaces
+    pub canvas: ui.tokens.PackedColor,
+    pub sidebar: ui.tokens.PackedColor,
+    pub main: ui.tokens.PackedColor,
+    pub surface: ui.tokens.PackedColor,
+    pub surface_alt: ui.tokens.PackedColor,
+    pub input: ui.tokens.PackedColor,
+    pub surface_user: ui.tokens.PackedColor,
+    pub surface_plan: ui.tokens.PackedColor,
+    pub surface_warn: ui.tokens.PackedColor,
+    pub surface_info: ui.tokens.PackedColor,
+    pub footer: ui.tokens.PackedColor,
+    pub diff: ui.tokens.PackedColor,
+    pub popup: ui.tokens.PackedColor,
+    pub border: ui.tokens.PackedColor,
+    pub divider: ui.tokens.PackedColor,
+    // Controls
+    pub control_hover: ui.tokens.PackedColor,
+    pub control_active: ui.tokens.PackedColor,
+    pub control_active_strong: ui.tokens.PackedColor,
+    pub control_inset: ui.tokens.PackedColor,
+    pub control_inset_hover: ui.tokens.PackedColor,
+    // Composer
+    pub composer_panel: ui.tokens.PackedColor,
+    pub composer_border: ui.tokens.PackedColor,
+    pub composer_border_muted: ui.tokens.PackedColor,
+    pub composer_send: ui.tokens.PackedColor,
+    pub composer_send_hover: ui.tokens.PackedColor,
+    pub composer_stop: ui.tokens.PackedColor,
+    pub composer_stop_hover: ui.tokens.PackedColor,
+    // Text / accents
+    pub accent: ui.tokens.PackedColor,
+    pub cursor: ui.tokens.PackedColor,
+    pub selection: ui.tokens.PackedColor,
+    pub selection_active: ui.tokens.PackedColor,
+    pub text: ui.tokens.PackedColor,
+    pub muted: ui.tokens.PackedColor,
+    pub subtle: ui.tokens.PackedColor,
+    pub success: ui.tokens.PackedColor,
+    pub info: ui.tokens.PackedColor,
+    pub warning: ui.tokens.PackedColor,
+    pub claude: ui.tokens.PackedColor,
+    pub mac_red: ui.tokens.PackedColor,
+    pub mac_yellow: ui.tokens.PackedColor,
+    pub mac_green: ui.tokens.PackedColor,
+    // Theme details
+    pub status_awaiting_input: ui.tokens.PackedColor,
+    pub status_working: ui.tokens.PackedColor,
+    pub status_plan_ready: ui.tokens.PackedColor,
+    pub status_pulse: ui.tokens.PackedColor,
+    pub code_block_bg: ui.tokens.PackedColor,
+    pub code_block_language: ui.tokens.PackedColor,
+    pub send_dot_idle: ui.tokens.PackedColor,
+    pub send_dot_active: ui.tokens.PackedColor,
+    pub work_entry_error_accent: ui.tokens.PackedColor,
+    pub selected_text: ui.tokens.PackedColor,
+    pub diff_added_bg: ui.tokens.PackedColor,
+    pub diff_removed_bg: ui.tokens.PackedColor,
+    pub diff_added_sign: ui.tokens.PackedColor,
+    pub diff_removed_sign: ui.tokens.PackedColor,
+}
+
+/// The default dark palette (verbatim from `DEFAULT_DARK_PALETTE` + `DEFAULT_THEME_DETAILS`).
+pub fn Palette.default_dark() -> Palette {
+    Palette {
+        mode: .Dark,
+        canvas: parse_hex_color("#171717"),
+        sidebar: parse_hex_color("#151515"),
+        main: parse_hex_color("#171717"),
+        surface: parse_hex_color("#1b1b1b"),
+        surface_alt: parse_hex_color("#1f1f1f"),
+        input: parse_hex_color("#111111"),
+        surface_user: parse_hex_color("#202020"),
+        surface_plan: parse_hex_color("#1f221c"),
+        surface_warn: parse_hex_color("#262016"),
+        surface_info: parse_hex_color("#1d2026"),
+        footer: parse_hex_color("#171717"),
+        diff: parse_hex_color("#1b1b1b"),
+        popup: parse_hex_color("#1c1c1c"),
+        border: parse_hex_color("#252525"),
+        divider: parse_hex_color("#2d2d2d"),
+        control_hover: parse_hex_color("#202020"),
+        control_active: parse_hex_color("#292929"),
+        control_active_strong: parse_hex_color("#1e1e1e"),
+        control_inset: parse_hex_color("#141414"),
+        control_inset_hover: parse_hex_color("#1a1a1a"),
+        composer_panel: parse_hex_color("#1a1a1a"),
+        composer_border: parse_hex_color("#2a3f95"),
+        composer_border_muted: parse_hex_color("#313131"),
+        composer_send: parse_hex_color("#2f438e"),
+        composer_send_hover: parse_hex_color("#3c57ba"),
+        composer_stop: parse_hex_color("#dc2626"),
+        composer_stop_hover: parse_hex_color("#ef4444"),
+        accent: parse_hex_color("#7c87ff"),
+        cursor: parse_hex_color("#d4d4d4"),
+        selection: parse_hex_color("#1f4f95"),
+        selection_active: parse_hex_color("#2b61b0"),
+        text: parse_hex_color("#f5f5f5"),
+        muted: parse_hex_color("#a3a3a3"),
+        subtle: parse_hex_color("#737373"),
+        success: parse_hex_color("#10b981"),
+        info: parse_hex_color("#3b82f6"),
+        warning: parse_hex_color("#f59e0b"),
+        claude: parse_hex_color("#d97757"),
+        mac_red: parse_hex_color("#ff5f57"),
+        mac_yellow: parse_hex_color("#febc2e"),
+        mac_green: parse_hex_color("#28c840"),
+        status_awaiting_input: parse_hex_color("#818cf8"),
+        status_working: parse_hex_color("#7dd3fc"),
+        status_plan_ready: parse_hex_color("#a78bfa"),
+        status_pulse: parse_hex_color("#3b82f6"),
+        code_block_bg: parse_hex_color("#101010"),
+        code_block_language: parse_hex_color("#8a8a8a"),
+        send_dot_idle: parse_hex_color("#6b7280"),
+        send_dot_active: parse_hex_color("#d1d5db"),
+        work_entry_error_accent: parse_hex_color("#fda4af"),
+        selected_text: parse_hex_color("#f5f5f5"),
+        diff_added_bg: parse_hex_color("#173124"),
+        diff_removed_bg: parse_hex_color("#3a1f1f"),
+        diff_added_sign: parse_hex_color("#4ade80"),
+        diff_removed_sign: parse_hex_color("#f87171"),
+    }
+}
+
+/// The default light palette (verbatim from `DEFAULT_LIGHT_PALETTE`; keys not overridden
+/// inherit the shared theme details).
+pub fn Palette.default_light() -> Palette {
+    Palette {
+        mode: .Light,
+        canvas: parse_hex_color("#f5f5f5"),
+        sidebar: parse_hex_color("#eeeeee"),
+        main: parse_hex_color("#f7f7f7"),
+        surface: parse_hex_color("#ffffff"),
+        surface_alt: parse_hex_color("#f1f1f1"),
+        input: parse_hex_color("#ffffff"),
+        surface_user: parse_hex_color("#ececec"),
+        surface_plan: parse_hex_color("#eef6ec"),
+        surface_warn: parse_hex_color("#fff5e6"),
+        surface_info: parse_hex_color("#eef4ff"),
+        footer: parse_hex_color("#f7f7f7"),
+        diff: parse_hex_color("#fafafa"),
+        popup: parse_hex_color("#ffffff"),
+        border: parse_hex_color("#dddddd"),
+        divider: parse_hex_color("#d8d8d8"),
+        control_hover: parse_hex_color("#ebebeb"),
+        control_active: parse_hex_color("#e2e2e2"),
+        control_active_strong: parse_hex_color("#cdcdcd"),
+        control_inset: parse_hex_color("#e7e7e7"),
+        control_inset_hover: parse_hex_color("#dddddd"),
+        composer_panel: parse_hex_color("#ffffff"),
+        composer_border: parse_hex_color("#0891b2"),
+        composer_border_muted: parse_hex_color("#d0d0d0"),
+        composer_send: parse_hex_color("#60a5fa"),
+        composer_send_hover: parse_hex_color("#3b82f6"),
+        composer_stop: parse_hex_color("#dc2626"),
+        composer_stop_hover: parse_hex_color("#ef4444"),
+        accent: parse_hex_color("#0891b2"),
+        cursor: parse_hex_color("#a3a3a3"),
+        selection: parse_hex_color("#dbeafe"),
+        selection_active: parse_hex_color("#bfdbfe"),
+        text: parse_hex_color("#171717"),
+        muted: parse_hex_color("#666666"),
+        subtle: parse_hex_color("#8a8a8a"),
+        success: parse_hex_color("#059669"),
+        info: parse_hex_color("#2563eb"),
+        warning: parse_hex_color("#d97706"),
+        claude: parse_hex_color("#c96d4d"),
+        mac_red: parse_hex_color("#ff5f57"),
+        mac_yellow: parse_hex_color("#febc2e"),
+        mac_green: parse_hex_color("#28c840"),
+        status_awaiting_input: parse_hex_color("#818cf8"),
+        status_working: parse_hex_color("#7dd3fc"),
+        status_plan_ready: parse_hex_color("#a78bfa"),
+        status_pulse: parse_hex_color("#3b82f6"),
+        code_block_bg: parse_hex_color("#101010"),
+        code_block_language: parse_hex_color("#8a8a8a"),
+        send_dot_idle: parse_hex_color("#6b7280"),
+        send_dot_active: parse_hex_color("#d1d5db"),
+        work_entry_error_accent: parse_hex_color("#fda4af"),
+        selected_text: parse_hex_color("#171717"),
+        diff_added_bg: parse_hex_color("#173124"),
+        diff_removed_bg: parse_hex_color("#3a1f1f"),
+        diff_added_sign: parse_hex_color("#4ade80"),
+        diff_removed_sign: parse_hex_color("#f87171"),
+    }
+}
+
+/// Resolve a palette for a theme mode.
+pub fn Palette.for_mode(mode: ThemeMode) -> Palette {
+    match mode {
+        .Dark => Palette.default_dark()
+        .Light => Palette.default_light()
+    }
+}
+
+impl std.Default for Palette {
+    fn default() -> Palette { Palette.default_dark() }
+}

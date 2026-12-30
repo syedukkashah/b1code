@@ -1,0 +1,52 @@
+namespace present
+
+test "keeps full layout in wide terminals" {
+    let layout = resolve_responsive_layout(160, false)
+    assert !layout.show_sidebar_toggle
+    assert !layout.sidebar_forced_collapsed
+    assert !layout.sidebar_collapsed
+    assert layout.sidebar_width == TUI_SIDEBAR_WIDTH
+    assert layout.show_sidebar
+    assert layout.show_window_dots
+    assert layout.sidebar_title == "R1 Code"
+    assert layout.show_header_project_badge
+    assert layout.show_composer_traits_label
+    assert layout.show_composer_dividers
+}
+
+test "allows manual collapse before forcing" {
+    let layout = resolve_responsive_layout(106, true)
+    assert layout.show_sidebar_toggle
+    assert !layout.sidebar_forced_collapsed
+    assert layout.sidebar_collapsed
+    assert layout.sidebar_width == 0
+    assert !layout.show_sidebar
+    assert layout.sidebar_title == "R1"
+}
+
+test "forces sidebar closed in narrow terminals" {
+    let layout = resolve_responsive_layout(78, false)
+    assert layout.show_sidebar_toggle
+    assert layout.sidebar_forced_collapsed
+    assert layout.sidebar_collapsed
+    assert !layout.show_sidebar
+}
+
+test "keeps sidebar open with room for full layout" {
+    let layout = resolve_responsive_layout(86, false)
+    assert layout.show_sidebar_toggle
+    assert !layout.sidebar_forced_collapsed
+    assert !layout.sidebar_collapsed
+    assert layout.show_sidebar
+    assert layout.sidebar_title == "R1 Code"
+}
+
+test "collapses traits label before other footer labels" {
+    let layout = resolve_responsive_layout(104, false)
+    assert layout.show_sidebar
+    assert layout.show_composer_mode_labels
+    assert layout.show_composer_model_label
+    assert !layout.show_composer_traits_label
+    assert layout.show_composer_dividers
+    assert !layout.show_sidebar_toggle
+}

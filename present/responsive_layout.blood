@@ -1,0 +1,61 @@
+// Resolves which parts of the UI fit the viewport. Ported from r1code `src/responsive_layout.rs`.
+namespace present
+
+pub const TUI_SIDEBAR_WIDTH: i32 = 34
+
+const SIDEBAR_TOGGLE_MAX_MAIN_COLUMNS: i32 = 56
+const SIDEBAR_FORCE_COLLAPSE_MAX_MAIN_COLUMNS: i32 = 44
+const COMPOSER_MODE_LABEL_MIN_MAIN_COLUMNS: i32 = 44
+const COMPOSER_MODEL_LABEL_MIN_MAIN_COLUMNS: i32 = 62
+const COMPOSER_TRAITS_LABEL_MIN_MAIN_COLUMNS: i32 = 72
+
+/// The resolved responsive layout for the current viewport width.
+@derive(Eq, Show)
+pub struct ResponsiveLayout {
+    pub show_sidebar_toggle: bool,
+    pub sidebar_forced_collapsed: bool,
+    pub sidebar_collapsed: bool,
+    pub sidebar_width: i32,
+    pub show_sidebar: bool,
+    pub show_window_dots: bool,
+    pub show_sidebar_alpha_badge: bool,
+    pub sidebar_title: str,
+    pub show_header_project_badge: bool,
+    pub show_composer_mode_labels: bool,
+    pub show_composer_model_label: bool,
+    pub show_composer_traits_label: bool,
+    pub show_composer_dividers: bool,
+}
+
+/// Resolve the responsive layout from the viewport width and the sidebar
+/// collapse preference.
+pub fn resolve_responsive_layout(viewport_columns: i32, sidebar_collapsed_preference: bool) -> ResponsiveLayout {
+    let open_sidebar_main_panel_columns = viewport_columns - TUI_SIDEBAR_WIDTH - 1
+    let show_sidebar_toggle = open_sidebar_main_panel_columns <= SIDEBAR_TOGGLE_MAX_MAIN_COLUMNS
+        || sidebar_collapsed_preference
+    let sidebar_forced_collapsed = open_sidebar_main_panel_columns <= SIDEBAR_FORCE_COLLAPSE_MAX_MAIN_COLUMNS
+    let sidebar_collapsed = sidebar_forced_collapsed || (show_sidebar_toggle && sidebar_collapsed_preference)
+    let main_panel_columns = if sidebar_collapsed { viewport_columns } else { open_sidebar_main_panel_columns }
+    let show_sidebar = !sidebar_collapsed
+    let show_composer_mode_labels = main_panel_columns >= COMPOSER_MODE_LABEL_MIN_MAIN_COLUMNS
+    let show_composer_model_label = main_panel_columns >= COMPOSER_MODEL_LABEL_MIN_MAIN_COLUMNS
+    let show_composer_traits_label = main_panel_columns >= COMPOSER_TRAITS_LABEL_MIN_MAIN_COLUMNS
+
+    ResponsiveLayout {
+        show_sidebar_toggle,
+        sidebar_forced_collapsed,
+        sidebar_collapsed,
+        sidebar_width: if sidebar_collapsed { 0 } else { TUI_SIDEBAR_WIDTH },
+        show_sidebar,
+        show_window_dots: show_sidebar,
+        show_sidebar_alpha_badge: show_sidebar,
+        sidebar_title: if show_sidebar { "R1 Code" } else { "R1" },
+        show_header_project_badge: viewport_columns >= 144,
+        show_composer_mode_labels,
+        show_composer_model_label,
+        show_composer_traits_label,
+        show_composer_dividers: show_composer_mode_labels
+            || show_composer_model_label
+            || show_composer_traits_label,
+    }
+}

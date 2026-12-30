@@ -1,0 +1,108 @@
+// Maps a work-log entry to a Nerd Font glyph based on its request kind, item type, and a series
+// of label heuristics. Ported from r1code `src/work_entry_icons.rs`.
+namespace present
+
+/// The subset of a work-log entry the icon resolver inspects.
+@derive(Show)
+pub struct WorkLogEntry {
+    pub tool_title: Option<str> = .None,
+    pub label: str = "",
+    pub request_kind: Option<str> = .None,
+    pub item_type: Option<str> = .None,
+    pub command: Option<str> = .None,
+    pub changed_files: Vec<str> = [],
+    pub tone: Option<str> = .None,
+}
+
+const ICON_COMMAND: str = "\u{f0185}"
+const ICON_FILE_READ: str = "\u{f0208}"
+const ICON_FILE_CHANGE: str = "\u{f03eb}"
+const ICON_WEB: str = "\u{f059f}"
+const ICON_IMAGE: str = "\u{f02e9}"
+
+/// The label without a trailing `complete`/`completed` word, trimmed and lowercased.
+fn normalize_label(entry: WorkLogEntry) -> str {
+    let base = entry.tool_title.clone() ?? entry.label.clone()
+    let lowered = base.lower().trim_end()
+    for word in ["completed", "complete"] {
+        let head = lowered.strip_suffix(word) ?? continue
+        // Only strip a separate word: whitespace must come before it.
+        if head.trim_end().len() < head.len() { return head.trim() }
+    }
+    lowered.trim()
+}
+
+fn any_contains(label: str, needles: [str]) -> bool {
+    for needle in needles {
+        if label.contains(needle) { return true }
+    }
+    false
+}
+
+fn label_suggests_command(label: str) -> bool {
+    any_contains(label, [
+        "command", "terminal", "shell", "exec", "execute", "run", "test", "build", "install",
+        "start", "dev server",
+    ])
+}
+
+fn label_suggests_file_read(label: str) -> bool {
+    any_contains(label, [
+        "read", "view", "open", "inspect", "list", "ls", "glob", "grep", "find", "search file",
+        "scan workspace", "resource",
+    ])
+}
+
+fn label_suggests_file_change(label: str) -> bool {
+    any_contains(label, [
+        "write", "edit", "patch", "apply", "replace", "update", "create", "insert", "delete",
+        "remove", "move", "rename", "copy",
+    ])
+}
+
+fn label_suggests_web(label: str) -> bool {
+    any_contains(label, [
+        "web", "browser", "fetch", "http", "url", "search query", "search web", "navigate",
+        "click", "screenshot", "page",
+    ])
+}
+
+fn label_suggests_image(label: str) -> bool {
+    any_contains(label, ["image", "photo", "picture", "vision", "screenshot"])
+}
+
+/// Resolve the icon glyph for a work-log entry.
+pub fn resolve_work_entry_icon(entry: WorkLogEntry) -> str {
+    let label = normalize_label(entry)
+    let item_type = entry.item_type.clone() ?? ""
+
+    match entry.request_kind.clone() ?? "" {
+        "command" => return ICON_COMMAND
+        "file-read" => return ICON_FILE_READ
+        "file-change" => return ICON_FILE_CHANGE
+        _ => {}
+    }
+
+    if item_type == "web_search" { return ICON_WEB }
+    if item_type == "image_view" { return ICON_IMAGE }
+
+    if item_type == "command_execution" || entry.command.is_some() || label_suggests_command(label) {
+        return ICON_COMMAND
+    }
+    if item_type == "file_change" || !entry.changed_files.is_empty() || label_suggests_file_change(label) {
+        return ICON_FILE_CHANGE
+    }
+    if label_suggests_web(label) { return ICON_WEB }
+    if label_suggests_image(label) { return ICON_IMAGE }
+    if label_suggests_file_read(label) { return ICON_FILE_READ }
+
+    if item_type == "mcp_tool_call" { return "\u{f0493}" }
+    if item_type == "dynamic_tool_call" || item_type == "collab_agent_tool_call" { return "\u{f07b7}" }
+
+    match entry.tone.clone() ?? "" {
+        "error" => "\u{f0026}"
+        "thinking" => "\u{f06a9}"
+        "info" => "\u{f012c}"
+        _ => "\u{f04c5}"
+    }
+}

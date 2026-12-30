@@ -1,0 +1,24 @@
+namespace present
+
+fn repeat_a(count: u64) -> str {
+    let s = ""
+    for _ in 0..count { s.push("a") }
+    s
+}
+
+test "returns short titles untouched but trimmed" {
+    assert truncate_title("  hello  ", 50) == "hello"
+}
+
+test "truncates long titles with ellipsis" {
+    let truncated = truncate_title(repeat_a(60), 50)
+    let count: u64 = 0
+    for _ in truncated.chars() { count = count + 1 }
+    assert count == 53
+    assert truncated.ends_with("...")
+}
+
+test "keeps titles at the boundary" {
+    let exact = repeat_a(50)
+    assert truncate_title(exact, 50) == exact
+}
