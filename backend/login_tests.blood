@@ -44,6 +44,8 @@ layer StatusProcess(account: Account): AgentProcess {
         } else {
             r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"me@example.com","planType":"free"},"requiresOpenaiAuth":true}}"#
         }
+        // The model list can arrive first: reading continues until both are in.
+        assert !answered(r#"{"id":3,"result":{"data":[{"model":"gpt-6-luna","isDefault":true}]}}"#)
         assert answered(reply)
         .Exited { success: true, stderr: "" }
     }
@@ -52,7 +54,9 @@ layer StatusProcess(account: Account): AgentProcess {
 fn detected(account: Account) -> Vec<str> {
     let labels: Vec<str> = []
     provide { StatusProcess(account) } {
-        AdapterRegistry.production().detect_logins { kind, status => labels.push(status.describe(kind)) }
+        AdapterRegistry.production().detect_logins { event =>
+            if event is .LoginDetected { kind, status } { labels.push(status.describe(kind)) }
+        }
     }
     labels
 }
@@ -74,7 +78,7 @@ test "failed checks stay unknown" {
 test "a mock registry checks nothing" {
     provide { StatusProcess(.Subscribed) } {
         let calls: u64 = 0
-        AdapterRegistry.all_fallback().detect_logins { kind, status => calls = calls + 1 }
+        AdapterRegistry.all_fallback().detect_logins { event => calls = calls + 1 }
         assert calls == 0
     }
 }
@@ -99,4 +103,13 @@ test "a codex account error gives no answer and a custom provider is unknown" {
     assert parse_codex_account(error).is_none()
     let custom = std.json.Value.parse(r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}"#) catch { _ => .Null }
     assert parse_codex_account(custom) == .Some(.Unknown)
+}
+
+test "model list keeps plain ids and puts the default first" {
+    let reply = std.json.Value.parse("{\"id\":3,\"result\":{\"data\":[{\"model\":\"gpt-5.6-luna\",\"displayName\":\"GPT-5.6 Luna\"},{\"model\":\"gpt-6-luna\",\"isDefault\":true},{\"model\":\"--oops\"},{\"model\":\"secret\",\"hidden\":true}]}}")?
+    let models = parse_codex_models(reply)
+    assert models.len() == 2
+    assert models[0].slug == "gpt-6-luna"
+    assert models[0].name == "gpt-6-luna"
+    assert models[1].name == "GPT-5.6 Luna"
 }

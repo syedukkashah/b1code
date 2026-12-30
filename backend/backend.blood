@@ -34,6 +34,8 @@ pub enum ProviderEvent {
     Failed(str),
     /// A provider's login was detected. Not part of any turn.
     LoginDetected { kind: provider.ProviderKind, status: LoginStatus },
+    /// The models the logged-in account offers, its default first.
+    ModelsDetected { kind: provider.ProviderKind, models: Vec<provider.ProviderModel> },
 }
 
 /// Runs a turn for a provider that has no installed CLI.

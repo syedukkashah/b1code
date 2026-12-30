@@ -39,8 +39,8 @@ fn report_logins(
     events: std.sync.Channel<backend.ProviderEvent>,
 ) needs { backend.AgentProcess } {
     let sink = events.sink()
-    registry.detect_logins { kind, status =>
-        let _ = sink.send(.LoginDetected { kind, status: status.clone() })
+    registry.detect_logins { event =>
+        let _ = sink.send(event.clone())
     }
     std.sync.Sink.release(move sink)
 }
@@ -126,9 +126,10 @@ pub fn run_headless(prompt: str) -> str needs {
 
     let out = "provider: ${app.draft_provider.display_name()} (real CLI: ${app.provider_is_real()})\n"
     out.push("runtime: ${app.draft_runtime.label()}\n")
-    registry.detect_logins { kind, status => app.apply_provider_event(.LoginDetected { kind, status: status.clone() }) }
-    for entry in provider.provider_catalog() {
+    registry.detect_logins { event => app.apply_provider_event(event.clone()) }
+    for entry in app.catalog() {
         out.push("login: ${app.login(entry.kind).describe(entry.kind)}\n")
+        out.push("models: ${std.text.join(entry.models.map { m => m.slug.clone() }, ", ")}\n")
     }
     app.composer = prompt.clone()
     app.submit_composer()

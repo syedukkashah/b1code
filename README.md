@@ -49,6 +49,6 @@ blood test <package>
 
 ## Provider logins
 
-At startup b1code reads `claude auth status` and Codex `account/read` and shows the plan next to the provider, e.g. `Claude Pro`. Only the login state and plan name are kept. OpenCode reports installed or not.
+At startup b1code reads `claude auth status` and Codex `account/read` and shows the plan next to the provider, e.g. `Claude Pro`. Only the login state and plan name are kept. Only providers whose CLI is installed are offered. Codex models come from the account (`model/list`); the Claude list is typed into `provider/provider.blood`.
 
 `B1CODE_RUNTIME=approval-required` applies to headless mode (`B1CODE_HEADLESS=1`).

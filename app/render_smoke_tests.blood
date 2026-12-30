@@ -81,7 +81,7 @@ test "renders overlays and terminal drawer" {
         app.run_command("commandPalette.toggle")
         app.run_command("modelPicker.toggle")
         assert app.overlay == .ModelPicker
-        assert render(mut app, 120, 40).contains("❯ GPT-5.4")
+        assert render(mut app, 120, 40).contains("❯ GPT-6 Luna")
         render(mut app, 50, 18) // narrow
 
         app.overlay = .None

@@ -10,8 +10,8 @@ test "catalog has all providers with models" {
     let catalog = provider_catalog()
     assert catalog.len() == 4
     for entry in catalog { assert entry.models.len() > 0 }
-    assert catalog_entry(.Codex).default_model().slug == "gpt-5.4"
-    assert catalog_entry(.ClaudeAgent).default_model().slug == "claude-fable-5"
+    assert catalog_entry(.Codex).default_model().slug == "gpt-6-luna"
+    assert catalog_entry(.ClaudeAgent).default_model().slug == "claude-sonnet-5-6"
 }
 
 test "parses provider and runtime ids" {

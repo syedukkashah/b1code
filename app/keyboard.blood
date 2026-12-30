@@ -243,7 +243,7 @@ fn handle_model_picker(mut app: AppState, key: Key) {
             }
         }
         .Right => {
-            if app.model_picker_provider + 1 < provider.provider_catalog().len() {
+            if app.model_picker_provider + 1 < app.catalog().len() {
                 app.model_picker_provider = app.model_picker_provider + 1
                 app.model_picker_model = 0
             }

@@ -12,7 +12,8 @@ test "a detected login shows in the status bar and the model picker" {
         app.run_command("modelPicker.toggle")
         let picker = render_text(mut app, 120, 40)
         assert picker.contains("Claude not logged in")
-        assert picker.contains("OpenCode not installed")
+        // Providers without an installed CLI are not offered.
+        assert !picker.contains("OpenCode") && !picker.contains("Cursor")
     }
 }
 
@@ -34,3 +35,15 @@ test "headless runtime defaults to full access and a typo does not grant it" {
     assert headless_runtime("approval-required") == .ApprovalRequired
     assert headless_runtime("aproval") == .ApprovalRequired
 }
+
+test "the account's codex models replace a draft model it does not offer" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.draft_model = "gone"
+        app.apply_provider_event(.ModelsDetected { kind: .Codex, models: [provider.ProviderModel { slug: "next", name: "Next" }] })
+        assert app.draft_model == "next"
+        assert app.catalog().len() == 2
+        assert app.catalog()[0].models.len() == 1
+    }
+}
+

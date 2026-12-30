@@ -524,7 +524,7 @@ const PICKER_PROVIDER_COLUMNS: u64 = 27
 
 fn draw_model_picker(app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
     let palette = app.palette
-    let catalog = provider.provider_catalog()
+    let catalog = app.catalog()
     let width = std.num.min(64, screen_width)
     let height = std.num.min(14, screen_height)
     // A narrow popup cuts the login short rather than the model names.

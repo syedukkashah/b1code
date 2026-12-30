@@ -84,6 +84,8 @@ pub struct AppState {
     pub command_palette_query: str,
     pub command_palette_index: u64,
     pub model_picker_provider: u64,
+    /// The account's Codex models, once detected.
+    codex_models: Vec<provider.ProviderModel>,
     pub model_picker_model: u64,
     pub slash_menu_index: u64,
 
@@ -123,6 +125,7 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         command_palette_query: "",
         command_palette_index: 0,
         model_picker_provider: 0,
+        codex_models: [],
         model_picker_model: 0,
         slash_menu_index: 0,
         quit_armed: false,
@@ -134,9 +137,39 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
     }
 }
 
+/// The providers to offer: those whose CLI is installed. With none (the offline mock) Codex and
+/// Claude stand in.
+pub fn AppState.catalog(app: AppState) -> Vec<provider.ProviderCatalogEntry> {
+    let entries: Vec<provider.ProviderCatalogEntry> = []
+    for entry in provider.provider_catalog() {
+        if app.registry.is_real(entry.kind) { entries.push(app.entry(entry.kind)) }
+    }
+    if entries.is_empty() { entries = [app.entry(.Codex), app.entry(.ClaudeAgent)] }
+    entries
+}
+
+/// A provider's catalog entry, with the account's own models where they are known.
+fn AppState.entry(app: AppState, kind: provider.ProviderKind) -> provider.ProviderCatalogEntry {
+    if kind == .Codex && !app.codex_models.is_empty() {
+        return provider.ProviderCatalogEntry { kind, models: app.codex_models.clone() }
+    }
+    provider.catalog_entry(kind)
+}
+
+/// Take the account's model list, moving the draft off a model it does not offer.
+fn AppState.use_models(mut app: AppState, kind: provider.ProviderKind, models: Vec<provider.ProviderModel>) {
+    if kind != .Codex || models.is_empty() { return }
+    app.codex_models = models.clone()
+    if app.draft_provider == kind && app.codex_models.find_index({ m => m.slug == app.draft_model }) is .None {
+        app.draft_model = app.codex_models[0].slug.clone()
+    }
+}
+
 /// An app with a demo thread in a project at `cwd`, plus an empty second project.
 pub fn AppState.with_demo_data(move registry: backend.AdapterRegistry, cwd: str) -> AppState needs { std.sys.Clock } {
     let app = AppState.new(move registry)
+    let first = app.catalog()[0].kind
+    app.select_provider(first)
     let title = std.path.file_name_in(std.path.host_flavor(), cwd) catch { _ => "workspace" }
     let project_id = app.create_project(title, cwd)
     app.create_project("playground", "/tmp/playground")
@@ -319,9 +352,13 @@ pub fn AppState.apply_provider_event(mut app: AppState, event: backend.ProviderE
         app.logins.push((kind, status.clone()))
         return
     }
+    if event is .ModelsDetected { kind, models } {
+        app.use_models(kind, models.clone())
+        return
+    }
     let .Some(active) = std.mem.take(mut app.active_turn) else { return }
     match event {
-        .LoginDetected { .. } => ()
+        .LoginDetected { .. } | .ModelsDetected { .. } => ()
         .SessionReady { .. } => {
             app.dispatch(.ThreadSessionSet {
                 thread_id: active.thread_id.clone(),
@@ -411,6 +448,10 @@ fn AppState.apply_inline_command(mut app: AppState, text: str) -> bool needs { s
     }
     if text.starts_with("/provider ") {
         if provider.ProviderKind.from_id(text[10..text.len()].clone()) is .Some(kind) {
+            if app.catalog().find_index({ entry => entry.kind == kind }) is .None {
+                app.status = .Some("${kind.display_name()} is not installed")
+                return true
+            }
             app.select_provider(kind)
             app.status = .Some("Provider: ${kind.display_name()}")
             return true
@@ -429,7 +470,7 @@ fn AppState.apply_inline_command(mut app: AppState, text: str) -> bool needs { s
 /// Select the draft provider and reset to its default model.
 pub fn AppState.select_provider(mut app: AppState, kind: provider.ProviderKind) {
     app.draft_provider = kind
-    app.draft_model = provider.catalog_entry(kind).default_model().slug
+    app.draft_model = app.entry(kind).default_model().slug
 }
 
 /// The ids of the threads in the selected project.
@@ -515,7 +556,7 @@ fn AppState.toggle_model_picker(mut app: AppState) {
     // Position the picker on the current draft selection.
     let kind = app.draft_provider
     let slug = app.draft_model.clone()
-    let catalog = provider.provider_catalog()
+    let catalog = app.catalog()
     app.model_picker_provider = catalog.find_index { entry => entry.kind == kind } ?? 0
     app.model_picker_model = catalog[app.model_picker_provider].models.find_index { m => m.slug == slug } ?? 0
     app.overlay = .ModelPicker
@@ -523,19 +564,19 @@ fn AppState.toggle_model_picker(mut app: AppState) {
 
 /// How many models the provider highlighted in the picker has.
 pub fn AppState.picker_model_count(app: AppState) -> u64 {
-    let catalog = provider.provider_catalog()
+    let catalog = app.catalog()
     if app.model_picker_provider < catalog.len() { catalog[app.model_picker_provider].models.len() } else { 0 }
 }
 
 fn AppState.model_picker_jump(mut app: AppState, index: u64) {
     if index >= app.picker_model_count() { return }
     app.model_picker_model = index
-    app.draft_model = provider.provider_catalog()[app.model_picker_provider].models[index].slug.clone()
+    app.draft_model = app.catalog()[app.model_picker_provider].models[index].slug.clone()
 }
 
 /// Commit the model-picker selection to the draft and close it.
 pub fn AppState.commit_model_picker(mut app: AppState) {
-    let catalog = provider.provider_catalog()
+    let catalog = app.catalog()
     if app.model_picker_provider < catalog.len() {
         app.select_provider(catalog[app.model_picker_provider].kind)
         app.model_picker_jump(app.model_picker_model)

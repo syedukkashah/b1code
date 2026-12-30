@@ -44,7 +44,7 @@ pub fn LoginStatus.describe(s: LoginStatus, kind: provider.ProviderKind) -> str 
 /// starts nothing.
 pub fn AdapterRegistry.detect_logins(
     r: AdapterRegistry,
-    on_login: |provider.ProviderKind, LoginStatus| -> (),
+    emit: |ProviderEvent| -> (),
 ) needs { AgentProcess } {
     if !r.uses_clis { return }
     let kinds: Vec<provider.ProviderKind> = [.ClaudeAgent, .Codex, .OpenCode]
@@ -54,11 +54,15 @@ pub fn AdapterRegistry.detect_logins(
         } else {
             match kind {
                 .ClaudeAgent => claude_login()
-                .Codex => codex_login()
+                .Codex => {
+                    let (status, models) = codex_login()
+                    if !models.is_empty() { emit(.ModelsDetected { kind, models }) }
+                    status
+                }
                 .OpenCode | .Cursor => LoginStatus.Installed
             }
         }
-        on_login(kind, status)
+        emit(.LoginDetected { kind, status })
     }
 }
 
@@ -97,21 +101,30 @@ fn parse_claude_login(text: str) -> LoginStatus {
 }
 
 /// The app-server requests, sent together: the server answers them in order.
-const CODEX_ACCOUNT_REQUESTS: str = "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"b1code\",\"version\":\"0\"}}}\n{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/read\",\"params\":{}}\n"
+const CODEX_ACCOUNT_REQUESTS: str = "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"b1code\",\"version\":\"0\"}}}\n{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/read\",\"params\":{}}\n{\"id\":3,\"method\":\"model/list\",\"params\":{}}\n"
 
-fn codex_login() -> LoginStatus needs { AgentProcess } {
+fn codex_login() -> (LoginStatus, Vec<provider.ProviderModel>) needs { AgentProcess } {
     let answer: Option<LoginStatus> = .None
-    // The server runs until its input closes, so stop it at the account reply.
+    let models: Vec<provider.ProviderModel> = []
+    // The server runs until its input closes, so stop it once both replies are in. They can
+    // arrive in either order.
+    let account_replied = false
+    let models_replied = false
     let _ = AgentProcess.query(status_command(CODEX_BIN, ["app-server"]), CODEX_ACCOUNT_REQUESTS) { line =>
         let parsed = try std.json.Value.parse(line.trim())
-        if parsed is .Ok(value) && value.get_view("id") is .Some(id) && id.as_u64() == .Some(2) {
-            answer = parse_codex_account(value)
-            true
-        } else {
-            false
+        if parsed is .Ok(value) && value.get_view("id") is .Some(id) {
+            if id.as_u64() == .Some(2) {
+                answer = parse_codex_account(value)
+                account_replied = true
+            }
+            if id.as_u64() == .Some(3) {
+                models = parse_codex_models(value)
+                models_replied = true
+            }
         }
+        account_replied && models_replied
     }
-    if answer is .Some(status) { return status.clone() }
+    if answer is .Some(status) { return (status.clone(), models) }
 
     // An older CLI without the app server. The sentence goes to stderr or stdout.
     let text = ""
@@ -121,7 +134,45 @@ fn codex_login() -> LoginStatus needs { AgentProcess } {
         false
     }
     if result is .Exited { stderr, .. } { text.push(stderr) }
-    parse_codex_login_text(text)
+    (parse_codex_login_text(text), models)
+}
+
+/// The models in a `model/list` reply, the account's default first. Hidden models and ids that
+/// are not a plain model id are dropped: an id is shown and passed to the CLI as an argument.
+fn parse_codex_models(reply: std.json.Value) -> Vec<provider.ProviderModel> {
+    let models: Vec<provider.ProviderModel> = []
+    let others: Vec<provider.ProviderModel> = []
+    let .Some(result) = reply.get_view("result") else { return models }
+    let .Some(data) = result.get_view("data") else { return models }
+    let i: u64 = 0
+    while data.at_view(i) is .Some(entry) {
+        i = i + 1
+        let slug = str_field(entry, "model") ?? ""
+        if !is_model_id(slug) || bool_field(entry, "hidden") == .Some(true) { continue }
+        let name = str_field(entry, "displayName") ?? ""
+        let found = provider.ProviderModel { slug: slug.clone(), name: if is_model_name(name) { name.clone() } else { slug.clone() } }
+        if bool_field(entry, "isDefault") == .Some(true) { models.push(found) } else { others.push(found) }
+    }
+    for other in others { models.push(other.clone()) }
+    models
+}
+
+fn is_model_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 || id.starts_with("-") { return false }
+    for c: u32 in id.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
+        if !plain { return false }
+    }
+    true
+}
+
+/// Printable ASCII, short enough for the picker.
+fn is_model_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 40 { return false }
+    for c: u32 in name.chars() {
+        if c < ' ' || c > '~' { return false }
+    }
+    true
 }
 
 /// The login in an `account/read` reply, or `.None` when the reply is an error.

@@ -93,7 +93,7 @@ test "inline provider command switches draft" {
         app.composer = "/provider claude"
         app.submit_composer()
         assert app.draft_provider == .ClaudeAgent
-        assert app.draft_model == "claude-fable-5"
+        assert app.draft_model == "claude-sonnet-5-6"
         // No turn was started.
         assert !app.is_streaming()
         let .Some(thread) = app.active_thread() else { assert false; return }
@@ -115,7 +115,7 @@ test "command palette and model picker toggle" {
         app.model_picker_model = 0 // Claude Fable 5 (latest)
         app.commit_model_picker()
         assert app.draft_provider == .ClaudeAgent
-        assert app.draft_model == "claude-fable-5"
+        assert app.draft_model == "claude-sonnet-5-6"
         assert app.overlay == .None
     }
 }
