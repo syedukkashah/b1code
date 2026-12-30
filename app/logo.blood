@@ -1,0 +1,54 @@
+// The splash mark: "B1" drawn with the proportions of the T3 wordmark (stem and bar weights,
+// round bowls, flat-cut diagonal), rasterised to half blocks, with drips.
+namespace app
+
+const LOGO_WIDTH: u64 = 30
+
+fn logo_art() -> Vec<str> {
+    [
+        "████████████▄▄        ▄▄██████",
+        "███████████████     ██████████",
+        "█████     ▀█████    ██████████",
+        "█████     ▄████▀    ▀▀▀  █████",
+        "███████████████          █████",
+        "████████████████▄        █████",
+        "█████       █████        █████",
+        "█████      ▄█████        █████",
+        "████████████████▀        █████",
+        "█████████████▀▀          █████",
+        " █▀    █    █             █ █",
+        " █     ▀    █             ▀ █",
+        " ▀          █               ▀",
+        "            ▀"
+    ]
+}
+
+/// Bright blood on the letters, darkening as it runs down.
+fn logo_color(row: u64) -> ui.tokens.PackedColor {
+    if row < 3 { ui.tokens.PackedColor.rgb(235, 36, 36) }
+    else if row < 7 { ui.tokens.PackedColor.rgb(200, 16, 22) }
+    else if row < 10 { ui.tokens.PackedColor.rgb(165, 8, 16) }
+    else { ui.tokens.PackedColor.rgb(122, 0, 10) }
+}
+
+/// The centred mark with its caption, for an empty chat pane. Empty when the pane is too small.
+fn splash_lines(width: u64, height: u64, caption: str, palette: present.Palette) -> Vec<Line> {
+    let art = logo_art()
+    let rows = art.len() + 4
+    if width < LOGO_WIDTH || height < rows { return [] }
+    let lines: Vec<Line> = []
+    for _ in 0..((height - rows) / 2) { lines.push(blank_line()) }
+    let left = std.text.repeat(" ", (width - LOGO_WIDTH) / 2)
+    for row in 0..art.len() {
+        lines.push(line_of(span("${left}${art[row]}", logo_color(row))))
+    }
+    lines.push(blank_line())
+    lines.push(centred("C  O  D  E", width, palette.text))
+    lines.push(blank_line())
+    lines.push(centred(caption, width, palette.subtle))
+    lines
+}
+
+fn centred(text: str, width: u64, color: ui.tokens.PackedColor) -> Line {
+    line_of(span("${std.text.repeat(" ", sub_sat(width, cells(text)) / 2)}$text", color))
+}

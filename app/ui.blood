@@ -333,6 +333,12 @@ fn build_timeline_lines(thread: orchestration.Thread, width: u64, now: u64, pale
     lines
 }
 
+/// The splash when the pane has room for it, otherwise just the caption.
+fn empty_lines(caption: str, width: u64, height: u64, palette: present.Palette) -> Vec<Line> {
+    let splash = splash_lines(width, height, caption, palette)
+    if splash.is_empty() { [line_of(span(caption, palette.subtle))] } else { splash }
+}
+
 /// The visible part of the timeline, `height` rows with a one-cell margin on each side. Clamps
 /// the scroll offset to the content.
 fn timeline_block(mut app: AppState, width: u64, height: u64, now: u64) -> Vec<Line> {
@@ -341,12 +347,12 @@ fn timeline_block(mut app: AppState, width: u64, height: u64, now: u64) -> Vec<L
     let lines: Vec<Line> = match app.active_thread() {
         .Some(thread) => {
             if thread.messages.is_empty() && thread.activities.is_empty() {
-                [line_of(span("Ask anything to get started.", palette.subtle))]
+                empty_lines("Ask anything to get started.", inner, height, palette)
             } else {
                 build_timeline_lines(thread, inner, now, palette)
             }
         }
-        .None => [line_of(span("No thread selected.", palette.subtle))]
+        .None => empty_lines("No thread selected.", inner, height, palette)
     }
     app.timeline_scroll = std.num.min(app.timeline_scroll, sub_sat(lines.len(), height))
 
