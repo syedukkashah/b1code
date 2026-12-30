@@ -1,0 +1,113 @@
+// The real Claude adapter: drives `claude -p ... --output-format stream-json` and
+// parses the NDJSON stream (`system/init`, `stream_event` text deltas,
+// `assistant` content blocks, `result`).
+// Ported from r1code `src/backend/claude.rs`.
+namespace backend
+
+const CLAUDE_BIN: str = "claude"
+
+/// Build an adapter, detecting whether the `claude` CLI is installed.
+pub fn claude_adapter() -> ProviderAdapter needs { AgentProcess } {
+    .Claude { available: AgentProcess.detect(CLAUDE_BIN) }
+}
+
+/// The command line for one Claude turn.
+pub fn claude_command(request: TurnRequest) -> std.sys.Command {
+    let command = std.sys.command(CLAUDE_BIN)
+    let permission_mode = match request.runtime_mode {
+        .FullAccess => "bypassPermissions"
+        .ApprovalRequired => "default"
+    }
+    command.args = [
+        "-p",
+        request.prompt.clone(),
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--model",
+        request.model.clone(),
+        "--permission-mode",
+        permission_mode,
+    ]
+    command.cwd = request.cwd.clone()
+    command
+}
+
+/// Per-turn parser state for the Claude stream.
+pub struct ClaudeState { priv streamed_text: bool, priv text_emitted: bool }
+
+pub fn ClaudeState.new() -> ClaudeState { ClaudeState { streamed_text: false, text_emitted: false } }
+
+/// Handle one Claude NDJSON event. Returns whether it was a terminal event.
+fn claude_handle_event(value: std.json.Value, mut out: Vec<ProviderEvent>, mut state: ClaudeState) -> bool {
+    match str_field(value, "type") ?? "" {
+        "system" => {
+            if (str_field(value, "subtype") ?? "") == "init" {
+                out.push(.SessionReady { session_id: str_field(value, "session_id") })
+            }
+            false
+        }
+        "stream_event" => {
+            if value.get_view("event") is .Some(event) { claude_handle_delta(event, mut out, mut state) }
+            false
+        }
+        "assistant" => {
+            if value.get_view("message") is .Some(message) {
+                if message.get_view("content") is .Some(content) {
+                    if content.is_array() {
+                        for i in 0..content.len() {
+                            if content.at_view(i) is .Some(block) { claude_handle_block(block, mut out, mut state) }
+                        }
+                    }
+                }
+            }
+            false
+        }
+        "result" => {
+            let is_error: bool = if value.get_view("is_error") is .Some(flag) { flag.as_bool() ?? false } else { false }
+            if is_error {
+                out.push(.Failed(str_field(value, "result") ?? str_field(value, "error") ?? "Claude turn failed"))
+            } else {
+                let result = str_field(value, "result") ?? ""
+                if !state.text_emitted && result.len() > 0 { out.push(.AssistantDelta(result)) }
+                out.push(.Completed)
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+fn claude_handle_delta(event: std.json.Value, mut out: Vec<ProviderEvent>, mut state: ClaudeState) {
+    if (str_field(event, "type") ?? "") != "content_block_delta" { return }
+    if event.get_view("delta") is .Some(delta) {
+        if (str_field(delta, "type") ?? "") != "text_delta" { return }
+        let text = str_field(delta, "text") ?? ""
+        if text.len() > 0 {
+            out.push(.AssistantDelta(text))
+            state.streamed_text = true
+            state.text_emitted = true
+        }
+    }
+}
+
+fn claude_handle_block(block: std.json.Value, mut out: Vec<ProviderEvent>, mut state: ClaudeState) {
+    match str_field(block, "type") ?? "" {
+        "text" => {
+            // Skip if we already streamed this text via partial deltas.
+            let text = str_field(block, "text") ?? ""
+            if !state.streamed_text && text.len() > 0 {
+                out.push(.AssistantDelta(text))
+                state.text_emitted = true
+            }
+        }
+        "tool_use" => out.push(.Activity { tone: "tool", summary: one_line(str_field(block, "name") ?? "tool", 100) })
+        "thinking" => {
+            if str_field(block, "thinking") is .Some(text) {
+                out.push(.Activity { tone: "thinking", summary: one_line(text, 100) })
+            }
+        }
+        _ => {}
+    }
+}

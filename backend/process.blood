@@ -1,0 +1,124 @@
+// The process seam: the only place in this package that starts a child process.
+// Split out of r1code `src/backend/mod.rs` (`run_streaming`, `detect_cli`).
+namespace backend
+
+/// How a streamed child process ended.
+@derive(Eq, Show)
+pub enum StreamResult {
+    /// The child never started.
+    StartFailed { reason: str },
+    /// The child ran and was reaped; `stderr` is everything it wrote there.
+    Exited { success: bool, stderr: str },
+}
+
+/// Starting agent CLIs. Tests replace this layer to run without any CLI.
+pub service AgentProcess default SystemAgentProcess {
+    /// Whether the binary responds to `--version`.
+    fn detect(bin: str) -> bool
+    /// Run `command` to its end, passing each stdout line (without its line
+    /// ending) to `on_line` as soon as it is complete.
+    fn stream(command: std.sys.Command, on_line: |str| -> ()) -> StreamResult
+}
+
+/// Real child processes. On Windows only `.exe` and `.com` programs start, which
+/// matches Rust's `Command::new`: a CLI installed only as an npm `.cmd` shim is
+/// reported as unavailable. Running a shim through `cmd.exe` would let shell
+/// metacharacters in a prompt run commands, so that is not attempted.
+pub layer SystemAgentProcess: AgentProcess needs { std.sys.Process } {
+    fn detect(bin: str) -> bool {
+        let command = std.sys.command(bin)
+        command.args.push("--version")
+        command.stdout = .Null
+        command.stderr = .Null
+        let result = try std.sys.Process.run_status(command)
+        if result is .Ok(output) { exited_ok(output.status) } else { false }
+    }
+
+    fn stream(command: std.sys.Command, on_line: |str| -> ()) -> StreamResult {
+        stream_child(command, on_line)
+    }
+}
+
+fn exited_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0
+        .Signal { .. } | .Unknown => false
+    }
+}
+
+fn stream_child(command: std.sys.Command, on_line: |str| -> ()) -> StreamResult needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        e => return .StartFailed { reason: io_reason(e) }
+    }
+    let lines = LineBuffer.new()
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        // Reading stdout also drains stderr, so a chatty child cannot stall.
+        let got = try { child.read_stdout_some(mut chunk)? } catch {
+            e => {
+                // The read failed or the calling task was cancelled: stop the
+                // child instead of waiting for it.
+                std.sys.IoChild.abort(move child)
+                return .Exited { success: false, stderr: "lost provider output: ${io_reason(e)}" }
+            }
+        }
+        if got == 0 { break }
+        for line in lines.push(chunk.view_of()) { on_line(line) }
+    }
+    if lines.finish() is .Some(last) { on_line(last) }
+    try {
+        let output = std.sys.IoChild.close(move child)?
+        .Exited { success: exited_ok(output.status), stderr: output.stderr.clone() }
+    } catch {
+        e => .Exited { success: false, stderr: io_reason(e) }
+    }
+}
+
+fn io_reason(e: std.sys.IoError) -> str {
+    let reason = match e.kind {
+        .NotFound => "program not found"
+        .Denied | .NotPermitted => "permission denied"
+        .TimedOut => "timed out"
+        .Other { code } => "os error $code"
+        _ => "i/o error"
+    }
+    if e.path.len() == 0 { reason } else { "$reason: ${e.path}" }
+}
+
+/// Splits a byte stream into lines. Bytes are decoded one whole line at a time, so
+/// a character cut in two by a read boundary stays intact. Invalid UTF-8 becomes
+/// `U+FFFD`; r1code stopped reading at that point instead.
+pub struct LineBuffer { priv pending: Vec<u8> }
+
+pub fn LineBuffer.new() -> LineBuffer { LineBuffer { pending: [] } }
+
+/// Add a chunk and return the lines it completed.
+pub fn LineBuffer.push(mut b: LineBuffer, chunk: [u8]) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..chunk.len() {
+        if chunk[i] == 10 {
+            b.pending.push_bytes(chunk[start..i])
+            lines.push(b.take_line())
+            start = i + 1
+        }
+    }
+    b.pending.push_bytes(chunk[start..chunk.len()])
+    lines
+}
+
+/// The last line, when the stream did not end with a newline.
+pub fn LineBuffer.finish(mut b: LineBuffer) -> Option<str> {
+    if b.pending.len() == 0 { .None } else { .Some(b.take_line()) }
+}
+
+fn LineBuffer.take_line(mut b: LineBuffer) -> str {
+    let n = b.pending.len()
+    let end = if n > 0 && b.pending[n - 1] == 13 { n - 1 } else { n }
+    let line = std.text.from_utf8_lossy(b.pending.view_of()[0..end])
+    b.pending.clear()
+    line
+}

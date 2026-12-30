@@ -1,1 +1,226 @@
+// The real provider backend: subprocess adapters that drive the coding agent
+// CLIs (Codex, Claude, OpenCode) and stream their output as events.
+// Ported from r1code `src/backend/mod.rs`.
+//
+// Two services keep this package testable without any CLI:
+// - `AgentProcess` is the only code that starts a child process.
+// - `FallbackProvider` stands in for a provider whose CLI is missing. r1code used
+//   its mock adapter here; that module belongs to the `app` package, which
+//   supplies the layer.
 namespace backend
+
+/// A request to run one turn against a provider.
+@derive(Eq, Show)
+pub struct TurnRequest {
+    pub prompt: str,
+    pub cwd: str,
+    pub model: str,
+    pub runtime_mode: provider.RuntimeMode,
+    pub interaction_mode: provider.InteractionMode,
+}
+
+/// An event streamed back from a running provider turn.
+@derive(Eq, Show)
+pub enum ProviderEvent {
+    /// The provider session is up (process started / handshake complete).
+    SessionReady { session_id: Option<str> },
+    /// A work-log activity (tool call, command, reasoning, file change).
+    Activity { tone: str, summary: str },
+    /// A chunk of assistant output text.
+    AssistantDelta(str),
+    /// The turn finished successfully.
+    Completed,
+    /// The turn failed; the string is a human-readable reason.
+    Failed(str),
+}
+
+/// Runs a turn for a provider that has no installed CLI.
+pub service FallbackProvider {
+    fn run(kind: provider.ProviderKind, request: TurnRequest, emit: |ProviderEvent| -> ())
+}
+
+/// A provider adapter: spawns and streams a single agent CLI. Blood has no trait
+/// objects, so r1code's `ProviderAdapter` trait is a closed enum here.
+@derive(Copy, Eq, Show)
+pub enum ProviderAdapter {
+    Codex { available: bool },
+    Claude { available: bool },
+    OpenCode { available: bool },
+    Fallback { kind: provider.ProviderKind },
+}
+
+/// The provider this adapter drives.
+pub fn ProviderAdapter.kind(a: ProviderAdapter) -> provider.ProviderKind {
+    match a {
+        .Codex { .. } => .Codex
+        .Claude { .. } => .ClaudeAgent
+        .OpenCode { .. } => .OpenCode
+        .Fallback { kind } => kind
+    }
+}
+
+/// Whether the underlying CLI is installed and runnable. A fallback is never
+/// reported as a real backend.
+pub fn ProviderAdapter.available(a: ProviderAdapter) -> bool {
+    match a {
+        .Codex { available } => available
+        .Claude { available } => available
+        .OpenCode { available } => available
+        .Fallback { .. } => false
+    }
+}
+
+/// Run a turn, passing each event to `emit` as soon as it is parsed. Returns when
+/// the turn ends.
+pub fn ProviderAdapter.run(
+    a: ProviderAdapter,
+    request: TurnRequest,
+    emit: |ProviderEvent| -> (),
+) needs { AgentProcess, FallbackProvider } {
+    match a {
+        .Codex { .. } => run_streaming(codex_command(request), .Codex(CodexState.new()), emit)
+        .Claude { .. } => run_streaming(claude_command(request), .Claude(ClaudeState.new()), emit)
+        .OpenCode { .. } => run_streaming(opencode_command(request), .OpenCode(OpenCodeState.new()), emit)
+        .Fallback { kind } => FallbackProvider.run(kind, request, emit)
+    }
+}
+
+/// Run a turn, streaming its events into `sink`.
+///
+/// r1code spawned a detached thread here. Blood tasks are scoped, so this blocks
+/// until the turn ends: call it from a `fork` and release the sink afterwards.
+pub fn ProviderAdapter.start(
+    a: ProviderAdapter,
+    request: TurnRequest,
+    sink: std.sync.Sink<ProviderEvent>,
+) needs { AgentProcess, FallbackProvider } {
+    a.run(request) { event =>
+        // A closed channel means nobody is listening; r1code ignores it too.
+        let _ = sink.send(event.clone())
+    }
+}
+
+/// Per-turn parser state for one provider's JSON stream.
+pub enum TurnParser { Codex(CodexState), Claude(ClaudeState), OpenCode(OpenCodeState) }
+
+/// Handle one JSON event, appending the resulting events to `out`. Returns whether
+/// it was terminal (turn completed/failed).
+pub fn TurnParser.handle(mut p: TurnParser, value: std.json.Value, mut out: Vec<ProviderEvent>) -> bool {
+    // `match` cannot edit a payload in place: take the state out and put it back.
+    match move p {
+        .Codex(state) => {
+            let terminal = codex_handle_event(value, mut out, mut state)
+            p = .Codex(state)
+            terminal
+        }
+        .Claude(state) => {
+            let terminal = claude_handle_event(value, mut out, mut state)
+            p = .Claude(state)
+            terminal
+        }
+        .OpenCode(state) => {
+            let terminal = opencode_handle_event(value, mut out, mut state)
+            p = .OpenCode(state)
+            terminal
+        }
+    }
+}
+
+/// Truncate a string to a single line of at most `max` characters. Blood's `trim`
+/// strips ASCII whitespace only, where Rust's also strips Unicode whitespace.
+pub fn one_line(text: str, max: u64) -> str {
+    let trimmed = text.replace("\n", " ").trim()
+    // Every byte that is not a UTF-8 continuation byte starts a character.
+    let chars: u64 = 0
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) & 0xC0 != 0x80 {
+            if chars == max {
+                let out = trimmed[0..i].clone()
+                out.push("…")
+                return out
+            }
+            chars = chars + 1
+        }
+    }
+    trimmed
+}
+
+/// Run `command`, read its stdout line by line as JSON, and feed each value to
+/// `parser`. Lines that are not JSON are skipped. If the stream ends without a
+/// terminal event, a `Completed`/`Failed` is synthesized from the exit status and
+/// the last non-blank stderr line.
+pub fn run_streaming(
+    command: std.sys.Command,
+    move parser: TurnParser,
+    emit: |ProviderEvent| -> (),
+) needs { AgentProcess } {
+    let terminal = false
+    let events: Vec<ProviderEvent> = []
+    let result = AgentProcess.stream(command) { line =>
+        let trimmed = line.trim()
+        if trimmed.len() > 0 {
+            let parsed = try std.json.Value.parse(trimmed)
+            if parsed is .Ok(value) {
+                if parser.handle(value, mut events) { terminal = true }
+                for event in events { emit(event) }
+                events.clear()
+            }
+        }
+    }
+    match result {
+        .StartFailed { reason } => emit(.Failed("failed to start provider: $reason"))
+        .Exited { success, stderr } => {
+            if !terminal {
+                emit(if success { ProviderEvent.Completed } else { ProviderEvent.Failed(failure_reason(stderr)) })
+            }
+        }
+    }
+}
+
+/// The last non-blank stderr line, or a generic reason.
+fn failure_reason(stderr: str) -> str {
+    let reason = "provider exited with an error"
+    for line in stderr.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() > 0 { reason = trimmed }
+    }
+    reason
+}
+
+/// The string at `key`, when `value` is an object holding a string there.
+fn str_field(value: std.json.Value, key: str) -> Option<str> {
+    if value.get_view(key) is .Some(found) { found.as_str() } else { .None }
+}
+
+/// A registry mapping provider kinds to their adapters.
+pub struct AdapterRegistry { priv adapters: Vec<ProviderAdapter> }
+
+/// The production registry: real CLI adapters, each replaced by the fallback when
+/// its CLI is not installed. Cursor has no CLI, so it is always the fallback.
+pub fn AdapterRegistry.production() -> AdapterRegistry needs { AgentProcess } {
+    let adapters: Vec<ProviderAdapter> = []
+    let real: Vec<ProviderAdapter> = [codex_adapter(), claude_adapter(), opencode_adapter()]
+    for adapter in real {
+        if adapter.available() { adapters.push(adapter) }
+    }
+    AdapterRegistry { adapters }
+}
+
+/// A registry of fallbacks only (deterministic, for tests and headless demos).
+/// This is r1code's `all_mock`.
+pub fn AdapterRegistry.all_fallback() -> AdapterRegistry {
+    AdapterRegistry { adapters: [] }
+}
+
+/// The adapter for a provider kind (always present).
+pub fn AdapterRegistry.adapter(r: AdapterRegistry, kind: provider.ProviderKind) -> ProviderAdapter {
+    for adapter in r.adapters {
+        if adapter.kind() == kind { return adapter }
+    }
+    .Fallback { kind }
+}
+
+/// Whether the given provider is backed by a real CLI.
+pub fn AdapterRegistry.is_real(r: AdapterRegistry, kind: provider.ProviderKind) -> bool {
+    r.adapter(kind).available()
+}

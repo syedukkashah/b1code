@@ -1,0 +1,70 @@
+// The real OpenCode adapter: drives `opencode run --format json`, which emits raw
+// JSON events. The schema varies by OpenCode version, so this parser is tolerant:
+// it extracts assistant text from common shapes and relies on the process exit
+// status (handled by `run_streaming`) to finalize.
+// Ported from r1code `src/backend/opencode.rs`.
+namespace backend
+
+const OPENCODE_BIN: str = "opencode"
+
+/// Build an adapter, detecting whether the `opencode` CLI is installed.
+pub fn opencode_adapter() -> ProviderAdapter needs { AgentProcess } {
+    .OpenCode { available: AgentProcess.detect(OPENCODE_BIN) }
+}
+
+/// The command line for one OpenCode turn. As in r1code, the model and runtime
+/// mode are not passed on.
+pub fn opencode_command(request: TurnRequest) -> std.sys.Command {
+    let command = std.sys.command(OPENCODE_BIN)
+    command.args = ["run", "--format", "json", request.prompt.clone()]
+    command.cwd = request.cwd.clone()
+    command
+}
+
+/// Per-turn parser state for the OpenCode stream.
+pub struct OpenCodeState { priv last_text: str }
+
+pub fn OpenCodeState.new() -> OpenCodeState { OpenCodeState { last_text: "" } }
+
+fn non_empty(move text: Option<str>) -> Option<str> {
+    if text is .Some(t) { if t.len() == 0 { return .None } }
+    text
+}
+
+fn nested_text(value: std.json.Value, outer: str) -> Option<str> {
+    if value.get_view(outer) is .Some(inner) { non_empty(str_field(inner, "text")) } else { .None }
+}
+
+/// Extract a text payload from a variety of OpenCode event shapes. The first
+/// non-empty string wins.
+fn extract_text(value: std.json.Value) -> Option<str> {
+    if non_empty(str_field(value, "text")) is .Some(text) { return .Some(text.clone()) }
+    for outer in ["part", "message", "delta"] {
+        if nested_text(value, outer) is .Some(text) { return .Some(text.clone()) }
+    }
+    non_empty(str_field(value, "content"))
+}
+
+/// Handle one OpenCode JSON event. Returns whether it was a terminal event.
+fn opencode_handle_event(value: std.json.Value, mut out: Vec<ProviderEvent>, mut state: OpenCodeState) -> bool {
+    let event_type = (str_field(value, "type") ?? "").lower()
+
+    if event_type.contains("error") {
+        out.push(.Failed(extract_text(value) ?? "OpenCode error"))
+        return true
+    }
+
+    if extract_text(value) is .Some(text) {
+        // De-duplicate cumulative text fields by emitting only the new suffix.
+        push_new_text(text.clone(), mut state.last_text, mut out)
+    } else if event_type.contains("tool") {
+        out.push(.Activity { tone: "tool", summary: one_line(event_type, 80) })
+    }
+
+    let terminal = event_type.contains("done")
+        || event_type.contains("finish")
+        || event_type.contains("complete")
+        || event_type == "session.idle"
+    if terminal { out.push(.Completed) }
+    terminal
+}

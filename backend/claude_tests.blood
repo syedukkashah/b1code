@@ -1,0 +1,57 @@
+namespace backend
+
+fn run_claude(lines: Vec<str>) -> Vec<ProviderEvent> {
+    events_of(.Claude(ClaudeState.new()), lines)
+}
+
+test "parses a claude stream session" {
+    let events = run_claude([
+        r#"{"type":"system","subtype":"init","session_id":"s1","model":"claude-haiku-4-5"}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"hi"}"#,
+    ])
+    // Exactly one delta: no duplicate text from the result.
+    assert events == [
+        ProviderEvent.SessionReady { session_id: .Some("s1") },
+        ProviderEvent.AssistantDelta("hi"),
+        ProviderEvent.Completed,
+    ]
+}
+
+test "prefers partial deltas over assistant block" {
+    let events = run_claude([
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"He"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"llo"}}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"Hello"}"#,
+    ])
+    assert deltas_of(events) == ["He", "llo"]
+}
+
+test "maps tool use to activity and errors to failed" {
+    let events = run_claude([
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{}}]}}"#,
+        r#"{"type":"result","subtype":"error","is_error":true,"result":"boom"}"#,
+    ])
+    assert events == [
+        ProviderEvent.Activity { tone: "tool", summary: "Bash" },
+        ProviderEvent.Failed("boom"),
+    ]
+}
+
+test "claude result text is used when nothing was streamed" {
+    assert run_claude([r#"{"type":"result","is_error":false,"result":"only"}"#])
+        == [ProviderEvent.AssistantDelta("only"), ProviderEvent.Completed]
+}
+
+test "claude command line follows the runtime mode" {
+    let full = claude_command(sample_request(.FullAccess))
+    assert full.program == "claude"
+    assert full.cwd == "C:\\work dir"
+    assert full.args == [
+        "-p", "say \"hi\"", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        "--model", "the-model", "--permission-mode", "bypassPermissions",
+    ]
+    let limited = claude_command(sample_request(.ApprovalRequired))
+    assert limited.args[9] == "default"
+}

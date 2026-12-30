@@ -1,0 +1,132 @@
+namespace backend
+
+// Shared by the test files of this package.
+
+/// Feed JSON lines straight to a parser, as r1code's per-module `run` helpers do.
+fn events_of(move parser: TurnParser, lines: Vec<str>) -> Vec<ProviderEvent> {
+    let out: Vec<ProviderEvent> = []
+    for line in lines {
+        let parsed = try std.json.Value.parse(line)
+        if parsed is .Ok(value) {
+            let _ = parser.handle(value, mut out)
+        } else {
+            out.push(.Failed("test line is not JSON: $line"))
+        }
+    }
+    out
+}
+
+fn deltas_of(events: Vec<ProviderEvent>) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in events {
+        if event is .AssistantDelta(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+fn sample_request(runtime_mode: provider.RuntimeMode) -> TurnRequest {
+    TurnRequest {
+        prompt: "say \"hi\"",
+        cwd: "C:\\work dir",
+        model: "the-model",
+        runtime_mode,
+        interaction_mode: .Default,
+    }
+}
+
+/// What the scripted child does.
+@derive(Copy)
+enum Script { Noisy, SilentOk, SilentFail, SilentFailBlank, NoStart }
+
+/// A child process that only exists on paper: `codex` and `claude` are installed,
+/// `opencode` is not. The VM engine refuses layers that hold non-Copy state, so
+/// the scenario is an enum rather than a list of lines.
+layer ScriptedProcess(script: Script): AgentProcess {
+    fn detect(bin: str) -> bool { bin == "codex" || bin == "claude" }
+    fn stream(command: std.sys.Command, on_line: |str| -> ()) -> StreamResult {
+        match script {
+            .Noisy => {
+                on_line("")
+                on_line("not json")
+                on_line(r#"  {"type":"thread.started","thread_id":"t"}  "#)
+                on_line(r#"{"type":"turn.completed"}"#)
+                .Exited { success: false, stderr: "ignored after a terminal event" }
+            }
+            .SilentOk => .Exited { success: true, stderr: "warning" }
+            .SilentFail => .Exited { success: false, stderr: "first\n  last  \n\n" }
+            .SilentFailBlank => .Exited { success: false, stderr: " \n" }
+            .NoStart => .StartFailed { reason: "program not found: codex" }
+        }
+    }
+}
+/// Stands in for r1code's mock adapter.
+layer ScriptedFallback: FallbackProvider {
+    fn run(kind: provider.ProviderKind, request: TurnRequest, emit: |ProviderEvent| -> ()) {
+        emit(.SessionReady { session_id: .None })
+        emit(.AssistantDelta("${kind.display_name()}: ${request.prompt}"))
+        emit(.Completed)
+    }
+}
+
+fn run_scripted(adapter: ProviderAdapter, script: Script) -> Vec<ProviderEvent> {
+    let events: Vec<ProviderEvent> = []
+    provide { ScriptedProcess(script), ScriptedFallback } {
+        adapter.run(sample_request(.FullAccess)) { event => events.push(event.clone()) }
+    }
+    events
+}
+
+fn stream_codex(script: Script) -> Vec<ProviderEvent> {
+    run_scripted(.Codex { available: true }, script)
+}
+
+// r1code: mock_registry_streams_to_completion. It read through a channel; the VM
+// engine refuses channels, so this uses `run`, which `start` wraps.
+test "fallback registry streams to completion" {
+    let adapter = AdapterRegistry.all_fallback().adapter(.Codex)
+    let events = run_scripted(adapter, .NoStart)
+    assert events.contains(.Completed)
+    assert deltas_of(events) == ["Codex: say \"hi\""]
+}
+
+test "production registry provides every provider" {
+    provide { ScriptedProcess(.SilentOk) } {
+        let registry = AdapterRegistry.production()
+        for entry in provider.provider_catalog() {
+            assert registry.adapter(entry.kind).kind() == entry.kind
+        }
+        assert registry.is_real(.Codex)
+        assert registry.is_real(.ClaudeAgent)
+        assert !registry.is_real(.OpenCode)
+        assert !registry.is_real(.Cursor)
+    }
+}
+
+test "streaming skips blank and non-JSON lines and keeps the terminal event" {
+    assert stream_codex(.Noisy)
+        == [ProviderEvent.SessionReady { session_id: .Some("t") }, ProviderEvent.Completed]
+}
+
+test "a stream without a terminal event is finished from the exit status" {
+    assert stream_codex(.SilentOk) == [ProviderEvent.Completed]
+    assert stream_codex(.SilentFail) == [ProviderEvent.Failed("last")]
+    assert stream_codex(.SilentFailBlank) == [ProviderEvent.Failed("provider exited with an error")]
+    assert stream_codex(.NoStart)
+        == [ProviderEvent.Failed("failed to start provider: program not found: codex")]
+}
+test "one_line flattens, trims and truncates by character" {
+    assert one_line(" a\nb ", 10) == "a b"
+    assert one_line("héllo", 5) == "héllo"
+    assert one_line("héllo", 2) == "hé…"
+}
+
+test "line buffer joins chunks, splits characters safely and drops line endings" {
+    let buffer = LineBuffer.new()
+    let bytes = std.bytes.of_str("hé\r\n\nlast")
+    // Cut inside the two bytes of `é`.
+    let first = buffer.push(bytes.view_of()[0..2])
+    assert first.len() == 0
+    assert buffer.push(bytes.view_of()[2..bytes.len()]) == ["hé", ""]
+    assert buffer.finish() == Option.Some("last")
+    assert buffer.finish() == .None
+}

@@ -1,0 +1,35 @@
+namespace backend
+
+fn run_opencode(lines: Vec<str>) -> Vec<ProviderEvent> {
+    events_of(.OpenCode(OpenCodeState.new()), lines)
+}
+
+test "extracts text and completes" {
+    let events = run_opencode([
+        r#"{"type":"message.part","part":{"text":"Hello"}}"#,
+        r#"{"type":"session.idle"}"#,
+    ])
+    assert events == [ProviderEvent.AssistantDelta("Hello"), ProviderEvent.Completed]
+}
+
+test "opencode de-duplicates cumulative text and maps tools and errors" {
+    let events = run_opencode([
+        r#"{"type":"message.part","part":{"text":"Hel"}}"#,
+        r#"{"type":"message.part","text":"","delta":{"text":"Hello"}}"#,
+        r#"{"type":"Tool.Call"}"#,
+        r#"{"type":"session.ERROR","content":"bad"}"#,
+    ])
+    assert events == [
+        ProviderEvent.AssistantDelta("Hel"),
+        ProviderEvent.AssistantDelta("lo"),
+        ProviderEvent.Activity { tone: "tool", summary: "tool.call" },
+        ProviderEvent.Failed("bad"),
+    ]
+}
+
+test "opencode command line" {
+    let command = opencode_command(sample_request(.FullAccess))
+    assert command.program == "opencode"
+    assert command.cwd == "C:\\work dir"
+    assert command.args == ["run", "--format", "json", "say \"hi\""]
+}

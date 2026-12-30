@@ -1,0 +1,56 @@
+namespace backend
+
+fn run_codex(lines: Vec<str>) -> Vec<ProviderEvent> {
+    events_of(.Codex(CodexState.new()), lines)
+}
+
+test "parses a codex exec session" {
+    let events = run_codex([
+        r#"{"type":"thread.started","thread_id":"abc"}"#,
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"hi"}}"#,
+        r#"{"type":"turn.completed","usage":{}}"#,
+    ])
+    assert events == [
+        ProviderEvent.SessionReady { session_id: .Some("abc") },
+        ProviderEvent.AssistantDelta("hi"),
+        ProviderEvent.Completed,
+    ]
+}
+
+test "streams agent message as incremental deltas" {
+    let events = run_codex([
+        r#"{"type":"item.started","item":{"id":"m1","type":"agent_message","text":"Hel"}}"#,
+        r#"{"type":"item.updated","item":{"id":"m1","type":"agent_message","text":"Hello"}}"#,
+        r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Hello!"}}"#,
+    ])
+    assert deltas_of(events) == ["Hel", "lo", "!"]
+}
+
+test "maps command execution to activity" {
+    let events = run_codex([
+        r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"cargo test"}}"#,
+    ])
+    assert events[0] == ProviderEvent.Activity { tone: "tool", summary: "$$ cargo test" }
+}
+
+test "codex failures use the nested then the flat message" {
+    assert run_codex([r#"{"type":"turn.failed","error":{"message":"nested"},"message":"flat"}"#])
+        == [ProviderEvent.Failed("nested")]
+    assert run_codex([r#"{"type":"error","message":"flat"}"#]) == [ProviderEvent.Failed("flat")]
+    assert run_codex([r#"{"type":"turn.failed"}"#]) == [ProviderEvent.Failed("Codex turn failed")]
+}
+
+test "codex command line follows the runtime mode" {
+    let full = codex_command(sample_request(.FullAccess))
+    assert full.program == "codex"
+    assert full.cwd == "C:\\work dir"
+    assert full.args == [
+        "exec", "--json", "--skip-git-repo-check", "-m", "the-model",
+        "--dangerously-bypass-approvals-and-sandbox", "say \"hi\"",
+    ]
+    let limited = codex_command(sample_request(.ApprovalRequired))
+    assert limited.args == [
+        "exec", "--json", "--skip-git-repo-check", "-m", "the-model", "-s", "read-only", "say \"hi\"",
+    ]
+}
