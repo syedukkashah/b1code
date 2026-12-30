@@ -90,6 +90,9 @@ pub struct AppState {
     pub quit_armed: bool,
     pub should_quit: bool,
 
+    /// Detected logins; a provider without an entry is unknown.
+    pub logins: Vec<(provider.ProviderKind, backend.LoginStatus)>,
+
     /// The turn the event loop must start next.
     pub pending_turn: Option<PendingTurn>,
     registry: backend.AdapterRegistry,
@@ -124,6 +127,7 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         slash_menu_index: 0,
         quit_armed: false,
         should_quit: false,
+        logins: [],
         pending_turn: .None,
         registry,
         active_turn: .None,
@@ -205,6 +209,14 @@ pub fn AppState.is_streaming(app: AppState) -> bool { app.active_turn.is_some() 
 
 /// Whether the active draft provider is backed by a real CLI.
 pub fn AppState.provider_is_real(app: AppState) -> bool { app.registry.is_real(app.draft_provider) }
+
+/// The detected login of a provider.
+pub fn AppState.login(app: AppState, kind: provider.ProviderKind) -> backend.LoginStatus {
+    for entry in app.logins {
+        if entry.0 == kind { return entry.1.clone() }
+    }
+    .Unknown
+}
 
 /// The working directory for a thread's project.
 fn AppState.thread_cwd(app: AppState, thread_id: str) -> str {
@@ -303,8 +315,13 @@ pub fn AppState.take_pending(mut app: AppState) -> Option<PendingTurn> { std.mem
 /// Apply one streamed provider event to the active turn. Events that arrive with
 /// no active turn are ignored.
 pub fn AppState.apply_provider_event(mut app: AppState, event: backend.ProviderEvent) needs { std.sys.Clock } {
+    if event is .LoginDetected { kind, status } {
+        app.logins.push((kind, status.clone()))
+        return
+    }
     let .Some(active) = std.mem.take(mut app.active_turn) else { return }
     match event {
+        .LoginDetected { .. } => ()
         .SessionReady { .. } => {
             app.dispatch(.ThreadSessionSet {
                 thread_id: active.thread_id.clone(),

@@ -32,6 +32,8 @@ pub enum ProviderEvent {
     Completed,
     /// The turn failed; the string is a human-readable reason.
     Failed(str),
+    /// A provider's login was detected. Not part of any turn.
+    LoginDetected { kind: provider.ProviderKind, status: LoginStatus },
 }
 
 /// Runs a turn for a provider that has no installed CLI.
@@ -193,7 +195,11 @@ fn str_field(value: std.json.Value, key: str) -> Option<str> {
 }
 
 /// A registry mapping provider kinds to their adapters.
-pub struct AdapterRegistry { priv adapters: Vec<ProviderAdapter> }
+pub struct AdapterRegistry {
+    priv adapters: Vec<ProviderAdapter>,
+    /// False for a mock registry, which must never start a CLI.
+    priv uses_clis: bool,
+}
 
 /// The production registry: real CLI adapters, each replaced by the fallback when
 /// its CLI is not installed. Cursor has no CLI, so it is always the fallback.
@@ -203,13 +209,13 @@ pub fn AdapterRegistry.production() -> AdapterRegistry needs { AgentProcess } {
     for adapter in real {
         if adapter.available() { adapters.push(adapter) }
     }
-    AdapterRegistry { adapters }
+    AdapterRegistry { adapters, uses_clis: true }
 }
 
 /// A registry of fallbacks only (deterministic, for tests and headless demos).
 /// This is r1code's `all_mock`.
 pub fn AdapterRegistry.all_fallback() -> AdapterRegistry {
-    AdapterRegistry { adapters: [] }
+    AdapterRegistry { adapters: [], uses_clis: false }
 }
 
 /// The adapter for a provider kind (always present).

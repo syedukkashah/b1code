@@ -33,15 +33,29 @@ fn run_turns(
     std.sync.Sink.release(move sink)
 }
 
+/// Send each detected login to the UI as it arrives.
+fn report_logins(
+    registry: backend.AdapterRegistry,
+    events: std.sync.Channel<backend.ProviderEvent>,
+) needs { backend.AgentProcess } {
+    let sink = events.sink()
+    registry.detect_logins { kind, status =>
+        let _ = sink.send(.LoginDetected { kind, status: status.clone() })
+    }
+    std.sync.Sink.release(move sink)
+}
+
 /// Run the interactive TUI. Returns the process exit code.
 ///
 /// The turns run on a worker task and their events come back through a channel that `tui.run`
-/// drains, so the UI keeps drawing and taking keys during a turn. Quitting cancels a running turn.
+/// drains, so the UI keeps drawing and taking keys during a turn. Logins are detected on another
+/// task the same way. Quitting cancels both.
 pub fn run_interactive() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
     terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.FallbackProvider,
 } {
-    let app = demo_app(registry_from_env())
+    let registry = registry_from_env()
+    let app = demo_app(registry.clone())
     // r1code did not capture the mouse, which leaves text selection to the terminal.
     let config = tui.RunConfig { title: "b1code", mouse: false, tick_ms: TICK_MS }
     let rt = tui.Runtime.new<backend.ProviderEvent>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
@@ -54,6 +68,7 @@ pub fn run_interactive() -> u8 needs {
 
     let status = scope {
         let worker = fork { run_turns(turns, events) }
+        let logins = fork { report_logins(registry, events) }
         let status = tui.run(
             mut rt, mut app, config, wake, events,
             { mut app, mut v => draw(mut app, mut v) },
@@ -66,6 +81,7 @@ pub fn run_interactive() -> u8 needs {
         std.sync.Channel.close(turns)
         std.sync.Channel.close(events)
         std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move logins)
         status
     }
     if status == 0 { return 0 }
@@ -95,16 +111,24 @@ fn on_terminal_event(
 }
 
 /// Run a scripted, non-interactive smoke: seed demo data, send a prompt, drain the reply and
-/// return the resulting conversation. `B1CODE_PROVIDER` and `B1CODE_MODEL` pick the draft.
+/// return the detected logins and the resulting conversation. `B1CODE_PROVIDER`, `B1CODE_MODEL` and
+/// `B1CODE_RUNTIME` pick the draft.
 pub fn run_headless(prompt: str) -> str needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, backend.AgentProcess, backend.FallbackProvider,
 } {
-    let app = demo_app(registry_from_env())
+    let registry = registry_from_env()
+    let app = demo_app(registry.clone())
     if provider.ProviderKind.from_id(env_or("B1CODE_PROVIDER", "")) is .Some(kind) { app.select_provider(kind) }
     let model = env_or("B1CODE_MODEL", "")
     if !model.is_empty() { app.draft_model = model }
+    app.draft_runtime = headless_runtime(env_or("B1CODE_RUNTIME", ""))
 
     let out = "provider: ${app.draft_provider.display_name()} (real CLI: ${app.provider_is_real()})\n"
+    out.push("runtime: ${app.draft_runtime.label()}\n")
+    registry.detect_logins { kind, status => app.apply_provider_event(.LoginDetected { kind, status: status.clone() }) }
+    for entry in provider.provider_catalog() {
+        out.push("login: ${app.login(entry.kind).describe(entry.kind)}\n")
+    }
     app.composer = prompt.clone()
     app.submit_composer()
     app.drain_turn()
@@ -125,6 +149,13 @@ pub fn run_headless(prompt: str) -> str needs {
         out.push("turn complete: ${!thread.is_running()}  streaming: ${app.is_streaming()}\n")
     }
     out
+}
+
+/// The runtime mode named by `B1CODE_RUNTIME`; full access when it is not set. A misspelled value
+/// must not grant full access, so it means approval-required.
+fn headless_runtime(value: str) -> provider.RuntimeMode {
+    if value.trim().is_empty() { return .FullAccess }
+    provider.RuntimeMode.from_label(value) ?? .ApprovalRequired
 }
 
 /// Draw one frame of a finished demo conversation in memory and return it as text. Always uses

@@ -18,6 +18,10 @@ pub service AgentProcess default SystemAgentProcess {
     /// Run `command` to its end, passing each stdout line (without its line
     /// ending) to `on_line` as soon as it is complete.
     fn stream(command: std.sys.Command, on_line: |str| -> ()) -> StreamResult
+    /// Run a short status command: write `input` to its stdin, then pass each stdout line to
+    /// `answered` until it returns true, the child exits or `command.timeout_ns` runs out. The
+    /// child is stopped in every case; `success` tells whether it was answered or exited cleanly.
+    fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> StreamResult
 }
 
 /// Real child processes. On Windows only `.exe` and `.com` programs start, which
@@ -28,6 +32,7 @@ pub layer SystemAgentProcess: AgentProcess needs { std.sys.Process } {
     fn detect(bin: str) -> bool {
         let command = std.sys.command(bin)
         command.args.push("--version")
+        command.timeout_ns = 10_000_000_000
         command.stdout = .Null
         command.stderr = .Null
         let result = try std.sys.Process.run_status(command)
@@ -36,6 +41,10 @@ pub layer SystemAgentProcess: AgentProcess needs { std.sys.Process } {
 
     fn stream(command: std.sys.Command, on_line: |str| -> ()) -> StreamResult {
         stream_child(command, on_line)
+    }
+
+    fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> StreamResult {
+        query_child(command, input, answered)
     }
 }
 
@@ -69,6 +78,47 @@ fn stream_child(command: std.sys.Command, on_line: |str| -> ()) -> StreamResult 
         for line in lines.push(chunk.view_of()) { on_line(line) }
     }
     if lines.finish() is .Some(last) { on_line(last) }
+    try {
+        let output = std.sys.IoChild.close(move child)?
+        .Exited { success: exited_ok(output.status), stderr: output.stderr.clone() }
+    } catch {
+        e => .Exited { success: false, stderr: io_reason(e) }
+    }
+}
+
+fn query_child(command: std.sys.Command, input: str, answered: |str| -> bool) -> StreamResult needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    if input.is_empty() { options.stdin = .Null }
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        e => return .StartFailed { reason: io_reason(e) }
+    }
+    if !input.is_empty() {
+        let written = try child.write_all(std.bytes.of_str(input).view_of())
+        if written is .Err(e) {
+            std.sys.IoChild.abort(move child)
+            return .Exited { success: false, stderr: io_reason(e) }
+        }
+    }
+    let lines = LineBuffer.new()
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        // Fails when the command's time budget is spent or the calling task is cancelled.
+        let got = try { child.read_stdout_some(mut chunk)? } catch {
+            e => {
+                std.sys.IoChild.abort(move child)
+                return .Exited { success: false, stderr: io_reason(e) }
+            }
+        }
+        if got == 0 { break }
+        for line in lines.push(chunk.view_of()) {
+            if answered(line) {
+                std.sys.IoChild.abort(move child)
+                return .Exited { success: true, stderr: "" }
+            }
+        }
+    }
+    if lines.finish() is .Some(last) { let _ = answered(last) }
     try {
         let output = std.sys.IoChild.close(move child)?
         .Exited { success: exited_ok(output.status), stderr: output.stderr.clone() }

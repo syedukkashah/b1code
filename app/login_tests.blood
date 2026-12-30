@@ -1,0 +1,36 @@
+namespace app
+
+test "a detected login shows in the status bar and the model picker" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        assert app.login(.Codex) == .Unknown
+        assert render_text(mut app, 120, 40).contains(" Codex · demo · composer")
+        app.apply_provider_event(.LoginDetected { kind: .Codex, status: .LoggedIn { plan: .Some("Free") } })
+        app.apply_provider_event(.LoginDetected { kind: .ClaudeAgent, status: .LoggedOut })
+        app.apply_provider_event(.LoginDetected { kind: .OpenCode, status: .NotInstalled })
+        assert render_text(mut app, 120, 40).contains(" Codex Free · demo · composer")
+        app.run_command("modelPicker.toggle")
+        let picker = render_text(mut app, 120, 40)
+        assert picker.contains("Claude not logged in")
+        assert picker.contains("OpenCode not installed")
+    }
+}
+
+test "a login arriving during a turn leaves the turn running and sending is never blocked" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.apply_provider_event(.LoginDetected { kind: .Codex, status: .LoggedOut })
+        app.composer = "hi"
+        app.submit_composer()
+        assert app.pending_turn.is_some()
+        app.apply_provider_event(.LoginDetected { kind: .ClaudeAgent, status: .Unknown })
+        assert app.is_streaming()
+    }
+}
+
+test "headless runtime defaults to full access and a typo does not grant it" {
+    assert headless_runtime("") == .FullAccess
+    assert headless_runtime("full-access") == .FullAccess
+    assert headless_runtime("approval-required") == .ApprovalRequired
+    assert headless_runtime("aproval") == .ApprovalRequired
+}

@@ -1,0 +1,186 @@
+// Which account each provider CLI is logged in with, asked from the CLI itself.
+// The CLIs also report an email address and organization ids. Only the login state and a
+// known plan name leave this file; nothing else is kept or logged.
+namespace backend
+
+/// How long one status command may run before it is killed.
+const LOGIN_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// What is known about a provider's login. Informational only: it never blocks a turn.
+@derive(Eq, Show)
+pub enum LoginStatus {
+    /// Not checked yet, or the check gave no usable answer.
+    Unknown,
+    NotInstalled,
+    /// The CLI is installed and offers no login check.
+    Installed,
+    LoggedOut,
+    LoggedIn { plan: Option<str> },
+}
+
+/// The provider's name with its login, such as "Claude Pro". An unknown login adds nothing.
+pub fn LoginStatus.label(s: LoginStatus, kind: provider.ProviderKind) -> str {
+    let name = kind.display_name()
+    match s {
+        .Unknown | .Installed => name
+        .NotInstalled => "$name not installed"
+        .LoggedOut => "$name not logged in"
+        .LoggedIn { plan: .Some(plan) } => "$name $plan"
+        .LoggedIn { plan: .None } => "$name logged in"
+    }
+}
+
+/// Like `label`, but naming the states that `label` leaves out.
+pub fn LoginStatus.describe(s: LoginStatus, kind: provider.ProviderKind) -> str {
+    match s {
+        .Unknown => "${kind.display_name()} unknown"
+        .Installed => "${kind.display_name()} installed"
+        _ => s.label(kind)
+    }
+}
+
+/// Ask the installed CLIs for their login, reporting each answer as it arrives. Blocks for up to
+/// a few seconds: call it from a `fork` when a UI is running. A mock registry reports nothing and
+/// starts nothing.
+pub fn AdapterRegistry.detect_logins(
+    r: AdapterRegistry,
+    on_login: |provider.ProviderKind, LoginStatus| -> (),
+) needs { AgentProcess } {
+    if !r.uses_clis { return }
+    let kinds: Vec<provider.ProviderKind> = [.ClaudeAgent, .Codex, .OpenCode]
+    for kind in kinds {
+        let status = if !r.is_real(kind) {
+            LoginStatus.NotInstalled
+        } else {
+            match kind {
+                .ClaudeAgent => claude_login()
+                .Codex => codex_login()
+                .OpenCode | .Cursor => LoginStatus.Installed
+            }
+        }
+        on_login(kind, status)
+    }
+}
+
+fn status_command(bin: str, args: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command(bin)
+    command.args = args.clone()
+    command.timeout_ns = LOGIN_TIMEOUT_NS
+    command
+}
+
+fn claude_login() -> LoginStatus needs { AgentProcess } {
+    // The JSON object spans several lines. The exit status is ignored: it is 1 when logged out.
+    let text = ""
+    let _ = AgentProcess.query(status_command(CLAUDE_BIN, ["auth", "status"]), "") { line =>
+        text.push(line)
+        text.push("\n")
+        false
+    }
+    parse_claude_login(text)
+}
+
+fn parse_claude_login(text: str) -> LoginStatus {
+    let parsed = try std.json.Value.parse(text.trim())
+    let .Ok(value) = parsed else { return .Unknown }
+    match bool_field(value, "loggedIn") {
+        .None => .Unknown
+        .Some(false) => .LoggedOut
+        .Some(true) => {
+            let plan: Option<str> = match compact(str_field(value, "authMethod") ?? "") {
+                "apikey" | "anthropicapikey" | "anthropicauthtoken" => .Some("API key")
+                _ => plan_name(str_field(value, "subscriptionType") ?? "")
+            }
+            .LoggedIn { plan }
+        }
+    }
+}
+
+/// The app-server requests, sent together: the server answers them in order.
+const CODEX_ACCOUNT_REQUESTS: str = "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"b1code\",\"version\":\"0\"}}}\n{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/read\",\"params\":{}}\n"
+
+fn codex_login() -> LoginStatus needs { AgentProcess } {
+    let answer: Option<LoginStatus> = .None
+    // The server runs until its input closes, so stop it at the account reply.
+    let _ = AgentProcess.query(status_command(CODEX_BIN, ["app-server"]), CODEX_ACCOUNT_REQUESTS) { line =>
+        let parsed = try std.json.Value.parse(line.trim())
+        if parsed is .Ok(value) && value.get_view("id") is .Some(id) && id.as_u64() == .Some(2) {
+            answer = parse_codex_account(value)
+            true
+        } else {
+            false
+        }
+    }
+    if answer is .Some(status) { return status.clone() }
+
+    // An older CLI without the app server. The sentence goes to stderr or stdout.
+    let text = ""
+    let result = AgentProcess.query(status_command(CODEX_BIN, ["login", "status"]), "") { line =>
+        text.push(line)
+        text.push("\n")
+        false
+    }
+    if result is .Exited { stderr, .. } { text.push(stderr) }
+    parse_codex_login_text(text)
+}
+
+/// The login in an `account/read` reply, or `.None` when the reply is an error.
+fn parse_codex_account(reply: std.json.Value) -> Option<LoginStatus> {
+    let .Some(result) = reply.get_view("result") else { return .None }
+    let .Some(account) = result.get_view("account") else { return .None }
+    if account.is_null() {
+        // A custom model provider needs no OpenAI login.
+        return .Some(if bool_field(result, "requiresOpenaiAuth") == .Some(true) { LoginStatus.LoggedOut } else { .Unknown })
+    }
+    let plan: Option<str> = match str_field(account, "type") ?? "" {
+        "apiKey" => .Some("API key")
+        "amazonBedrock" => .Some("Amazon Bedrock")
+        // OpenAI's own ids: "pro" is the 20x plan and "prolite" the 5x one, as t1code shows them.
+        "chatgpt" => match str_field(account, "planType") ?? "" {
+            "pro" => .Some("Pro 20x")
+            "prolite" => .Some("Pro 5x")
+            "self_serve_business_usage_based" => .Some("Business")
+            "enterprise_cbp_usage_based" => .Some("Enterprise")
+            other => plan_name(other)
+        }
+        _ => .None
+    }
+    .Some(.LoggedIn { plan })
+}
+
+fn parse_codex_login_text(text: str) -> LoginStatus {
+    for line in text.lines() {
+        let line = line.trim().lower()
+        if line.starts_with("not logged in") { return .LoggedOut }
+        // The line can end with part of the key, so only its start is looked at.
+        if line.starts_with("logged in using an api key") { return .LoggedIn { plan: .Some("API key") } }
+        if line.starts_with("logged in") { return .LoggedIn { plan: .None } }
+    }
+    .Unknown
+}
+
+/// The display name of a plan id. Anything that is not one plain word is dropped, so an email
+/// address or an id in the wrong field cannot reach the screen.
+fn plan_name(id: str) -> Option<str> {
+    let word = compact(id)
+    if word.starts_with("claude") { word = word[6..word.len()].clone() }
+    if word.ends_with("subscription") { word = word[0..word.len() - 12].clone() }
+    match word {
+        "max5x" | "max5" => return .Some("Max 5x")
+        "max20x" | "max20" => return .Some("Max 20x")
+        "" | "unknown" => return .None
+        _ => ()
+    }
+    if word.len() > 12 { return .None }
+    for c: u32 in word.chars() {
+        if c < 'a' || c > 'z' { return .None }
+    }
+    .Some("${word[0..1].upper()}${word[1..word.len()]}")
+}
+
+/// Lower case without spaces, `_` and `-`.
+fn compact(id: str) -> str { id.trim().lower().replace(" ", "").replace("_", "").replace("-", "") }
+
+fn bool_field(value: std.json.Value, key: str) -> Option<bool> {
+    if value.get_view(key) is .Some(field) { field.as_bool() } else { .None }
+}

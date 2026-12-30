@@ -3,7 +3,8 @@
 // Run `b1code.exe` in a terminal for the interactive UI. Environment variables:
 // - `B1CODE_MOCK=1`: answer every turn from the offline mock, even when a CLI is installed.
 // - `B1CODE_HEADLESS=1`: stream one turn without a terminal and print the conversation
-//   (`B1CODE_PROMPT`, `B1CODE_PROVIDER` and `B1CODE_MODEL` adjust it).
+//   and the detected logins (`B1CODE_PROMPT`, `B1CODE_PROVIDER`, `B1CODE_MODEL` and
+//   `B1CODE_RUNTIME=approval-required` adjust it).
 // - `B1CODE_DUMP=1`: print one rendered 120x40 frame of a mock conversation.
 namespace app
 

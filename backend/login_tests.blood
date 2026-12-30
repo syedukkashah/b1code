@@ -1,0 +1,102 @@
+namespace backend
+
+/// What the CLIs answer to their status commands.
+@derive(Copy)
+enum Account { Subscribed, LoggedOut, OldCodex, Garbage, Broken }
+
+/// Prints what the real CLIs print, with made-up personal details.
+layer StatusProcess(account: Account): AgentProcess {
+    fn detect(bin: str) -> bool { bin == "codex" || bin == "claude" }
+    fn stream(command: std.sys.Command, on_line: |str| -> ()) -> StreamResult {
+        .StartFailed { reason: "a login check must not start a turn" }
+    }
+    fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> StreamResult {
+        // Every status command has a time limit.
+        assert command.timeout_ns > 0
+        if account is .Broken { return .StartFailed { reason: "gone" } }
+        if account is .Garbage {
+            let _ = answered("me@example.com")
+            return .Exited { success: false, stderr: "me@example.com" }
+        }
+        if command.program == "claude" {
+            assert command.args == ["auth", "status"]
+            for line in ["{", if account is .LoggedOut { r#""loggedIn": false"# } else { r#""loggedIn": true,"# }] {
+                assert !answered(line)
+            }
+            if !(account is .LoggedOut) {
+                assert !answered(r#""authMethod": "claude.ai", "email": "me@example.com", "orgId": "org-1","#)
+                assert !answered(r#""subscriptionType": "pro""#)
+            }
+            assert !answered("}")
+            return .Exited { success: !(account is .LoggedOut), stderr: "" }
+        }
+        if command.args == ["login", "status"] {
+            assert account is .OldCodex
+            return .Exited { success: true, stderr: "Logged in using ChatGPT\n" }
+        }
+        assert command.args == ["app-server"]
+        assert input == CODEX_ACCOUNT_REQUESTS
+        if account is .OldCodex { return .Exited { success: false, stderr: "unrecognized subcommand" } }
+        assert !answered(r#"{"id":1,"result":{"userAgent":"x"}}"#)
+        assert !answered(r#"{"method":"account/updated","params":{}}"#)
+        let reply = if account is .LoggedOut {
+            r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}"#
+        } else {
+            r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"me@example.com","planType":"free"},"requiresOpenaiAuth":true}}"#
+        }
+        assert answered(reply)
+        .Exited { success: true, stderr: "" }
+    }
+}
+
+fn detected(account: Account) -> Vec<str> {
+    let labels: Vec<str> = []
+    provide { StatusProcess(account) } {
+        AdapterRegistry.production().detect_logins { kind, status => labels.push(status.describe(kind)) }
+    }
+    labels
+}
+
+test "logins are read from the status commands" {
+    assert detected(.Subscribed) == ["Claude Pro", "Codex Free", "OpenCode not installed"]
+    assert detected(.LoggedOut) == ["Claude not logged in", "Codex not logged in", "OpenCode not installed"]
+}
+
+test "codex without an app server falls back to its login text" {
+    assert detected(.OldCodex) == ["Claude Pro", "Codex logged in", "OpenCode not installed"]
+}
+
+test "failed checks stay unknown" {
+    assert detected(.Garbage) == ["Claude unknown", "Codex unknown", "OpenCode not installed"]
+    assert detected(.Broken) == ["Claude unknown", "Codex unknown", "OpenCode not installed"]
+}
+
+test "a mock registry checks nothing" {
+    provide { StatusProcess(.Subscribed) } {
+        let calls: u64 = 0
+        AdapterRegistry.all_fallback().detect_logins { kind, status => calls = calls + 1 }
+        assert calls == 0
+    }
+}
+
+test "plan names are known words and never personal details" {
+    assert plan_name("pro") == .Some("Pro")
+    assert plan_name("claude_max_20x_subscription") == .Some("Max 20x")
+    assert plan_name("Enterprise") == .Some("Enterprise")
+    assert plan_name("unknown") == .None
+    assert plan_name("me@example.com") == .None
+    assert plan_name("org-1234") == .None
+}
+
+test "api keys are named without the key" {
+    assert parse_claude_login(r#"{"loggedIn":true,"authMethod":"api_key"}"#) == .LoggedIn { plan: .Some("API key") }
+    assert parse_codex_login_text("Logged in using an API key - sk-1234") == .LoggedIn { plan: .Some("API key") }
+    assert parse_codex_login_text("Not logged in") == .LoggedOut
+}
+
+test "a codex account error gives no answer and a custom provider is unknown" {
+    let error = std.json.Value.parse(r#"{"id":2,"error":{"code":-1}}"#) catch { _ => .Null }
+    assert parse_codex_account(error).is_none()
+    let custom = std.json.Value.parse(r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}"#) catch { _ => .Null }
+    assert parse_codex_account(custom) == .Some(.Unknown)
+}

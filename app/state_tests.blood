@@ -6,6 +6,9 @@ layer NoProcess: backend.AgentProcess {
     fn stream(command: std.sys.Command, on_line: |str| -> ()) -> backend.StreamResult {
         .StartFailed { reason: "tests start no process" }
     }
+    fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> backend.StreamResult {
+        .StartFailed { reason: "tests start no process" }
+    }
 }
 
 fn demo() -> AppState needs { std.sys.Clock } {

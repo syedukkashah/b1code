@@ -58,6 +58,9 @@ layer ScriptedProcess(script: Script): AgentProcess {
             .NoStart => .StartFailed { reason: "program not found: codex" }
         }
     }
+    fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> StreamResult {
+        .StartFailed { reason: "not scripted" }
+    }
 }
 /// Stands in for r1code's mock adapter.
 layer ScriptedFallback: FallbackProvider {

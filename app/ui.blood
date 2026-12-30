@@ -469,7 +469,11 @@ fn status_line(app: AppState, width: u64) -> Line {
     let source = if app.provider_is_real() { "live" } else { "demo" }
     // A failure reason can span lines; the bar has one row.
     let left = plain(app.status.clone() ?? DEFAULT_STATUS).replace("\n", " ")
-    let line = Line { spans: [span(" $left", palette.muted), span("  ", palette.muted), span("$source · $focus ", palette.subtle)] }
+    let login = app.login(app.draft_provider).label(app.draft_provider)
+    let right = "  $login · $source · $focus "
+    // The hint or message gives way to the provider part, but keeps at least half of the bar.
+    let left_width = std.num.max(sub_sat(width, cells(right)), width / 2)
+    let line = Line { spans: [span(take_cells(" $left", left_width), palette.muted), span(right, palette.subtle)] }
     fit_line(line, width, palette.footer)
 }
 
@@ -509,13 +513,16 @@ fn draw_command_palette(app: AppState, mut v: tui.View<backend.ProviderEvent>, s
     draw_popup(mut v, "command-palette", popup, x, y, width)
 }
 
-const PICKER_PROVIDER_COLUMNS: u64 = 18
+// Fits the longest label, "OpenCode not installed", with its icon.
+const PICKER_PROVIDER_COLUMNS: u64 = 27
 
 fn draw_model_picker(app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
     let palette = app.palette
     let catalog = provider.provider_catalog()
     let width = std.num.min(64, screen_width)
     let height = std.num.min(14, screen_height)
+    // A narrow popup cuts the login short rather than the model names.
+    let provider_columns: u64 = if width < 64 { 18 } else { PICKER_PROVIDER_COLUMNS }
 
     let models = if app.model_picker_provider < catalog.len() { catalog[app.model_picker_provider].models.clone() } else { [] }
     let lines: Vec<Line> = []
@@ -523,14 +530,14 @@ fn draw_model_picker(app: AppState, mut v: tui.View<backend.ProviderEvent>, scre
         let left = blank_line()
         if i < catalog.len() {
             let kind = catalog[i].kind
-            let text = " ${provider_icon(kind)} ${kind.display_name()} "
+            let text = " ${provider_icon(kind)} ${app.login(kind).label(kind)} "
             left = line_of(if i == app.model_picker_provider {
                 Span { text, fg: palette.selected_text, bg: palette.selection, bold: true }
             } else {
                 span(text, palette.muted)
             })
         }
-        let row = fit_line(left, PICKER_PROVIDER_COLUMNS, palette.popup)
+        let row = fit_line(left, provider_columns, palette.popup)
         if i < models.len() {
             row.spans.push(if i == app.model_picker_model {
                 Span { text: "❯ ${models[i].name}", fg: palette.accent, bold: true }
