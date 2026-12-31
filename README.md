@@ -3,9 +3,9 @@
 **Run Codex, Claude and OpenCode from one terminal UI, with threads that survive a restart.** For
 developers who use more than one coding-agent CLI and want their conversations in one place.
 
-b1code is an early-stage terminal UI, written in [Blood](https://github.com/anomalyco/blood), that
-starts the agent CLIs you already have installed and logged in, and streams their output into threads
-grouped by project directory. In approval-required mode, a Claude or Codex action that needs approval
+b1code is a rewrite of [t1code](https://github.com/maria-rcks/t1code) in
+[Blood](https://github.com/anomalyco/blood), at an early stage. It starts the agent CLIs you already
+have installed and logged in, and streams their output into threads grouped by project directory. In approval-required mode, a Claude or Codex action that needs approval
 runs only after you press `y`.
 
 ![A Claude reply streaming into b1code](docs/media/streaming-reply.gif)
@@ -74,6 +74,10 @@ cd C:\path\to\your\project
 - **Approval mode is not a full sandbox.** Codex runs allowed actions in its workspace sandbox, so
   writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
+- **It does not yet match t1code.** Missing: mouse support, image paste, right-click menus, deleting
+  or archiving threads and projects, adding or cloning a project from the command palette (a project
+  is the directory you start in), `@` file completion, syntax highlighting, provider settings and
+  connecting to a T3 Code server.
 - **Some inherited commands do nothing yet.** Only `/provider`, `/runtime`, `/plan` and `/default` are
   handled. The `/` menu also lists others, such as `/clone` and `/publish`: these are sent to the agent
   as ordinary prompts, and so is a misspelled `/runtime` value. `/plan` changes the label only and is not passed to the CLI. There is no diff view.
@@ -158,6 +162,7 @@ blood test <package>   # app, backend, input, orchestration, present or provider
 
 ## Lineage and License
 
-[T3 Code](https://github.com/pingdotgg/t3code) → [t1code](https://github.com/maria-rcks/t1code) →
-[r1code](https://github.com/maria-rcks/r1code) (Rust) → b1code. MIT, Copyright (c) 2026 T3 Tools Inc.;
-see [LICENSE](LICENSE).
+b1code rewrites [t1code](https://github.com/maria-rcks/t1code), the terminal version of
+[T3 Code](https://github.com/pingdotgg/t3code), in Blood. Its code is ported from
+[r1code](https://github.com/maria-rcks/r1code), maria-rcks's Rust rewrite of t1code. MIT,
+Copyright (c) 2026 T3 Tools Inc.; see [LICENSE](LICENSE).
