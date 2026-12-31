@@ -1,0 +1,281 @@
+// Codex in approval-required mode: `codex app-server`, JSON-RPC over stdio, one message per line
+// and without the `jsonrpc` member. `codex exec` cannot ask, so full access keeps using that.
+// Shapes checked against `codex app-server generate-ts` of codex-cli 0.180.0.
+//
+// The `untrusted` policy asks for every file change and for every command Codex does not know to be
+// a plain read. The sandbox still holds for what the user allowed, so a read-only one would make
+// allowed writes fail; the workspace one keeps them inside the thread's folder, without network.
+namespace backend
+
+const CODEX_THREAD_REQUEST: u64 = 2
+const CODEX_TURN_REQUEST: u64 = 3
+const CODEX_POLICY: str = r#""approvalPolicy":"untrusted","approvalsReviewer":"user""#
+
+pub fn codex_server_command(request: TurnRequest) -> std.sys.Command {
+    let command = std.sys.command(CODEX_BIN)
+    command.args = ["app-server"]
+    command.cwd = request.cwd.clone()
+    command
+}
+
+/// The handshake, then the thread to start or resume. The turn follows once the thread is up.
+fn codex_opening(request: TurnRequest) -> str {
+    let settings = "\"model\":${json_str(request.model)},\"cwd\":${json_str(request.cwd)},\"sandbox\":\"workspace-write\",$CODEX_POLICY"
+    let open = if request.resume_id() is .Some(thread_id) {
+        "\"method\":\"thread/resume\",\"params\":{\"threadId\":${json_str(thread_id)},\"excludeTurns\":true,$settings}"
+    } else {
+        "\"method\":\"thread/start\",\"params\":{$settings}"
+    }
+    let hello = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"b1code","version":"0"},"capabilities":null}}"#
+    "$hello\n{\"method\":\"initialized\"}\n{\"id\":$CODEX_THREAD_REQUEST,$open}\n"
+}
+
+fn codex_turn_start(request: TurnRequest, thread_id: str) -> str {
+    let input = "[{\"type\":\"text\",\"text\":${json_str(request.prompt)},\"text_elements\":[]}]"
+    let sandbox = r#""sandboxPolicy":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}"#
+    "{\"id\":$CODEX_TURN_REQUEST,\"method\":\"turn/start\",\"params\":{\"threadId\":${json_str(thread_id)},\"input\":$input,$sandbox,$CODEX_POLICY}}\n"
+}
+
+/// The files of one announced file change; its approval request names only the item.
+struct CodexFileChange { item_id: str, files: str }
+
+/// Per-turn state of an app-server conversation.
+struct CodexServerState { thread_id: str, text: CodexState, changes: Vec<CodexFileChange> }
+
+/// Run one Codex turn, asking through `Approvals` before each action.
+fn run_codex_approvals(
+    request: TurnRequest,
+    emit: |ProviderEvent| -> (),
+) -> Option<StreamResult> needs { AgentProcess, Approvals } {
+    let state = CodexServerState { thread_id: "", text: CodexState.new(), changes: [] }
+    run_conversation(codex_server_command(request), codex_opening(request)) { value =>
+        let method = str_field(value, "method") ?? ""
+        if method.is_empty() {
+            codex_response(value, request, mut state, emit)
+        } else if value.get_view("id") is .Some(id) {
+            Step.Write("{\"id\":${id.encode()},${codex_answer(method, id.encode(), value, state, emit)}}\n")
+        } else {
+            codex_notification(method, value, mut state, emit)
+        }
+    }
+}
+
+fn codex_fail(message: str, emit: |ProviderEvent| -> ()) -> Step {
+    emit(.Failed(message.clone()))
+    .Finish
+}
+
+/// The answer to one of our own requests.
+fn codex_response(
+    value: std.json.Value,
+    request: TurnRequest,
+    mut state: CodexServerState,
+    emit: |ProviderEvent| -> (),
+) -> Step {
+    if value.get_view("error") is .Some(error) {
+        return codex_fail(str_field(error, "message") ?? "Codex refused the request", emit)
+    }
+    let id: Option<u64> = if value.get_view("id") is .Some(found) { found.as_u64() } else { .None }
+    if id != .Some(CODEX_THREAD_REQUEST) { return .Continue }
+    let .Some(result) = value.get_view("result") else { return codex_fail("Codex returned no thread", emit) }
+    let thread_id: Option<str> = if result.get_view("thread") is .Some(thread) { str_field(thread, "id") } else { .None }
+    let .Some(started) = thread_id else { return codex_fail("Codex returned no thread", emit) }
+    state.thread_id = started.clone()
+    emit(.SessionReady { session_id: .Some(started.clone()) })
+    // Managed settings can override what was asked for.
+    if str_field(result, "approvalPolicy") != .Some("untrusted") || str_field(result, "approvalsReviewer") != .Some("user") {
+        return codex_fail("Codex did not accept approval-required mode", emit)
+    }
+    .Write(codex_turn_start(request, started))
+}
+
+fn codex_notification(
+    method: str,
+    value: std.json.Value,
+    mut state: CodexServerState,
+    emit: |ProviderEvent| -> (),
+) -> Step {
+    let .Some(params) = value.get_view("params") else { return .Continue }
+    // Sub-agents run in threads of their own. Their file changes need approval too, but their
+    // text and their turn's end are not ours.
+    let ours = str_field(params, "threadId") == .Some(state.thread_id.clone())
+    let out: Vec<ProviderEvent> = []
+    let step: Step = .Continue
+    match method {
+        "item/started" | "item/completed" => {
+            if params.get_view("item") is .Some(item) {
+                codex_server_item(item, method == "item/completed", ours, mut out, mut state)
+            }
+        }
+        "item/agentMessage/delta" => {
+            if ours {
+                let item_id = str_field(params, "itemId") ?? ""
+                if item_id != state.text.current_item { state.text = CodexState { current_item: item_id, last_text: "" } }
+                let delta = str_field(params, "delta") ?? ""
+                state.text.last_text.push(delta)
+                if !delta.is_empty() { out.push(.AssistantDelta(delta)) }
+            }
+        }
+        "turn/completed" => {
+            if ours {
+                out.push(codex_turn_end(params))
+                step = .Finish
+            }
+        }
+        "error" => {
+            let retrying: bool = if params.get_view("willRetry") is .Some(flag) { flag.as_bool() ?? false } else { false }
+            if ours && !retrying {
+                out.push(.Failed(codex_error(params) ?? "Codex turn failed"))
+                step = .Finish
+            }
+        }
+        _ => ()
+    }
+    for event in out { emit(event) }
+    step
+}
+
+/// `error.message` of `value`.
+fn codex_error(value: std.json.Value) -> Option<str> {
+    if value.get_view("error") is .Some(error) { str_field(error, "message") } else { .None }
+}
+
+fn codex_turn_end(params: std.json.Value) -> ProviderEvent {
+    let .Some(turn) = params.get_view("turn") else { return .Failed("Codex turn failed") }
+    match str_field(turn, "status") ?? "" {
+        "completed" => .Completed
+        "interrupted" => .Failed("Codex turn was interrupted")
+        _ => .Failed(codex_error(turn) ?? "Codex turn failed")
+    }
+}
+
+fn codex_server_item(
+    item: std.json.Value,
+    completed: bool,
+    ours: bool,
+    mut out: Vec<ProviderEvent>,
+    mut state: CodexServerState,
+) {
+    let item_id = str_field(item, "id") ?? ""
+    let item_type = str_field(item, "type") ?? ""
+    if item_type == "fileChange" && !completed {
+        state.changes.push(CodexFileChange { item_id: item_id.clone(), files: codex_files(item) ?? "" })
+    }
+    if !completed { return }
+    // A denied action is in the work log already.
+    if str_field(item, "status") == .Some("declined") { return }
+    match item_type {
+        "agentMessage" => {
+            if !ours { return }
+            if item_id != state.text.current_item { state.text = CodexState { current_item: item_id, last_text: "" } }
+            push_new_text(str_field(item, "text") ?? "", mut state.text.last_text, mut out)
+        }
+        "reasoning" => {
+            if item.get_view("summary") is .Some(summary) {
+                if summary.at_view(0) is .Some(first) {
+                    out.push(.Activity { tone: "thinking", summary: one_line(first.as_str() ?? "", 100) })
+                }
+            }
+        }
+        "commandExecution" => {
+            let command = str_field(item, "command") ?? "command"
+            out.push(.Activity { tone: "tool", summary: one_line("$$ $command", 100) })
+        }
+        "fileChange" => out.push(.Activity { tone: "tool", summary: "Edited files" })
+        "mcpToolCall" => {
+            let server = str_field(item, "server") ?? ""
+            let tool = str_field(item, "tool") ?? "tool"
+            out.push(.Activity { tone: "tool", summary: one_line("$server $tool", 100) })
+        }
+        "webSearch" => out.push(.Activity { tone: "tool", summary: "Web search" })
+        _ => ()
+    }
+}
+
+/// One line per changed file. `.None` when a change cannot be shown in full.
+fn codex_files(item: std.json.Value) -> Option<str> {
+    let changes = item.get_view("changes")?
+    if !changes.is_array() || changes.len() == 0 { return .None }
+    let lines: Vec<str> = []
+    for i in 0..changes.len() {
+        let change = changes.at_view(i)?
+        let path = str_field(change, "path")?
+        let kind = change.get_view("kind")?
+        let verb = str_field(kind, "type")?
+        lines.push(if str_field(kind, "move_path") is .Some(to) { "$verb $path -> $to" } else { "$verb $path" })
+    }
+    .Some(std.text.join(lines, "\n"))
+}
+
+/// The `result` or `error` member that answers a server request. Only the two approval requests
+/// for a command and for file changes reach the user; the rest is refused.
+fn codex_answer(
+    method: str,
+    id: str,
+    value: std.json.Value,
+    state: CodexServerState,
+    emit: |ProviderEvent| -> (),
+) -> str needs { Approvals } {
+    let params = value.get_view("params")
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            let action: Option<str> = if params is .Some(p) {
+                if method == "item/fileChange/requestApproval" { codex_change_action(p, state) } else { codex_command_action(p) }
+            } else {
+                .None
+            }
+            let allowed = if action is .Some(summary) {
+                ask_user(id, summary, emit)
+            } else {
+                note_refusal("a Codex action that cannot be shown in full", emit)
+                false
+            }
+            if allowed { r#""result":{"decision":"accept"}"# } else { r#""result":{"decision":"decline"}"# }
+        }
+        "item/permissions/requestApproval" => {
+            note_refusal("extra permissions for the rest of the turn", emit)
+            r#""result":{"permissions":{},"scope":"turn"}"#
+        }
+        "mcpServer/elicitation/request" => {
+            note_refusal("a request from an MCP server", emit)
+            r#""result":{"action":"decline","content":null,"_meta":null}"#
+        }
+        "item/tool/requestUserInput" => {
+            note_refusal("a question dialog", emit)
+            r#""result":{"answers":{}}"#
+        }
+        _ => {
+            note_refusal("unsupported Codex request $method", emit)
+            "\"error\":{\"code\":-32601,\"message\":${json_str("unsupported request: $method")}}"
+        }
+    }
+}
+
+/// `.None` when the request does not say what would run.
+fn codex_command_action(params: std.json.Value) -> Option<str> {
+    // Older servers send no kind. Input for a running terminal is not a command.
+    if (str_field(params, "kind") ?? "command") != "command" { return .None }
+    let command = str_field(params, "command")
+    if params.get_view("networkApprovalContext") is .Some(network) {
+        if str_field(network, "host") is .Some(host) {
+            let protocol = str_field(network, "protocol") ?? "network"
+            return .Some("Allow network access ($protocol):\n$host\n${command ?? ""}")
+        }
+    }
+    let found = command?
+    if found.trim().is_empty() { return .None }
+    let place = if str_field(params, "cwd") is .Some(cwd) { "\nin $cwd" } else { "" }
+    .Some("Run command:\n$found$place")
+}
+
+/// `.None` when the change was not announced or its files are unknown.
+fn codex_change_action(params: std.json.Value, state: CodexServerState) -> Option<str> {
+    let item_id = str_field(params, "itemId")?
+    let files = ""
+    for change in state.changes {
+        if change.item_id == item_id { files = change.files.clone() }
+    }
+    if files.is_empty() { return .None }
+    let root = if str_field(params, "grantRoot") is .Some(dir) { "\nand allow writing under $dir" } else { "" }
+    .Some("Change files:\n$files$root")
+}

@@ -21,6 +21,25 @@ pub struct TurnRequest {
     pub resume: Option<str>,
 }
 
+/// The session id to continue, or `None` to start a new session. Ids come from CLI output and
+/// saved state, so anything a CLI could read as a flag or as more than an id is refused.
+pub fn TurnRequest.resume_id(r: TurnRequest) -> Option<str> {
+    let .Some(id) = r.resume else { return .None }
+    if is_session_id(id) { .Some(id.clone()) } else { .None }
+}
+
+/// Up to 128 ASCII letters, digits, `-` and `_`, not starting with `-`.
+fn is_session_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.starts_with("-") { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let letter = (b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A
+        let digit = b >= 0x30 && b <= 0x39
+        if !letter && !digit && b != 0x2D && b != 0x5F { return false }
+    }
+    true
+}
+
 /// An event streamed back from a running provider turn.
 @derive(Eq, Show)
 pub enum ProviderEvent {
@@ -96,6 +115,7 @@ pub fn ProviderAdapter.run(
     request: TurnRequest,
     emit: |ProviderEvent| -> (),
 ) needs { AgentProcess, Approvals, FallbackProvider } {
+    if request.runtime_mode == .ApprovalRequired && a.available() { return run_asking(a, request, emit) }
     match a {
         .Codex { .. } => run_streaming(codex_command(request), .Codex(CodexState.new()), emit)
         .Claude { .. } => run_streaming(claude_command(request), .Claude(ClaudeState.new()), emit)
@@ -204,6 +224,11 @@ fn failure_reason(stderr: str) -> str {
         if trimmed.len() > 0 { reason = trimmed }
     }
     reason
+}
+
+fn emit_resume_failed(reason: str, emit: |ProviderEvent| -> ()) {
+    emit(.SessionReady { session_id: .Some("") })
+    emit(.Failed("could not continue the session, the next prompt starts a new one: $reason"))
 }
 
 /// The string at `key`, when `value` is an object holding a string there.

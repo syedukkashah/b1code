@@ -25,6 +25,11 @@ blood build app.main -o ./b1code.exe
 **Prompts go to the installed agent CLI, and the default runtime mode is full access:** the agent
 can run commands and change files without asking. Set `B1CODE_MOCK=1` to stay offline.
 
+In approval-required mode (`/runtime approval-required`, or "Switch runtime mode" in the Ctrl+K
+palette) Claude and Codex ask first: `y` allows one action, `n` or Esc denies it. Codex runs allowed
+actions in its workspace sandbox, so writes outside the project and network access still fail. Tools
+of MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
+
 | Variable | Effect |
 |---|---|
 | `B1CODE_MOCK=1` | Use the offline mock instead of real CLIs |
@@ -40,7 +45,6 @@ blood test <package>
 
 ## Not done yet
 
-- Approval prompts
 - Resuming a provider session between prompts
 - Saving threads to disk
 - Real `codex`, `claude` and `opencode` turns have not been tested

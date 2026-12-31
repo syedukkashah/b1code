@@ -17,7 +17,8 @@ pub enum Step {
     Continue,
     /// Write this to the child's stdin, newlines included.
     Write(str),
-    /// The conversation is over: stop the child.
+    /// The conversation is over: close the child's stdin, give it a moment to save its session, and
+    /// stop it if it is still running.
     Finish,
 }
 
@@ -144,6 +145,9 @@ fn query_child(command: std.sys.Command, input: str, answered: |str| -> bool) ->
     }
 }
 
+/// How long a child may take to exit by itself after its conversation.
+const FINISH_GRACE_NS: u64 = 3_000_000_000
+
 fn converse_child(command: std.sys.Command, input: str, on_line: |str| -> Step) -> StreamResult needs { std.sys.Process } {
     let child = try { std.sys.spawn_io(command, std.sys.SpawnOptions.piped())? } catch {
         e => return .StartFailed { reason: io_reason(e) }
@@ -177,6 +181,8 @@ fn converse_child(command: std.sys.Command, input: str, on_line: |str| -> Step) 
                     }
                 }
                 .Finish => {
+                    child.close_stdin()
+                    let _ = try child.wait_within(FINISH_GRACE_NS)
                     std.sys.IoChild.abort(move child)
                     return .Exited { success: true, stderr: "" }
                 }

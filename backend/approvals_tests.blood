@@ -1,0 +1,207 @@
+// Approval-required turns against scripted CLIs: what is asked, what is written back, and that
+// everything but an explicit yes refuses.
+namespace backend
+
+/// Gives `lines` to the conversation in order and records everything written to the child.
+layer FakeCli(lines: Vec<str>, sent: view std.sync.Channel<str>, exits_ok: bool): AgentProcess {
+    fn detect(bin: str) -> bool { true }
+
+    fn stream(command: std.sys.Command, on_line: |str| -> ()) -> StreamResult {
+        .StartFailed { reason: "approval turns do not stream" }
+    }
+
+    fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> StreamResult {
+        .StartFailed { reason: "not used by this test" }
+    }
+
+    fn converse(command: std.sys.Command, input: str, on_line: |str| -> Step) -> StreamResult {
+        let _ = sent.try_send(input.clone())
+        for line in lines {
+            match on_line(line) {
+                .Continue => ()
+                .Write(text) => { let _ = sent.try_send(text) }
+                .Finish => return .Exited { success: true, stderr: "" }
+            }
+        }
+        .Exited { success: exits_ok, stderr: "boom" }
+    }
+}
+
+layer AllowAll: Approvals { fn wait(id: str) -> bool { true } }
+
+struct Ran { events: Vec<ProviderEvent>, sent: Vec<str> }
+
+fn run_asked(adapter: ProviderAdapter, request: TurnRequest, lines: Vec<str>, allow: bool, exits_ok: bool) -> Ran {
+    let sent = std.sync.Channel.new<str>(0)
+    let events: Vec<ProviderEvent> = []
+    if allow {
+        provide { FakeCli(lines.clone(), sent, exits_ok), ScriptedFallback, AllowAll } {
+            adapter.run(request) { event => events.push(event.clone()) }
+        }
+    } else {
+        provide { FakeCli(lines.clone(), sent, exits_ok), ScriptedFallback, DenyApprovals } {
+            adapter.run(request) { event => events.push(event.clone()) }
+        }
+    }
+    let written: Vec<str> = []
+    while sent.try_recv() is .Ok(text) { written.push(text) }
+    std.sync.Channel.release(move sent)
+    Ran { events, sent: written }
+}
+
+fn asking(resume: Option<str>) -> TurnRequest {
+    let request = sample_request(.ApprovalRequired)
+    request.resume = resume.clone()
+    request
+}
+
+fn claude_turn(lines: Vec<str>, allow: bool) -> Ran {
+    run_asked(.Claude { available: true }, asking(.None), lines, allow, true)
+}
+
+const CODEX_STARTED: str = r#"{"id":2,"result":{"thread":{"id":"th-1"},"approvalPolicy":"untrusted","approvalsReviewer":"user"}}"#
+
+fn codex_turn(lines: Vec<str>, allow: bool) -> Ran {
+    let all: Vec<str> = [CODEX_STARTED.clone()]
+    for line in lines { all.push(line.clone()) }
+    all.push(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t","status":"completed","error":null}}}"#)
+    run_asked(.Codex { available: true }, asking(.None), all, allow, true)
+}
+
+fn asked(events: Vec<ProviderEvent>) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in events { if event is .ApprovalRequested { summary, .. } { out.push(summary.clone()) } }
+    out
+}
+
+const CLAUDE_BASH: str = r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf \"x\"\nls","timeout":5}}}"#
+const CLAUDE_DONE: str = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#
+
+test "claude asks with the whole command and echoes the input when allowed" {
+    let ran = claude_turn([CLAUDE_BASH.clone(), CLAUDE_DONE.clone()], true)
+    assert asked(ran.events) == ["Run command (Bash):\nrm -rf \"x\"\nls"]
+    assert ran.sent.len() == 2
+    assert ran.sent[0].contains("\"subtype\":\"initialize\"")
+    let reply = std.json.Value.parse(ran.sent[1])?
+    let response = reply.get("response")?
+    assert str_field(response, "request_id") == .Some("r1")
+    let answer = response.get("response")?
+    assert str_field(answer, "behavior") == .Some("allow")
+    assert str_field(answer.get("updatedInput")?, "command") == .Some("rm -rf \"x\"\nls")
+    assert ran.events[ran.events.len() - 1] == ProviderEvent.Completed
+}
+
+test "claude gets a deny when the user says no" {
+    let ran = claude_turn([CLAUDE_BASH.clone(), CLAUDE_DONE.clone()], false)
+    assert asked(ran.events).len() == 1
+    assert ran.sent[1].contains("\"behavior\":\"deny\"")
+    assert !ran.sent[1].contains("allow")
+}
+
+test "claude requests that cannot be judged are refused without asking" {
+    let ran = claude_turn([
+        r#"{"type":"control_request","request_id":"a","request":{"subtype":"hook_callback"}}"#,
+        r#"{"type":"control_request","request_id":"b","request":{"subtype":"can_use_tool","tool_name":"Bash"}}"#,
+        r#"{"type":"control_request","request_id":"c"}"#,
+        r#"{"type":"control_request","request_id":"d","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{}}}"#,
+        CLAUDE_DONE.clone(),
+    ], true)
+    assert asked(ran.events).is_empty()
+    assert ran.sent.len() == 5
+    for i in 1..5 { assert !ran.sent[i].contains("\"allow\"") }
+    assert ran.sent[1].contains("\"subtype\":\"error\"")
+}
+
+test "claude names edited files and shows the raw input of unknown tools" {
+    let write = std.json.Value.parse(r#"{"file_path":"a.txt","content":"x"}"#)?
+    assert claude_action("Write", write) == "Write file:\na.txt"
+    assert claude_action("Edit", write) == "Edit file:\na.txt"
+    assert claude_action("mcp__x__y", write).contains("a.txt")
+    // A shell call without a command shows what there is.
+    assert claude_action("Bash", write).contains("a.txt")
+}
+
+const CODEX_COMMAND: str = r#"{"id":0,"method":"item/commandExecution/requestApproval","params":{"kind":"command","threadId":"th-1","itemId":"c1","command":"mkdir x","cwd":"/work"}}"#
+
+test "codex starts the thread, then the turn, and answers a command request" {
+    let yes = codex_turn([CODEX_COMMAND.clone()], true)
+    assert asked(yes.events) == ["Run command:\nmkdir x\nin /work"]
+    assert yes.events[0] == ProviderEvent.SessionReady { session_id: .Some("th-1") }
+    assert yes.events[yes.events.len() - 1] == ProviderEvent.Completed
+    assert yes.sent[0].contains("\"method\":\"thread/start\"")
+    assert yes.sent[1].contains("\"method\":\"turn/start\"")
+    for i in 0..2 { assert yes.sent[i].contains("\"approvalPolicy\":\"untrusted\",\"approvalsReviewer\":\"user\"") }
+    // Allowed writes must be able to work.
+    assert yes.sent[1].contains("\"type\":\"workspaceWrite\"")
+    assert yes.sent[2] == "{\"id\":0,\"result\":{\"decision\":\"accept\"}}\n"
+    let no = codex_turn([CODEX_COMMAND.clone()], false)
+    assert no.sent[2] == "{\"id\":0,\"result\":{\"decision\":\"decline\"}}\n"
+}
+
+test "codex file changes list the announced files" {
+    let started = r#"{"method":"item/started","params":{"threadId":"th-1","item":{"type":"fileChange","id":"f1","changes":[{"path":"a.txt","kind":{"type":"add"},"diff":""},{"path":"b.txt","kind":{"type":"update","move_path":"c.txt"},"diff":""}]}}}"#
+    let request = r#"{"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"th-1","itemId":"f1"}}"#
+    let ran = codex_turn([started, request.clone()], true)
+    assert asked(ran.events) == ["Change files:\nadd a.txt\nupdate b.txt -> c.txt"]
+    assert ran.sent[2].contains("accept")
+    // Files nobody announced cannot be shown, so they are refused.
+    let blind = codex_turn([request.clone()], true)
+    assert asked(blind.events).is_empty()
+    assert blind.sent[2].contains("decline")
+}
+
+test "codex requests of other kinds are refused without asking" {
+    let ran = codex_turn([
+        r#"{"id":1,"method":"item/permissions/requestApproval","params":{}}"#,
+        r#"{"id":2,"method":"mcpServer/elicitation/request","params":{}}"#,
+        r#"{"id":3,"method":"future/thing","params":{}}"#,
+        r#"{"id":4,"method":"item/commandExecution/requestApproval","params":{"kind":"writeStdin","command":"x"}}"#,
+        r#"{"id":5,"method":"item/commandExecution/requestApproval"}"#,
+    ], true)
+    assert asked(ran.events).is_empty()
+    assert ran.sent[2].contains("\"permissions\":{}")
+    assert ran.sent[3].contains("decline")
+    assert ran.sent[4].contains("\"error\"")
+    assert ran.sent[5].contains("decline")
+    assert ran.sent[6].contains("decline")
+}
+
+test "codex stops when its settings do not ask the user" {
+    let lines: Vec<str> = [r#"{"id":2,"result":{"thread":{"id":"th-1"},"approvalPolicy":"never","approvalsReviewer":"user"}}"#]
+    let ran = run_asked(.Codex { available: true }, asking(.None), lines, true, true)
+    assert ran.sent.len() == 1
+    assert ran.events[ran.events.len() - 1] == ProviderEvent.Failed("Codex did not accept approval-required mode")
+}
+
+test "approval turns resume the session and drop it when that fails" {
+    let refused: Vec<str> = [r#"{"id":2,"error":{"code":-32600,"message":"no rollout found"}}"#]
+    let ran = run_asked(.Codex { available: true }, asking(.Some("th-9")), refused, true, true)
+    assert ran.sent[0].contains("\"method\":\"thread/resume\"")
+    assert ran.sent[0].contains("\"threadId\":\"th-9\"")
+    assert ran.events[0] == ProviderEvent.SessionReady { session_id: .Some("") }
+    assert ran.events[1] is .Failed(_)
+
+    let nothing: Vec<str> = []
+    let claude = run_asked(.Claude { available: true }, asking(.Some("s-1")), nothing, true, false)
+    assert claude.events[0] == ProviderEvent.SessionReady { session_id: .Some("") }
+    assert claude.events.len() == 2
+
+    let args = claude_approval_command(asking(.Some("s-1"))).args
+    assert args[args.len() - 2] == "--resume" && args[args.len() - 1] == "s-1"
+    // An id that reads as a flag starts a new session.
+    assert claude_approval_command(asking(.Some("--x"))).args == claude_approval_command(asking(.None)).args
+    assert codex_opening(asking(.Some("--x"))).contains("thread/start")
+}
+
+test "a provider that stops early fails the turn" {
+    let nothing: Vec<str> = []
+    let ran = run_asked(.Claude { available: true }, asking(.None), nothing, true, false)
+    assert ran.events == [ProviderEvent.Failed("boom")]
+}
+
+test "opencode cannot ask, so it does not run" {
+    let nothing: Vec<str> = []
+    let ran = run_asked(.OpenCode { available: true }, asking(.None), nothing, true, true)
+    assert ran.sent.is_empty()
+    assert ran.events.len() == 1 && ran.events[0] is .Failed(_)
+}

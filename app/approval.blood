@@ -1,0 +1,136 @@
+// The approval prompt: the question a provider asks in approval-required mode, its overlay and its
+// keys, and the way the answer gets back to the waiting worker. r1code had no approvals.
+namespace app
+
+/// How long the keyboard must rest before `y` counts, so that text being typed into the composer
+/// when the prompt opens does not answer it.
+const APPROVAL_REST_NS: u64 = 400_000_000
+
+/// The question on screen.
+pub struct Approval {
+    pub id: str,
+    pub summary: str,
+    /// `summary` wrapped to `width` cells, made by drawing.
+    rows: Vec<str>,
+    width: u64,
+    scroll: u64,
+    /// Rows of `summary` that fit on screen.
+    visible: u64,
+    /// The last row has been on screen. Until then `y` does nothing.
+    seen: bool,
+    last_key_ns: u64,
+}
+
+/// The user's answer to the request `id`.
+@derive(Eq, Show)
+pub struct ApprovalAnswer { pub id: str, pub allow: bool }
+
+/// Waits for the answer the event loop puts into `answers`. A closed channel or a cancelled task,
+/// as on quitting, means no.
+pub layer UserApprovals(answers: view std.sync.Channel<ApprovalAnswer>): backend.Approvals {
+    fn wait(id: str) -> bool {
+        loop {
+            let answer = answers.recv() catch { _ => return false }
+            if answer.id == id { return answer.allow }
+        }
+    }
+}
+
+/// Show a request. Without a running turn nobody can judge it, so it is refused at once.
+fn AppState.open_approval(mut app: AppState, id: str, summary: str) needs { std.sys.Clock } {
+    if !app.is_streaming() {
+        app.approval_answer = .Some(ApprovalAnswer { id: id.clone(), allow: false })
+        return
+    }
+    app.approval = .Some(Approval {
+        id: id.clone(),
+        summary: summary.clone(),
+        rows: [],
+        width: 0,
+        scroll: 0,
+        visible: 0,
+        seen: false,
+        last_key_ns: std.sys.Clock.now(),
+    })
+}
+
+/// Take the answer waiting to be sent to the worker, if any.
+pub fn AppState.take_approval_answer(mut app: AppState) -> Option<ApprovalAnswer> {
+    std.mem.take(mut app.approval_answer)
+}
+
+/// Handle a key while a request is open: `y` allows it once, `n` and Escape refuse it, the arrow
+/// and page keys scroll. Returns false when no request is open.
+fn handle_approval(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    let .Some(approval) = std.mem.take(mut app.approval) else { return false }
+    let now = std.sys.Clock.now()
+    let rested = sub_sat(now, approval.last_key_ns) >= APPROVAL_REST_NS
+    approval.last_key_ns = now
+    let bare = !key.ctrl && !key.alt && !key.super_key
+    let page = std.num.max(approval.visible, 1)
+    let allow: Option<bool> = match key.code {
+        .Esc => .Some(false)
+        .Char('n') | .Char('N') => if bare { .Some(false) } else { .None }
+        .Char('y') | .Char('Y') => if bare && rested && approval.seen { .Some(true) } else { .None }
+        .Up => { approval.scroll = sub_sat(approval.scroll, 1); .None }
+        .PageUp => { approval.scroll = sub_sat(approval.scroll, page); .None }
+        // Drawing clamps the position.
+        .Down => { approval.scroll = approval.scroll + 1; .None }
+        .PageDown => { approval.scroll = approval.scroll + page; .None }
+        _ => .None
+    }
+    if allow is .Some(yes) {
+        app.approval_answer = .Some(ApprovalAnswer { id: approval.id.clone(), allow: yes })
+    } else {
+        app.approval = .Some(approval)
+    }
+    true
+}
+
+/// `text` as rows of at most `width` cells. Control characters are spelled out instead of
+/// dropped: a sequence that hides part of a command must not hide it from the user either.
+fn approval_rows(text: str, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for line in text.replace("\r\n", "\n").replace("\t", "    ").split("\n") {
+        let shown = if terminal.has_term_hazard(line) { terminal.sanitize_visible(line) } else { line.clone() }
+        rows.append_move(wrap_cells(shown, width))
+    }
+    rows
+}
+
+/// Draw the open request over everything else.
+fn draw_approval(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
+    let .Some(approval) = std.mem.take(mut app.approval) else { return }
+    let palette = app.palette
+    let width = std.num.min(100, screen_width)
+    // Two columns of border and two of margin.
+    let inner = sub_sat(width, 4)
+    if approval.rows.is_empty() || approval.width != inner {
+        approval.rows = approval_rows(approval.summary, inner)
+        approval.width = inner
+        approval.scroll = 0
+        approval.seen = false
+    }
+    let count = approval.rows.len()
+    // Border, a blank row and the key hint take four rows.
+    let height = std.num.min(count + 4, screen_height)
+    approval.visible = if inner < 20 { 0 } else { sub_sat(height, 4) }
+    approval.scroll = std.num.min(approval.scroll, sub_sat(count, approval.visible))
+    let end = std.num.min(approval.scroll + approval.visible, count)
+    if approval.visible > 0 && end == count { approval.seen = true }
+
+    let lines: Vec<Line> = []
+    for i in approval.scroll..end { lines.push(line_of(span(" ${approval.rows[i]}", palette.text))) }
+    lines.push(blank_line())
+    let hint = if approval.visible == 0 { " Window too small. n deny" }
+        else if !approval.seen { " ↓ ${count - end} more rows, read on to allow · n/Esc deny" }
+        else if count > approval.visible { " y allow once · n/Esc deny · ↑/↓ scroll" }
+        else { " y allow once · n/Esc deny" }
+    lines.push(line_of(Span { text: hint.clone(), fg: palette.warning, bold: true }))
+
+    let title = span(" Allow this action? ", palette.warning)
+    let popup = boxed(.Some(title), lines, width, height, palette.warning, palette.popup)
+    let (x, y) = popup_origin(width, height, screen_width, screen_height)
+    draw_popup(mut v, "approval", popup, x, y, width)
+    app.approval = .Some(approval)
+}
