@@ -1,0 +1,85 @@
+// What the approval-required adapters share: a two-way JSON-lines conversation with a provider,
+// and the question put to the user. The wire formats are in `claude_approvals.blood` and
+// `codex_approvals.blood`. r1code had no approvals.
+//
+// Every path that is not an explicit yes from the user refuses the action.
+namespace backend
+
+/// Ask the user about one action and wait for the answer, leaving a line about it in the work log.
+fn ask_user(id: str, summary: str, emit: |ProviderEvent| -> ()) -> bool needs { Approvals } {
+    emit(.ApprovalRequested { id: id.clone(), summary: summary.clone() })
+    let allowed = Approvals.wait(id)
+    let verdict = if allowed { "Allowed once" } else { "Denied" }
+    emit(.Activity { tone: "tool", summary: one_line("$verdict: $summary", 100) })
+    allowed
+}
+
+/// Tell the user about a request that was refused without asking.
+fn note_refusal(what: str, emit: |ProviderEvent| -> ()) {
+    emit(.Activity { tone: "tool", summary: one_line("Refused: $what", 100) })
+}
+
+/// Run a turn of a real provider, asking through `Approvals` before each action.
+fn run_asking(a: ProviderAdapter, request: TurnRequest, emit: |ProviderEvent| -> ()) needs { AgentProcess, Approvals } {
+    let resumed = request.resume_id().is_some()
+    let ready = false
+    let unfinished = converse_with(a, request) { event =>
+        if event is .SessionReady { .. } { ready = true }
+        if event is .Failed(reason) && resumed && !ready {
+            emit_resume_failed(reason, emit)
+        } else {
+            emit(event)
+        }
+    }
+    match unfinished {
+        .None => ()
+        .Some(.StartFailed { reason }) => emit(.Failed("failed to start provider: $reason"))
+        .Some(.Exited { success, stderr }) => {
+            let reason = if success { "the provider stopped before the turn ended" } else { failure_reason(stderr) }
+            if resumed && !ready { emit_resume_failed(reason, emit) } else { emit(.Failed(reason)) }
+        }
+    }
+}
+
+fn converse_with(
+    a: ProviderAdapter,
+    request: TurnRequest,
+    emit: |ProviderEvent| -> (),
+) -> Option<StreamResult> needs { AgentProcess, Approvals } {
+    match a {
+        .Codex { .. } => run_codex_approvals(request, emit)
+        .Claude { .. } => run_claude_approvals(request, emit)
+        // `opencode run` has no way to ask, and would act without it.
+        .OpenCode { .. } | .Fallback { .. } => {
+            emit(.Failed("${a.kind().display_name()} cannot ask for approval here; switch to full-access"))
+            Option.None
+        }
+    }
+}
+
+/// Run `command`, write `input`, and give each JSON line to `handle`, which returns `.Finish`
+/// after the turn's last event. Returns how the child ended when it stopped before that.
+fn run_conversation(
+    command: std.sys.Command,
+    input: str,
+    handle: |std.json.Value| -> Step,
+) -> Option<StreamResult> needs { AgentProcess } {
+    let finished = false
+    let result = AgentProcess.converse(command, input) { line =>
+        let parsed = try std.json.Value.parse(line.trim())
+        // Lines that are not JSON are skipped, as in `run_streaming`.
+        if finished {
+            Step.Finish
+        } else if parsed is .Ok(value) {
+            let step = handle(value)
+            if step == .Finish { finished = true }
+            step
+        } else {
+            Step.Continue
+        }
+    }
+    if finished { .None } else { .Some(result) }
+}
+
+/// `text` as a JSON string, quotes included.
+fn json_str(text: str) -> str { std.json.encode(text) }

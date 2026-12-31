@@ -133,6 +133,7 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
         return
     }
     app.quit_armed = false
+    if handle_approval(mut app, key) { return }
 
     // Overlays intercept input first.
     match app.overlay {
@@ -181,6 +182,7 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
 /// saw separate key presses, so newlines are kept instead of submitting the draft.
 pub fn handle_paste(mut app: AppState, text: str) {
     app.quit_armed = false
+    if app.approval.is_some() { return }
     let one_line = plain(text).replace("\n", " ")
     if app.overlay == .CommandPalette {
         app.command_palette_query.push(one_line)

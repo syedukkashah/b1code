@@ -1,0 +1,125 @@
+// Claude in approval-required mode: `claude -p` with stream-json in both directions. With
+// `--permission-prompt-tool stdio` the CLI sends a `control_request` of subtype `can_use_tool`
+// for each action and waits for the matching `control_response`. This is the protocol of the
+// Claude Agent SDK (claude-agent-sdk-python, `_internal/query.py` and `_internal/permissions.py`).
+// The events of the turn itself are the ones `claude.blood` parses.
+namespace backend
+
+/// Rules that make the CLI ask even where the user's or the project's own settings would allow the
+/// action: ask rules win over allow rules. `Edit` covers every built-in tool that edits files.
+/// Sandboxed commands would skip a whole-tool ask rule, so that is turned off as well.
+const CLAUDE_ASK_SETTINGS: str = r#"{"permissions":{"ask":["Bash","PowerShell","Monitor","Edit","Write","NotebookEdit"]},"sandbox":{"autoAllowBashIfSandboxed":false}}"#
+
+/// The command line for one Claude turn that asks before acting. The prompt goes in over stdin.
+pub fn claude_approval_command(request: TurnRequest) -> std.sys.Command {
+    let command = std.sys.command(CLAUDE_BIN)
+    command.args = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--model",
+        request.model.clone(),
+        "--permission-mode",
+        "default",
+        "--permission-prompt-tool",
+        "stdio",
+        "--settings",
+        CLAUDE_ASK_SETTINGS.clone(),
+    ]
+    if request.resume_id() is .Some(session_id) {
+        command.args.push("--resume")
+        command.args.push(session_id.clone())
+    }
+    command.cwd = request.cwd.clone()
+    command
+}
+
+/// The handshake and the prompt. The CLI handles its input lines in order.
+fn claude_opening(request: TurnRequest) -> str {
+    let hello = r#"{"type":"control_request","request_id":"b1code-init","request":{"subtype":"initialize","hooks":null}}"#
+    let prompt = json_str(request.prompt)
+    "$hello\n{\"type\":\"user\",\"session_id\":\"\",\"message\":{\"role\":\"user\",\"content\":$prompt},\"parent_tool_use_id\":null}\n"
+}
+
+/// Run one Claude turn, asking through `Approvals` before each action.
+fn run_claude_approvals(
+    request: TurnRequest,
+    emit: |ProviderEvent| -> (),
+) -> Option<StreamResult> needs { AgentProcess, Approvals } {
+    let state = ClaudeState.new()
+    let events: Vec<ProviderEvent> = []
+    run_conversation(claude_approval_command(request), claude_opening(request)) { value =>
+        match str_field(value, "type") ?? "" {
+            "control_request" => Step.Write(claude_answer(value, emit))
+            "control_response" => {
+                // Only the handshake is a request of ours.
+                let error: Option<str> = if value.get_view("response") is .Some(r) { str_field(r, "error") } else { .None }
+                if error is .Some(message) {
+                    emit(.Failed(message))
+                    Step.Finish
+                } else {
+                    Step.Continue
+                }
+            }
+            _ => {
+                let terminal = claude_handle_event(value, mut events, mut state)
+                for event in events { emit(event) }
+                events.clear()
+                if terminal { Step.Finish } else { Step.Continue }
+            }
+        }
+    }
+}
+
+/// The reply line to a control request. Anything but a tool the user allowed is refused.
+fn claude_answer(value: std.json.Value, emit: |ProviderEvent| -> ()) -> str needs { Approvals } {
+    let id = str_field(value, "request_id") ?? ""
+    let .Some(request) = value.get_view("request") else { return claude_error(id, "missing request") }
+    let subtype = str_field(request, "subtype") ?? ""
+    if subtype != "can_use_tool" {
+        note_refusal("unsupported Claude request $subtype", emit)
+        return claude_error(id, "Unsupported control request subtype: $subtype")
+    }
+    let tool = str_field(request, "tool_name") ?? ""
+    let .Some(input) = request.get_view("input") else { return claude_deny(id, "The request has no input.") }
+    if tool.is_empty() || id.is_empty() { return claude_deny(id, "The request is incomplete.") }
+    if tool == "AskUserQuestion" {
+        // An approval cannot carry the answers.
+        note_refusal("a question dialog", emit)
+        return claude_deny(id, "Question dialogs are not available here. Ask in your reply instead.")
+    }
+    if !ask_user(id, claude_action(tool, input), emit) { return claude_deny(id, "The user denied this action.") }
+    claude_reply(id, "{\"behavior\":\"allow\",\"updatedInput\":${input.encode()}}")
+}
+
+/// What the user is asked to allow: the whole command, the file, or the raw input of other tools.
+fn claude_action(tool: str, input: std.json.Value) -> str {
+    let subject: Option<str> = match tool {
+        "Bash" | "PowerShell" => str_field(input, "command")
+        "Edit" | "MultiEdit" | "Write" => str_field(input, "file_path")
+        "NotebookEdit" => str_field(input, "notebook_path")
+        _ => .None
+    }
+    let .Some(found) = subject else { return "Use tool $tool:\n${input.encode()}" }
+    match tool {
+        "Bash" | "PowerShell" => "Run command ($tool):\n$found"
+        "Write" => "Write file:\n$found"
+        _ => "Edit file:\n$found"
+    }
+}
+
+fn claude_deny(id: str, message: str) -> str {
+    claude_reply(id, "{\"behavior\":\"deny\",\"message\":${json_str(message)}}")
+}
+
+fn claude_reply(id: str, response: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${json_str(id)},\"response\":$response}}\n"
+}
+
+fn claude_error(id: str, message: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":${json_str(id)},\"error\":${json_str(message)}}}\n"
+}

@@ -1,0 +1,126 @@
+namespace app
+
+fn waiting_app(summary: str) -> AppState needs { std.sys.Clock } {
+    let app = demo()
+    app.composer = "go"
+    app.submit_composer()
+    app.apply_provider_event(.ApprovalRequested { id: "r1", summary: summary.clone() })
+    app
+}
+
+/// Leave the keyboard alone for a second.
+fn rest() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.seconds(1)) }
+
+fn answer_to(mut app: AppState, code: KeyCode) -> Option<ApprovalAnswer> needs { std.sys.Clock } {
+    handle_key(mut app, Key { code })
+    app.take_approval_answer()
+}
+
+test "y allows once, n and escape deny, other keys do nothing" {
+    provide { std.sys.Clock.Test } {
+        let yes = waiting_app("Run command:\nmkdir x")
+        let text = render(mut yes, 100, 30)
+        assert text.contains("Allow this action?")
+        assert text.contains("mkdir x")
+        assert text.contains("y allow once")
+        rest()
+        assert answer_to(mut yes, .Enter).is_none()
+        rest()
+        assert answer_to(mut yes, .Char('y')) == .Some(ApprovalAnswer { id: "r1", allow: true })
+        assert yes.approval.is_none()
+
+        let no = waiting_app("x")
+        assert answer_to(mut no, .Char('n')) == .Some(ApprovalAnswer { id: "r1", allow: false })
+        let esc = waiting_app("x")
+        assert answer_to(mut esc, .Esc) == .Some(ApprovalAnswer { id: "r1", allow: false })
+    }
+}
+
+test "typing ahead does not allow anything" {
+    provide { std.sys.Clock.Test } {
+        let app = waiting_app("x")
+        render(mut app, 100, 30)
+        // The request opened just now.
+        assert answer_to(mut app, .Char('y')).is_none()
+        rest()
+        handle_key(mut app, Key { code: .Char('y'), ctrl: true })
+        handle_paste(mut app, "y")
+        assert app.take_approval_answer().is_none()
+        assert app.approval.is_some()
+    }
+}
+
+test "a long request must be read to its end before it can be allowed" {
+    provide { std.sys.Clock.Test } {
+        let app = waiting_app("Run command:\n${std.text.repeat("echo hi\n", 60)}LAST")
+        assert !render(mut app, 80, 24).contains("LAST")
+        rest()
+        assert answer_to(mut app, .Char('y')).is_none()
+        for i in 0..6 {
+            handle_key(mut app, Key { code: .PageDown })
+            render(mut app, 80, 24)
+        }
+        assert render(mut app, 80, 24).contains("LAST")
+        rest()
+        assert answer_to(mut app, .Char('y')) == .Some(ApprovalAnswer { id: "r1", allow: true })
+    }
+}
+
+test "control characters in a request are made visible, not obeyed" {
+    provide { std.sys.Clock.Test } {
+        let app = waiting_app("rm x\u{1b}[2K\recho ok\u{202e}")
+        let text = render(mut app, 100, 30)
+        assert text.contains("rm x")
+        assert text.contains("echo ok")
+        assert !text.contains("\u{1b}")
+        assert !text.contains("\r")
+        assert !text.contains("\u{202e}")
+    }
+}
+
+test "tiny screens draw but cannot allow" {
+    provide { std.sys.Clock.Test } {
+        let sizes: Vec<(u16, u16)> = [(1, 1), (5, 3), (18, 10), (80, 4)]
+        for size in sizes {
+            let app = waiting_app("Run command:\nmkdir x")
+            render(mut app, size.0, size.1)
+            rest()
+            assert answer_to(mut app, .Char('y')).is_none()
+        }
+    }
+}
+
+test "a request without a running turn is denied, and the end of a turn closes its request" {
+    provide { std.sys.Clock.Test } {
+        let idle = demo()
+        idle.apply_provider_event(.ApprovalRequested { id: "r2", summary: "x" })
+        assert idle.take_approval_answer() == .Some(ApprovalAnswer { id: "r2", allow: false })
+        let app = waiting_app("x")
+        app.apply_provider_event(.Failed("gone"))
+        assert app.approval.is_none()
+    }
+}
+
+test "the palette switches the runtime mode" {
+    provide { std.sys.Clock.Test } {
+        let app = demo()
+        let found = filtered_palette_for("runtime")
+        assert found.len() == 1
+        app.run_command(found[0].command)
+        assert app.draft_runtime == .ApprovalRequired
+        app.run_command(found[0].command)
+        assert app.draft_runtime == .FullAccess
+    }
+}
+
+test "waiting ends with the matching answer, and with a no once the channel closes" {
+    let answers = std.sync.Channel.new<ApprovalAnswer>(0)
+    let _ = answers.try_send(ApprovalAnswer { id: "old", allow: true })
+    let _ = answers.try_send(ApprovalAnswer { id: "r1", allow: true })
+    provide { UserApprovals(answers) } {
+        assert backend.Approvals.wait("r1")
+        std.sync.Channel.close(answers)
+        assert !backend.Approvals.wait("r2")
+    }
+    std.sync.Channel.release(move answers)
+}

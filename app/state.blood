@@ -23,11 +23,12 @@ pub enum Overlay { None, CommandPalette, ModelPicker }
 pub struct PaletteAction { pub label: str, pub command: str }
 
 /// The list of command-palette actions.
-pub const PALETTE_ACTIONS: [PaletteAction; 7] = [
+pub const PALETTE_ACTIONS: [PaletteAction; 8] = [
     PaletteAction { label: "New thread", command: "chat.new" },
     PaletteAction { label: "New thread (new env)", command: "chat.newLocal" },
     PaletteAction { label: "Toggle terminal drawer", command: "terminal.toggle" },
     PaletteAction { label: "Open model picker", command: "modelPicker.toggle" },
+    PaletteAction { label: "Switch runtime mode (full-access / approval-required)", command: "runtime.toggle" },
     PaletteAction { label: "Next thread", command: "thread.next" },
     PaletteAction { label: "Previous thread", command: "thread.previous" },
     PaletteAction { label: "Quit b1code", command: "app.quit" },
@@ -97,6 +98,9 @@ pub struct AppState {
 
     /// The turn the event loop must start next.
     pub pending_turn: Option<PendingTurn>,
+    /// The request waiting for the user, and the answer the event loop must pass on.
+    pub approval: Option<Approval>,
+    pub approval_answer: Option<ApprovalAnswer>,
     registry: backend.AdapterRegistry,
     active_turn: Option<ActiveTurn>,
 }
@@ -132,6 +136,8 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         should_quit: false,
         logins: [],
         pending_turn: .None,
+        approval: .None,
+        approval_answer: .None,
         registry,
         active_turn: .None,
     }
@@ -365,9 +371,13 @@ pub fn AppState.apply_provider_event(mut app: AppState, event: backend.ProviderE
         app.use_models(kind, models.clone())
         return
     }
+    if event is .ApprovalRequested { id, summary } {
+        app.open_approval(id, summary)
+        return
+    }
     let .Some(active) = std.mem.take(mut app.active_turn) else { return }
     match event {
-        .LoginDetected { .. } | .ModelsDetected { .. } => ()
+        .LoginDetected { .. } | .ModelsDetected { .. } | .ApprovalRequested { .. } => ()
         .SessionReady { session_id } => {
             app.dispatch(.ThreadSessionSet {
                 thread_id: active.thread_id.clone(),
@@ -403,13 +413,13 @@ pub fn AppState.apply_provider_event(mut app: AppState, event: backend.ProviderE
             active.assistant_started = true
             app.timeline_scroll = SCROLL_BOTTOM
         }
-        // The approval UI replaces this arm.
-        .ApprovalRequested { .. } => ()
         .Completed => {
+            app.approval = .None
             app.finish_turn(active)
             return
         }
         .Failed(message) => {
+            app.approval = .None
             app.dispatch(.ThreadTurnError {
                 thread_id: active.thread_id.clone(),
                 turn_id: active.turn_id.clone(),
@@ -471,12 +481,17 @@ fn AppState.apply_inline_command(mut app: AppState, text: str) -> bool needs { s
     }
     if text.starts_with("/runtime ") {
         if provider.RuntimeMode.from_label(text[9..text.len()].clone()) is .Some(mode) {
-            app.draft_runtime = mode
-            app.status = .Some("Runtime: ${mode.label()}")
+            app.set_runtime(mode)
             return true
         }
     }
     false
+}
+
+/// Set the runtime mode of the next turns; a running turn keeps its own.
+fn AppState.set_runtime(mut app: AppState, mode: provider.RuntimeMode) {
+    app.draft_runtime = mode
+    app.status = .Some("Runtime: ${mode.label()}")
 }
 
 /// Select the draft provider and reset to its default model.
@@ -530,6 +545,10 @@ pub fn AppState.run_command(mut app: AppState, command: str) needs { std.sys.Clo
         }
         "commandPalette.toggle" => app.toggle_command_palette()
         "modelPicker.toggle" => app.toggle_model_picker()
+        "runtime.toggle" => app.set_runtime(match app.draft_runtime {
+            .FullAccess => .ApprovalRequired
+            .ApprovalRequired => .FullAccess
+        })
         "chat.new" | "chat.newLocal" => {
             if app.selected_project.clone() is .Some(project_id) {
                 app.create_thread(project_id)

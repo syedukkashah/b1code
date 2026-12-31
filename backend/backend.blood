@@ -116,6 +116,7 @@ pub fn ProviderAdapter.run(
     request: TurnRequest,
     emit: |ProviderEvent| -> (),
 ) needs { AgentProcess, Approvals, FallbackProvider } {
+    if request.runtime_mode == .ApprovalRequired && a.available() { return run_asking(a, request, emit) }
     let resumed = request.resume_id().is_some()
     match a {
         .Codex { .. } => run_streaming(codex_command(request), .Codex(CodexState.new()), resumed, emit)

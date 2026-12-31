@@ -94,6 +94,7 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
         .ModelPicker => draw_model_picker(app, mut v, width, height)
         .None => ()
     }
+    draw_approval(mut app, mut v, width, height)
 }
 
 /// Paint `lines` over the frame with their top-left corner at `x`, `y`.

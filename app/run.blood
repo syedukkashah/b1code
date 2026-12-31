@@ -33,6 +33,15 @@ fn run_turns(
     std.sync.Sink.release(move sink)
 }
 
+/// `run_turns` with the user behind `answers` to approve actions.
+fn run_asking_turns(
+    turns: std.sync.Channel<PendingTurn>,
+    events: std.sync.Channel<backend.ProviderEvent>,
+    answers: std.sync.Channel<ApprovalAnswer>,
+) needs { backend.AgentProcess, backend.FallbackProvider } {
+    provide { UserApprovals(answers) } { run_turns(turns, events) }
+}
+
 /// Send each detected login to the UI as it arrives.
 fn report_logins(
     registry: backend.AdapterRegistry,
@@ -52,7 +61,7 @@ fn report_logins(
 /// task the same way. Quitting cancels both.
 pub fn run_interactive() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
-    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.Approvals, backend.FallbackProvider, HeldKeys,
+    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.FallbackProvider, HeldKeys,
 } {
     let registry = registry_from_env()
     let app = demo_app(registry.clone())
@@ -65,19 +74,24 @@ pub fn run_interactive() -> u8 needs {
     defer std.sync.Channel.release(move events)
     let turns = std.sync.Channel.new<PendingTurn>(0)
     defer std.sync.Channel.release(move turns)
+    let answers = std.sync.Channel.new<ApprovalAnswer>(0)
+    defer std.sync.Channel.release(move answers)
 
     let status = scope {
-        let worker = fork { run_turns(turns, events) }
+        let worker = fork { run_asking_turns(turns, events, answers) }
         let logins = fork { report_logins(registry, events) }
         let status = tui.run(
             mut rt, mut app, config, wake, events,
             { mut app, mut v => draw(mut app, mut v) },
             { mut app, move event =>
                 app.apply_provider_event(event)
+                send_approval_answer(mut app, answers)
                 .Redraw
             },
-            { mut app, event, bytes => on_terminal_event(mut app, event, bytes, turns) },
+            { mut app, event, bytes => on_terminal_event(mut app, event, bytes, turns, answers) },
         )
+        // A worker waiting for an answer gets a no.
+        std.sync.Channel.close(answers)
         std.sync.Channel.close(turns)
         std.sync.Channel.close(events)
         std.tasks.Task.cancel(move worker)
@@ -89,11 +103,17 @@ pub fn run_interactive() -> u8 needs {
     1
 }
 
+fn send_approval_answer(mut app: AppState, answers: std.sync.Channel<ApprovalAnswer>) {
+    // The channel is unbounded and closes only after the loop ends.
+    if app.take_approval_answer() is .Some(answer) { let _ = answers.try_send(answer) }
+}
+
 fn on_terminal_event(
     mut app: AppState,
     event: terminal.Event,
     bytes: [u8],
     turns: std.sync.Channel<PendingTurn>,
+    answers: std.sync.Channel<ApprovalAnswer>,
 ) -> tui.Action needs { std.sys.Clock, HeldKeys } {
     if key_from_event(event) is .Some(key) {
         let (shift, ctrl, alt) = held_modifiers()
@@ -104,6 +124,7 @@ fn on_terminal_event(
     } else {
         return .None
     }
+    send_approval_answer(mut app, answers)
     if app.take_pending() is .Some(turn) {
         // The channel is unbounded and closes only after the loop ends.
         let _ = turns.try_send(PendingTurn { adapter: turn.adapter, request: turn.request.clone() })
