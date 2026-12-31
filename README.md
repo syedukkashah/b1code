@@ -8,12 +8,16 @@ starts the agent CLIs you already have installed and logged in, and streams thei
 grouped by project directory. In approval-required mode, a Claude or Codex action that needs approval
 runs only after you press `y`.
 
+![A Claude reply streaming into b1code](docs/media/streaming-reply.gif)
+
 ## Quickstart
 
 You need Windows x86-64, plus:
 
 - Blood 0.0.28
-- Clang 16+ and Visual Studio Build Tools with the Windows SDK
+- The tools [Blood requires on Windows](https://github.com/anomalyco/blood/blob/v0.0.28/docs/windows-bootstrap.md):
+  Clang 16 or newer with `lld-link.exe`, and Visual Studio Build Tools with the C++ desktop workload
+  and a Windows 10 or 11 SDK. Tested here with Clang 23.1.7 and SDK 10.0.22621.0.
 - For real turns: `codex`, `claude` or `opencode` installed as an `.exe`. An npm `.cmd` shim is not detected.
 
 Build it, then try the offline mock, which starts no agent CLI (PowerShell):
@@ -57,12 +61,17 @@ cd C:\path\to\your\project
   `events.jsonl.corrupt-<time>` and loads the lines it can read. If the copy fails, the file is left as it is.
 - **Prompts never pass through a shell** — only `.exe` and `.com` programs are started, never `.cmd` shims.
 
+![The approval prompt, waiting on a `mkdir` command](docs/media/approval-prompt.png)
+
 ## Scope and Non-Goals
 
 > [!IMPORTANT]
-> Blood is pre-alpha, and b1code has only been built on Windows x86-64. OpenCode support has not been
-> run against a real CLI.
+> Blood is pre-alpha. b1code is made for Windows x86-64. OpenCode support has not been run against a
+> real CLI.
 
+- **Linux is only partly supported.** On Ubuntu 24.04 x86-64 with Clang 16.0.6 it builds, its tests
+  pass and the offline mock runs, but the terminal drawer cannot run commands. Real agent CLIs have not
+  been tried on Linux, and macOS has not been tried at all.
 - **Approval mode is not a full sandbox.** Codex runs allowed actions in its workspace sandbox, so
   writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.

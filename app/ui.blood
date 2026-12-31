@@ -223,7 +223,7 @@ fn header_lines(app: AppState, width: u64, height: u64) -> Vec<Line> {
             let status = if thread.session is .Some(s) { session_label(s.status) } else { "idle" }
             (
                 plain(present.truncate_title(thread.title, sub_sat(width, 20))),
-                "${provider_icon(thread.provider)} ${thread.model} · ${thread.runtime_mode.label()} · $status",
+                "${provider_icon(thread.provider)} ${thread.model} · ${app.shown_runtime(thread).label()} · $status",
                 TOOLBAR_GLYPHS.clone(),
             )
         }

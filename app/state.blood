@@ -496,6 +496,11 @@ fn AppState.apply_inline_command(mut app: AppState, text: str) -> bool needs { s
     false
 }
 
+/// The mode that governs what the thread does: a running turn's own, otherwise the next turn's.
+pub fn AppState.shown_runtime(app: AppState, thread: orchestration.Thread) -> provider.RuntimeMode {
+    if thread.is_running() && thread.session is .Some(session) { session.runtime_mode } else { app.draft_runtime }
+}
+
 /// Set the runtime mode of the next turns; a running turn keeps its own.
 fn AppState.set_runtime(mut app: AppState, mode: provider.RuntimeMode) {
     app.draft_runtime = mode

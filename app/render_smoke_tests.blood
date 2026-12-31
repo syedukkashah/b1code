@@ -124,6 +124,14 @@ test "shrinking the window keeps a followed timeline at the bottom" {
     }
 }
 
+test "the header shows the mode the next turn will use" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.run_command("runtime.toggle")
+        assert render(mut app, 100, 30).contains("approval-required ·")
+    }
+}
+
 test "control sequences in a reply are not drawn" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
