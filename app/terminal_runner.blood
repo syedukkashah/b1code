@@ -1,5 +1,5 @@
 // The terminal drawer's command runner. r1code sent the drawer to a server-side PTY; here each
-// line runs in its own `cmd.exe` with no console input, so interactive programs (editors, REPLs,
+// line runs in its own shell (`cmd.exe` on Windows, `/bin/sh` elsewhere) with no console input, so interactive programs (editors, REPLs,
 // password prompts, pagers) are not supported.
 //
 // A worker task runs the commands and reports through a bounded channel, which the draw callback
@@ -10,7 +10,10 @@ const TERMINAL_ID: str = "drawer"
 /// The variable that carries the line. `cmd` keeps the code page it started with, so one `cmd`
 /// sets it and a second one runs the line. Delayed expansion hands the line over unparsed.
 const LINE_VARIABLE: str = "B1CODE_SHELL_LINE"
-const TERMINAL_HINT: str = "Runs one command at a time in cmd.exe. Interactive programs are not supported."
+const STATE_VARIABLE: str = "B1CODE_SHELL_STATE"
+/// The user's line, then the exit code and directory it left behind. `eval` keeps `cd` in this
+/// shell; a line that ends the shell, as `exit 3` does, writes nothing.
+const POSIX_SCRIPT: str = "eval \"$$B1CODE_SHELL_LINE\"; printf '%s\\n%s\\n' \"$$?\" \"$$PWD\" >\"$$B1CODE_SHELL_STATE\""
 /// Output is reported at least this often while a command writes.
 const REPORT_EVERY_NS: u64 = 80_000_000
 const REPORT_BYTES: u64 = 32_768
@@ -220,7 +223,7 @@ fn terminal_lines(mut app: AppState, width: u64, height: u64) -> Vec<Line> {
     // A long line shows its end, where the caret is.
     let prompt_rows = std.num.min(prompt.len(), std.num.max(inner_rows / 2, 1))
 
-    let output = if app.terminal.session is .Some(session) { session.output.clone() } else { "$TERMINAL_HINT\n" }
+    let output = if app.terminal.session is .Some(session) { session.output.clone() } else { "${terminal_hint()}\n" }
     let (rows, scroll) = output_rows(output, inner, sub_sat(inner_rows, prompt_rows), app.terminal.scroll)
     app.terminal.scroll = scroll
     let body: Vec<Line> = []
@@ -243,17 +246,25 @@ struct ShellSetup {
     env: Vec<str>,
 }
 
+fn terminal_hint() -> str {
+    let shell = if std.os.target() == .Windows { "cmd.exe" } else { "/bin/sh" }
+    "Runs one command at a time in $shell. Interactive programs are not supported."
+}
+
 fn shell_setup() -> ShellSetup needs { std.sys.Env, std.sys.Process } {
     let env: Vec<str> = []
     for entry in std.sys.Env.vars() {
         // Windows keeps per-drive directories in names that start with `=`.
         if !entry.0.is_empty() && !entry.0.starts_with("=") { env.push("${entry.0}=${entry.1}") }
     }
-    ShellSetup {
-        exe: env_or("COMSPEC", "C:\\Windows\\System32\\cmd.exe"),
-        state_path: "${env_or("TEMP", ".")}\\b1code-shell-${std.sys.Process.pid()}.txt",
-        env,
+    let pid = std.sys.Process.pid()
+    if std.os.target() == .Windows {
+        let exe = env_or("COMSPEC", "C:\\Windows\\System32\\cmd.exe")
+        return ShellSetup { exe, state_path: "${env_or("TEMP", ".")}\\b1code-shell-$pid.txt", env }
     }
+    // Not `/tmp`: another user could put a link under a name they can guess.
+    let dir = env_or("XDG_RUNTIME_DIR", env_or("HOME", "."))
+    ShellSetup { exe: "/bin/sh", state_path: "$dir/.b1code-shell-$pid", env }
 }
 
 /// Run queued commands one at a time until `commands` closes. Cancelling the task kills the
@@ -322,9 +333,15 @@ fn run_shell_command(
     stop: std.sync.Atomic<u64>,
 ) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let command = std.sys.command(setup.exe)
-    command.raw_win_args = .Some("/d /v:on /s /c \">nul chcp 65001& cmd /d /v:off /s /c \"!$LINE_VARIABLE!\"\"")
     let env = setup.env.clone()
-    env.push("$LINE_VARIABLE=${shell_script(request.line, setup.state_path)}")
+    if std.os.target() == .Windows {
+        command.raw_win_args = .Some("/d /v:on /s /c \">nul chcp 65001& cmd /d /v:off /s /c \"!$LINE_VARIABLE!\"\"")
+        env.push("$LINE_VARIABLE=${shell_script(request.line, setup.state_path)}")
+    } else {
+        command.args = ["-c", POSIX_SCRIPT.clone()]
+        env.push("$LINE_VARIABLE=${request.line}")
+        env.push("$STATE_VARIABLE=${setup.state_path}")
+    }
     command.env = .Some(env)
     command.cwd = request.cwd.clone()
     let options = std.sys.SpawnOptions.piped()

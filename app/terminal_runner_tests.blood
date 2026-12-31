@@ -97,6 +97,11 @@ test "shell state survives open quotes and bad files" {
     assert parse_shell_state("").is_none()
 }
 
+test "the posix script names the variables it is given" {
+    assert POSIX_SCRIPT.contains(LINE_VARIABLE) && POSIX_SCRIPT.contains(STATE_VARIABLE)
+    assert parse_shell_state("0\n/home/a b\n") == Option.Some((0i32, "/home/a b"))
+}
+
 test "the drawer renders output and its limits" {
     provide { std.sys.Host } {
         let app = drawer_app()

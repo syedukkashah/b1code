@@ -69,9 +69,8 @@ cd C:\path\to\your\project
 > Blood is pre-alpha. b1code is made for Windows x86-64. OpenCode support has not been run against a
 > real CLI.
 
-- **Linux is only partly supported.** On Ubuntu 24.04 x86-64 with Clang 16.0.6 it builds, its tests
-  pass and the offline mock runs, but the terminal drawer cannot run commands. Real agent CLIs have not
-  been tried on Linux, and macOS has not been tried at all.
+- **Linux is only partly tested.** On Ubuntu 24.04 x86-64 with Clang 16.0.6 it builds, its tests pass,
+  and the offline mock and terminal drawer run. Real agent CLIs have not been tried on Linux, and macOS has not been tried at all.
 - **Approval mode is not a full sandbox.** Codex runs allowed actions in its workspace sandbox, so
   writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
@@ -138,8 +137,8 @@ mock. Codex models come from your account (`model/list`); the Claude list is typ
 
 ### Terminal drawer
 
-Ctrl+J opens a drawer that runs one command line at a time in `cmd.exe` (Windows only), starting in the
-thread's project directory. `cd` lasts between commands; `set` does not. Up, Down, PageUp, PageDown,
+Ctrl+J opens a drawer that runs one command line at a time in `cmd.exe` on Windows or `/bin/sh` elsewhere, starting in the
+thread's project directory. `cd` lasts between commands; variables you set do not. Up, Down, PageUp, PageDown,
 Home and End scroll. Ctrl+C stops the running command and its child processes.
 
 It is not a full terminal: interactive programs (editors, REPLs, password prompts, pagers) are not
