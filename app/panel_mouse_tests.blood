@@ -1,0 +1,283 @@
+namespace app
+
+/// Click the cell `right` cells after the start of `needle`.
+fn click_after(mut app: AppState, needle: str, right: u64) needs { std.sys.Clock } {
+    let (col, row) = cell_of(mut app, needle)
+    assert report(mut app, 0, (col + right, row))
+}
+
+fn exposed_app() -> AppState needs { std.sys.Clock } {
+    let app = demo()
+    app.remote.servers = [
+        SavedServer { url: "ws://10.0.0.5:3773", token: "hunter2" },
+        SavedServer { url: "ws://127.0.0.1:3773" },
+    ]
+    app.open_connections()
+    app
+}
+
+fn is_list(app: AppState) -> bool { if app.remote.panel.step is .List { true } else { false } }
+
+fn is_exposed(app: AppState) -> bool { if app.remote.panel.step is .Exposed { .. } { true } else { false } }
+
+fn is_removal(app: AppState) -> bool { if app.remote.panel.step is .Remove { .. } { true } else { false } }
+
+/// Click every cell of the screen, with a fresh frame each time, and put `reset` right again after each.
+fn click_everywhere(mut app: AppState, reset: |mut AppState| -> ()) needs { std.sys.Clock } {
+    for row in 0..ROWS.to_u64() {
+        for col in 0..COLS.to_u64() {
+            if col % 3 != 0 { continue }
+            reset(mut app)
+            app.last_press = .None
+            render_text(mut app, COLS, ROWS)
+            report_at(mut app, col, row)
+            assert !app.remote.is_on()
+            assert app.remote.servers.len() == 2
+            assert app.remote.jobs.is_empty()
+        }
+    }
+}
+
+fn report_at(mut app: AppState, col: u64, row: u64) needs { std.sys.Clock } {
+    let _ = handle_mouse(mut app, terminal.MOUSE_PRESS, LEFT_BUTTON, col, row)
+}
+
+test "settings: clicks choose providers and rows, and values change" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.open_settings()
+        click(mut app, "Claude ")
+        assert app.settings_kind() == .ClaudeAgent
+        // The label only selects.
+        click(mut app, "Enabled")
+        assert app.enabled(.ClaudeAgent)
+        click_after(mut app, "Enabled", SETTINGS_LABEL_COLUMNS)
+        assert !app.enabled(.ClaudeAgent)
+
+        click(mut app, "Options for")
+        assert app.settings_rows()[app.settings.row] == .Model
+        assert app.settings.model == 0
+        click_after(mut app, "‹ ", 3)
+        assert app.settings.model == 1
+        click(mut app, "‹ ")
+        assert app.settings.model == 0
+
+        click(mut app, "Esc close")
+        assert app.overlay == .None
+        app.open_settings()
+        report(mut app, 65, (60, 20))
+        assert app.settings.row == 1
+        click(mut app, "B1 Code")
+        assert app.overlay == .None
+    }
+}
+
+test "settings: while editing only save, cancel and outside take clicks" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.open_settings()
+        click(mut app, "type a model id")
+        assert app.settings.editing.is_some()
+        settings_text_keys(mut app, "my-model")
+        let kind = app.settings_kind()
+        click(mut app, "Claude ")
+        click(mut app, "Enabled")
+        report(mut app, 65, (60, 20))
+        assert app.settings_kind() == kind
+        assert app.settings.editing == Option.Some("my-model")
+        click(mut app, "Enter save")
+        assert app.registry.settings.get(kind).custom_models == ["my-model"]
+
+        // A click never removes a model; Delete does.
+        click(mut app, "my-model")
+        click(mut app, "Del clear")
+        assert app.registry.settings.get(kind).custom_models.len() == 1
+
+        click(mut app, "type a model id")
+        click(mut app, "B1 Code")
+        assert app.settings.editing.is_none()
+        assert app.overlay == .Settings
+    }
+}
+
+test "settings: a click keeps the clicked row in place on a small screen" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.open_settings()
+        app.settings.row = app.settings_rows().len() - 1
+        render_text(mut app, 100, 12)
+        let scroll = app.settings.scroll
+        assert scroll > 0
+        let row = app.settings_rows()[scroll]
+        let .Some(before) = app.hits.find(.SettingsRow(row)) else { assert false; return }
+        app.click_setting(row, false)
+        render_text(mut app, 100, 12)
+        assert app.hits.find(.SettingsRow(row)) == Option.Some(before)
+        app.settings.row = 0
+        render_text(mut app, 100, 12)
+        assert app.settings.scroll == 0
+    }
+}
+
+test "connections: a click connects, and asks before a token goes out in cleartext" {
+    provide { std.sys.Clock.Fixed } {
+        let app = exposed_app()
+        click(mut app, "10.0.0.5:3773")
+        assert is_exposed(app)
+        assert !app.remote.is_on()
+        click(mut app, "y send the token anyway")
+        assert is_exposed(app)
+        click(mut app, "any other key back")
+        assert is_list(app)
+        click(mut app, "10.0.0.5:3773")
+        report(mut app, 65, (60, 20))
+        assert is_exposed(app)
+        click(mut app, "B1 Code")
+        assert is_list(app)
+        click(mut app, "B1 Code")
+        assert app.overlay == .None
+        assert !app.remote.is_on()
+
+        app.open_connections()
+        click(mut app, "127.0.0.1:3773")
+        assert app.remote.is_on()
+        assert app.overlay == .None
+    }
+}
+
+test "connections: no cell confirms the cleartext warning or a removal" {
+    provide { std.sys.Clock.Fixed } {
+        let app = exposed_app()
+        click_everywhere(mut app) { mut app =>
+            app.overlay = .Connections
+            app.remote.panel.step = .Exposed { server: app.remote.servers[0].clone() }
+        }
+        click_everywhere(mut app) { mut app =>
+            app.overlay = .Connections
+            app.remote.panel.step = .Remove { server: app.remote.servers[0].clone() }
+        }
+    }
+}
+
+test "connections: Del remove asks, and adding a server works by click" {
+    provide { std.sys.Clock.Fixed } {
+        let app = exposed_app()
+        click(mut app, "Del remove")
+        assert is_list(app) // local mode cannot be removed
+        report(mut app, 65, (60, 20))
+        click(mut app, "Del remove")
+        assert is_removal(app)
+        click(mut app, "y remove")
+        assert is_removal(app)
+        assert app.remote.servers.len() == 2
+        click(mut app, "any other key back")
+
+        click(mut app, "Add a server")
+        type_into(mut app, "10.0.0.9:80")
+        click(mut app, "Enter next")
+        type_into(mut app, "secret")
+        click(mut app, "Enter save and connect")
+        assert app.remote.servers.len() == 3
+        assert is_exposed(app)
+        assert !app.remote.is_on()
+    }
+}
+
+test "the rest of a double click does nothing in what the first press opened" {
+    provide { std.sys.Clock.Fixed } {
+        let app = exposed_app()
+        let at = cell_of(mut app, "10.0.0.5:3773")
+        assert report(mut app, 0, at)
+        // Before a new frame, and after it: twice, as in a triple click.
+        assert !report(mut app, 0, at)
+        for _ in 0..2 {
+            render_text(mut app, COLS, ROWS)
+            assert !report(mut app, 0, at)
+        }
+        assert is_exposed(app)
+
+        // "Enter next" and "Enter clone" can lie on the same cell.
+        app.open_project_entry(.CloneUrl, "https://example.com/a/b.git")
+        let next = cell_of(mut app, "Enter next")
+        assert report(mut app, 0, next)
+        assert app.project_entry.step == .CloneFolder
+        render_text(mut app, COLS, ROWS)
+        report(mut app, 0, next)
+        assert app.project_entry.cloning.is_none()
+        assert app.project_entry.step == .CloneFolder
+    }
+}
+
+test "project prompt: a suggestion fills in, the hint adds, outside closes" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.open_project_entry(.Folder, "/w")
+        app.project_entry.suggestions = ["/work/", "/www/"]
+        report(mut app, 65, (60, 20))
+        assert app.project_entry.selected == Option.Some(0)
+        click(mut app, "/www/")
+        assert app.project_entry.text == "/www/"
+        assert !app.project_entry.checking
+        assert app.overlay == .ProjectEntry
+        click(mut app, "Enter add")
+        assert app.project_entry.checking
+        click(mut app, "Add project")
+        assert app.overlay == .ProjectEntry
+        click(mut app, "B1 Code")
+        assert app.overlay == .None
+
+        // Closing leaves a running clone alone, and a click does not stop it.
+        app.project_entry.cloning = .Some(CloneJob { id: 7, url: "u", folder: "/f" })
+        app.open_project_entry(.CloneUrl, "")
+        click(mut app, "Ctrl+C stop")
+        assert app.project_entry.stop_id == 0
+        click(mut app, "Esc keep cloning")
+        assert app.overlay == .None
+        assert app.project_entry.cloning.is_some()
+    }
+}
+
+test "file menu: wheel, click and closing" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "see @a"
+        app.sync_file_menu()
+        app.apply_found_files(app.file_menu.id, ["a1.txt", "a2.txt", "a3.txt"])
+        let at = cell_of(mut app, "a2.txt")
+        report(mut app, 65, at)
+        assert app.file_menu.index == 1
+        click(mut app, "a3.txt")
+        assert app.composer == "see @a3.txt "
+        assert !app.file_menu.open
+        assert app.focus == .Composer
+
+        app.composer = "see @a"
+        app.sync_file_menu()
+        app.apply_found_files(app.file_menu.id, ["a1.txt"])
+        // Outside closes it as Esc does: it stays closed for this `@`, and the draft is kept.
+        render_text(mut app, COLS, ROWS)
+        report(mut app, 0, (80, 6))
+        app.sync_file_menu()
+        assert !app.file_menu.open
+        assert app.composer == "see @a"
+    }
+}
+
+test "a double click on a menu's Delete does not confirm the deletion" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        let thread = SidebarItem.Thread(app.selected_thread.clone() ?? "")
+        // Find where Delete is drawn in the question, and open the menu so that its Delete lies there.
+        app.confirm_delete(thread)
+        let (col, row) = cell_of(mut app, "Cancel    Delete")
+        app.open_menu(thread, .Some((col + 6, row - 3)))
+        let spot = (col + 11, row)
+        render_text(mut app, COLS, ROWS)
+        assert app.hits.at(spot.0, spot.1) == Hit.MenuItem(2)
+        report(mut app, 0, spot)
+        render_text(mut app, COLS, ROWS)
+        assert app.hits.at(spot.0, spot.1) == Hit.ConfirmButton(true)
+        assert !report(mut app, 0, spot)
+        assert app.engine.model().threads.len() == 2
+    }
+}

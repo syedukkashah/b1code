@@ -52,20 +52,22 @@ fn draw_project_entry(mut app: AppState, mut v: tui.View<backend.ProviderEvent>,
     }
     lines.push(blank_line())
     for i in 0..entry.suggestions.len() {
-        lines.push(choice_line(app, "   ${tail_cells(entry.suggestions[i], sub_sat(inner, 2))}", entry.selected == Option.Some(i)))
+        let row = choice_line(app, "   ${tail_cells(entry.suggestions[i], sub_sat(inner, 2))}", entry.selected == Option.Some(i))
+        row.hit = .Suggestion(entry.suggestions[i].clone())
+        lines.push(row)
     }
     if entry.error is .Some(message) {
         for text in message.lines() {
             for row in wrap_cells(text, std.num.max(inner, 1)) { lines.push(line_of(span(" $row", palette.work_entry_error_accent))) }
         }
     }
-    let hint = match entry.step {
-        .Folder => if entry.checking { "Checking the folder" } else { "Enter add · Tab complete · Esc close" }
-        .CloneUrl => "Enter next · Esc close"
-        .CloneFolder => "Enter clone · Tab complete · Esc close"
-        .Cloning => "Esc keep cloning in the background · Ctrl+C stop"
+    let hint: Vec<(str, KeyCode)> = match entry.step {
+        .Folder => if entry.checking { [("Checking the folder", .Other)] } else { [("Enter add", .Enter), ("Tab complete", .Tab), ("Esc close", .Esc)] }
+        .CloneUrl => [("Enter next", .Enter), ("Esc close", .Esc)]
+        .CloneFolder => [("Enter clone", .Enter), ("Tab complete", .Tab), ("Esc close", .Esc)]
+        .Cloning => [("Esc keep cloning in the background", .Esc), ("Ctrl+C stop", .Other)]
     }
-    lines.push(line_of(span(" $hint", palette.subtle)))
+    lines.push(hint_line(hint, palette.subtle))
 
     let height = std.num.min(lines.len() + 2, screen_height)
     let popup = boxed(.Some(span(title, palette.accent)), lines, width, height, palette.accent, palette.popup)
@@ -82,7 +84,9 @@ fn draw_file_menu(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, mai
     if height < 3 || width < 8 { return }
     let lines: Vec<Line> = []
     for i in 0..items.len() {
-        lines.push(choice_line(app, " ${tail_cells(items[i], width - 4)} ", i == app.file_menu.index))
+        let row = choice_line(app, " ${tail_cells(items[i], width - 4)} ", i == app.file_menu.index)
+        row.hit = .FileItem(items[i].clone())
+        lines.push(row)
     }
     if items.is_empty() {
         let text = if app.file_menu.searching { " Searching files" } else { " No matching files" }

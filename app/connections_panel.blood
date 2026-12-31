@@ -144,13 +144,13 @@ fn hide_token(text: str, is_token: bool) -> str {
     "${plain(shown)}${std.text.repeat("•", cells(plain(hidden)))}"
 }
 
-fn draw_connections(app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
+fn draw_connections(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
     let palette = app.palette
     let width = std.num.min(76, screen_width)
     let inner = sub_sat(width, 2)
     let panel = app.remote.panel
     let lines: Vec<Line> = []
-    let hint = ""
+    let hint: Vec<(str, KeyCode)> = []
     let note = ""
     match panel.step {
         .List => {
@@ -168,34 +168,37 @@ fn draw_connections(app: AppState, mut v: tui.View<backend.ProviderEvent>, scree
             for i in 0..rows.len() {
                 if i < skip || i >= skip + room { continue }
                 let text = " ${if i == current { "●" } else { " " }} ${plain(rows[i])}"
-                lines.push(if i == selected {
+                let line = if i == selected {
                     line_of(Span { text: take_cells(text, inner), fg: palette.selected_text, bg: palette.selection, bold: true })
                 } else {
                     line_of(span(take_cells(text, inner), palette.text))
-                })
+                }
+                line.hit = .Connection(i)
+                lines.push(line)
             }
-            hint = " ↑/↓ select · Enter connect · Del remove · Esc close"
+            hint = [("↑/↓ select", .Other), ("Enter connect", .Enter), ("Del remove", .Delete), ("Esc close", .Esc)]
         }
         .Address => {
             lines.push(line_of(span(" Address of the T3 Code server (host:port or ws:// URL)", palette.muted)))
             lines.push(field_line(hide_token(panel.typed, false), inner, palette))
-            hint = " Enter next · Esc back"
+            hint = [("Enter next", .Enter), ("Esc back", .Esc)]
         }
         .Token { url } => {
             lines.push(line_of(span(" Token for $url (empty if it needs none)", palette.muted)))
             lines.push(field_line(hide_token(panel.typed, true), inner, palette))
             note = " Saved in connections.json in b1code's data directory, unencrypted."
-            hint = " Enter save and connect · Esc back"
+            hint = [("Enter save and connect", .Enter), ("Esc back", .Esc)]
         }
         .Exposed { server } => {
             lines.push(line_of(Span { text: " ⚠ ${server.label()} is not on this computer and ws:// is not encrypted.", fg: palette.warning, bold: true }))
             lines.push(line_of(span(" Anyone on the network path can read the token and then control the", palette.text)))
             lines.push(line_of(span(" server and its agents. Use wss:// or an encrypted tunnel instead.", palette.text)))
-            hint = " y send the token anyway · any other key back"
+            // Only the key confirms, never a click.
+            hint = [("y send the token anyway", .Other), ("any other key back", .Esc)]
         }
         .Remove { server } => {
             lines.push(line_of(span(" Forget ${server.label()} and its token?", palette.text)))
-            hint = " y remove · any other key back"
+            hint = [("y remove", .Other), ("any other key back", .Esc)]
         }
     }
     lines.push(blank_line())
@@ -204,11 +207,12 @@ fn draw_connections(app: AppState, mut v: tui.View<backend.ProviderEvent>, scree
     } else if !note.is_empty() {
         lines.push(line_of(span(note, palette.subtle)))
     }
-    lines.push(line_of(span(hint, palette.muted)))
+    lines.push(hint_line(hint, palette.muted))
 
     let height = std.num.min(lines.len() + 2, screen_height)
     let popup = boxed(.Some(span(" Connections ", palette.accent)), lines, width, height, palette.accent, palette.popup)
     let (x, y) = popup_origin(width, height, screen_width, screen_height)
+    app.hits.add_popup(popup, x, y)
     draw_popup(mut v, "connections", popup, x, y, width)
 }
 

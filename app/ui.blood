@@ -106,8 +106,8 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
         .CommandPalette => draw_command_palette(mut app, mut v, width, height)
         .ModelPicker => draw_model_picker(mut app, mut v, width, height)
         .ProjectEntry => draw_project_entry(mut app, mut v, width, height)
-        .Settings => draw_settings(app, mut v, width, height)
-        .Connections => draw_connections(app, mut v, width, height)
+        .Settings => draw_settings(mut app, mut v, width, height)
+        .Connections => draw_connections(mut app, mut v, width, height)
         .None => ()
     }
     draw_sidebar_popup(mut app, mut v, width, height)

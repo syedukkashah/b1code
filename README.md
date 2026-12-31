@@ -46,6 +46,21 @@ cd C:\path\to\your\project
 & $b1code
 ```
 
+## Features
+
+- **Threads and projects.** Archive or delete them from the right-click menu (`M` or `Del` in the
+  sidebar). Add a folder with `/project add <path>`, or clone one with `/clone <url|owner/repo> [folder]`.
+- **Composer.** `@` completes files and folders of the project. Alt+V attaches a clipboard image, and so
+  does pasting an image file's path. Codex and Claude accept images (8 per message, 10 MB each).
+- **Mouse.** Click, scroll and right-click. To select text, most terminals need Shift held;
+  `B1CODE_MOUSE=0` turns mouse capture off.
+- **Code blocks** are highlighted for Python, JavaScript, TypeScript, Rust, Go, JSON, shell, TOML, YAML
+  and Blood.
+- **Provider settings** (`/settings`): turn a provider on or off, set its CLI path and config folder, add
+  model ids, and pick effort and similar options.
+- **T3 Code server** (`/connect`): use a server's projects and threads, stream turns, answer approvals and
+  interrupt. `/disconnect` returns to local mode. Tested against t1code's server.
+
 ## What It Guarantees
 
 - **Approvals fail closed** — in approval-required mode, `y` allows one action; `n`, Esc or quitting
@@ -69,19 +84,25 @@ cd C:\path\to\your\project
 > Blood is pre-alpha. b1code is made for Windows x86-64. OpenCode support has not been run against a
 > real CLI.
 
-- **Linux is only partly tested.** On Ubuntu 24.04 x86-64 with Clang 16.0.6 it builds, its tests pass,
-  and the offline mock and terminal drawer run. Real agent CLIs have not been tried on Linux, and macOS has not been tried at all.
+- **Linux is not tested on the current code.** An earlier version, without the features added since
+  (mouse, projects, images, settings, server connection), built on Ubuntu 24.04 with Clang 16.0.6 and
+  passed its tests. Real agent CLIs have never been tried on Linux, and macOS has not been tried at all.
 - **Approval mode is not a full sandbox.** Codex runs allowed actions in its workspace sandbox, so
   writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
-- **It does not yet match t1code.** Missing: mouse support, image paste, right-click menus, deleting
-  or archiving threads and projects, adding or cloning a project from the command palette (a project
-  is the directory you start in), `@` file completion, syntax highlighting, provider settings and
-  connecting to a T3 Code server.
-- **Some inherited commands do nothing yet.** Only `/provider`, `/runtime`, `/plan` and `/default` are
-  handled. The `/` menu also lists others, such as `/clone` and `/publish`: these are sent to the agent
-  as ordinary prompts, and so is a misspelled `/runtime` value. `/plan` changes the label only and is not passed to the CLI. There is no diff view.
-- **One turn runs at a time**, and only quitting stops a running turn.
+- **It does not yet match t1code.** There is no diff view, and t1code's multi-select, rename, mark
+  unread and copy menu entries are missing. There is one configuration per provider, not several.
+- **A server connection does less than local mode.** No images, provider questions, adding or archiving
+  projects, `@` completion, terminal drawer or IPv6. The model list is b1code's own.
+- **Server tokens are stored unencrypted** in `connections.json`. b1code warns before sending one over
+  plain `ws://` to another machine. `wss://` uses Blood's TLS, which is unaudited and has not been tried.
+- **Deleting hides, it does not erase.** A deleted thread's text stays in `events.jsonl` and its images
+  stay in the data folder.
+- **Some inherited commands do nothing yet.** The `/` menu lists `/help`, `/thread`, `/interaction`,
+  `/diff`, `/publish`, `/implement-plan`, `/approve` and `/answer`, which are sent to the agent as
+  ordinary prompts, and so is a misspelled `/runtime` value. `/plan` changes the label only and is not
+  passed to the CLI.
+- **One turn runs at a time.** In local mode only quitting stops it; `/stop` works on a server.
 - **Some symbols and emoji are lost on input** in terminals that send text as plain UTF-8
   (Alacritty-based ones, for example): typed or pasted `✓`, `€`, `→` and emoji vanish. Blood's
   `terminal` library drops them.
@@ -116,6 +137,7 @@ provider/       provider kinds, runtime modes, model lists
 |---|---|
 | `B1CODE_MOCK=1` | Use the offline mock instead of real CLIs |
 | `B1CODE_HOME=<dir>` | Save data in this folder |
+| `B1CODE_MOUSE=0` | Leave the mouse to the terminal |
 | `B1CODE_DUMP=1` | Print one 120x40 frame using the mock |
 | `B1CODE_HEADLESS=1` | Print one turn without the UI. **Uses the real CLI, with full access, unless you change it below or set `B1CODE_MOCK=1`** |
 | `B1CODE_PROMPT=…` | Headless and dump: the prompt |
@@ -128,7 +150,8 @@ provider/       provider kinds, runtime modes, model lists
 Projects and threads are saved as plain JSON lines in `events.jsonl` in `~/.b1` (on Linux
 `~/.local/share/b1code`, or `$XDG_DATA_HOME/b1code`). `B1CODE_MOCK`, `B1CODE_DUMP` and
 `B1CODE_HEADLESS` runs neither read nor write it. Several instances can share the file, but do not see
-each other's changes until they restart. If the data folder cannot be used, b1code starts empty and
+each other's changes until they restart. The same folder holds `settings.json`, `connections.json` and
+attached images. If the data folder cannot be used, b1code starts empty and
 says that the session is not saved.
 
 ### Provider logins and models

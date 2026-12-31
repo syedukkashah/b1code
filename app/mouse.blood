@@ -23,12 +23,34 @@ pub enum Hit {
     Model, Runtime, Send, SlashItem(u64), Image(u64),
     // Overlays
     PaletteItem(u64), PickerProvider(u64), PickerModel(u64),
+    SettingsTab(u64), SettingsRow(SettingsRow), SettingsValue(SettingsRow), SettingsBack, Connection(u64),
+    /// By path, not position: the list can change while the pointer rests on it.
+    Suggestion(str), FileItem(str),
+    /// A key named in a panel's hint, with its text: the same key can mean something else next.
+    HintKey(KeyCode, str),
 }
 
 struct HitArea { x: u64, y: u64, width: u64, height: u64, hit: Hit }
 
 /// What the last frame showed where. Later areas lie on top.
 pub struct HitMap { areas: Vec<HitArea> = [] }
+
+/// How long after a press another one on the same cell counts as its double click.
+const DOUBLE_CLICK_NS: u64 = 400_000_000
+
+struct Press { col: u64, row: u64, at_ns: u64, hit: Hit }
+
+/// A panel's hint line. Parts with a key other than `.Other` can be clicked.
+fn hint_line(parts: Vec<(str, KeyCode)>, color: ui.tokens.PackedColor) -> Line {
+    let spans: Vec<Span> = [span(" ", color)]
+    for i in 0..parts.len() {
+        let (text, code) = parts[i].clone()
+        if i > 0 { spans.push(span(" · ", color)) }
+        let hit: Hit = if code == .Other { .None } else { .HintKey(code, text.clone()) }
+        spans.push(Span { text, fg: color, hit })
+    }
+    Line { spans }
+}
 
 fn HitMap.add_area(mut m: HitMap, x: u64, y: u64, width: u64, height: u64, move hit: Hit) {
     m.areas.push(HitArea { x, y, width, height, hit })
@@ -86,7 +108,20 @@ pub fn handle_mouse(mut app: AppState, kind: u8, button: u8, col: u64, row: u64)
     app.quit_armed = false
     // A request can open under the pointer, so a click never answers it.
     if app.approval.is_some() { return false }
+    // Nothing is drawn since the last press: what the cell showed may no longer be there.
+    if app.hits.areas.is_empty() { return false }
     let hit = app.hits.at(col, row)
+    let now = std.sys.Clock.now()
+    // The rest of a double click is not meant for what the first press opened, such as a warning.
+    if std.mem.take(mut app.last_press) is .Some(press) {
+        let repeated = press.col == col && press.row == row && sub_sat(now, press.at_ns) < DOUBLE_CLICK_NS
+        if repeated && press.hit != hit {
+            app.last_press = .Some(Press { col, row, at_ns: now, hit: press.hit.clone() })
+            return false
+        }
+    }
+    app.last_press = .Some(Press { col, row, at_ns: now, hit: hit.clone() })
+    app.hits = HitMap {}
     if button == RIGHT_BUTTON { handle_right_click(mut app, hit, col, row) } else { handle_click(mut app, hit) }
     true
 }
@@ -97,6 +132,10 @@ fn handle_wheel(mut app: AppState, up: bool, hit: Hit) needs { std.sys.Clock } {
     if app.overlay != .None {
         if app.overlay == .CommandPalette { handle_command_palette(mut app, key) }
         if app.overlay == .ModelPicker { handle_model_picker(mut app, key) }
+        if app.overlay == .Settings { handle_settings(mut app, key) }
+        if app.overlay == .ProjectEntry { handle_project_entry(mut app, key) }
+        // Any key leaves the panel's warnings; only the list moves.
+        if app.overlay == .Connections && app.remote.panel.step is .List { handle_connections(mut app, key) }
         return
     }
     match hit {
@@ -105,6 +144,7 @@ fn handle_wheel(mut app: AppState, up: bool, hit: Hit) needs { std.sys.Clock } {
             app.sidebar.scroll = if up { sub_sat(app.sidebar.scroll, WHEEL_ROWS) } else { app.sidebar.scroll + WHEEL_ROWS }
         }
         .Timeline => if up { app.timeline_scroll = sub_sat(app.timeline_scroll, WHEEL_ROWS) } else { scroll_down(mut app, WHEEL_ROWS) }
+        .FileItem(_) => { let _ = app.file_menu_key(key) }
         .Terminal => {
             app.terminal.scroll = if up { app.terminal.scroll + WHEEL_ROWS } else { sub_sat(app.terminal.scroll, WHEEL_ROWS) }
         }
@@ -132,6 +172,15 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
     if app.overlay != .None {
         click_overlay(mut app, hit)
         return
+    }
+    if app.file_menu.open {
+        if hit is .FileItem(path) {
+            app.pick_file(path)
+            return
+        }
+        if hit == Hit.Popup { return }
+        // A click elsewhere closes the menu and still does what it does.
+        let _ = app.file_menu_key(Key { code: .Esc })
     }
     match hit {
         .Item(item) => match item {
@@ -188,6 +237,10 @@ fn click_sidebar_popup(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
 
 fn click_overlay(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
     if hit == Hit.Popup { return }
+    if app.overlay == .Settings || app.overlay == .Connections || app.overlay == .ProjectEntry {
+        click_panel(mut app, hit)
+        return
+    }
     if app.overlay == .CommandPalette {
         if hit is .PaletteItem(i) {
             app.command_palette_index = i
@@ -206,4 +259,54 @@ fn click_overlay(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
             app.overlay = .None
         }
     }
+}
+
+/// A click in a panel goes through the panel's own keys. No click sends `y`, so none can confirm
+/// sending a token in cleartext or forgetting a server. A click outside is Esc.
+fn click_panel(mut app: AppState, hit: Hit) {
+    match hit {
+        .SettingsTab(i) => app.click_settings_tab(i)
+        .SettingsRow(row) => app.click_setting(row, false)
+        .SettingsValue(row) => app.click_setting(row, true)
+        .SettingsBack => if app.settings.editing.is_none() { handle_settings(mut app, Key { code: .Left }) }
+        .Connection(i) => if app.remote.panel.step is .List {
+            app.remote.panel.row = i
+            handle_connections(mut app, Key { code: .Enter })
+        }
+        .Suggestion(path) => {
+            // Fills the path in, as Tab does: adding or cloning stays a separate step.
+            if app.project_entry.suggestions.contains(path) { app.set_entry_text(path) }
+        }
+        .HintKey(code, _) => press_in_panel(mut app, code)
+        _ => press_in_panel(mut app, .Esc)
+    }
+}
+
+fn press_in_panel(mut app: AppState, code: KeyCode) {
+    let key = Key { code }
+    if app.overlay == .Settings { handle_settings(mut app, key) }
+    else if app.overlay == .Connections { handle_connections(mut app, key) }
+    else if app.overlay == .ProjectEntry { handle_project_entry(mut app, key) }
+}
+
+/// While a row is being edited the other rows take no clicks, as they take no keys.
+fn AppState.click_settings_tab(mut app: AppState, index: u64) {
+    if app.settings.editing.is_some() { return }
+    app.settings.provider = index
+    app.focus_settings_provider()
+}
+
+/// The label selects a row; the value also changes or edits it.
+fn AppState.click_setting(mut app: AppState, row: SettingsRow, activate: bool) {
+    if app.settings.editing.is_some() { return }
+    let .Some(at) = app.settings_rows().find_index({ r => r == row }) else { return }
+    app.settings.row = at
+    app.settings.error = .None
+    if activate { app.activate_setting(row) }
+}
+
+fn AppState.pick_file(mut app: AppState, path: str) {
+    let .Some(at) = app.file_menu_items().find_index({ item => item == path }) else { return }
+    app.file_menu.index = at
+    let _ = app.file_menu_key(Key { code: .Enter })
 }

@@ -79,6 +79,7 @@ pub struct AppState {
     pub sidebar: SidebarState,
     /// What the last frame showed where, for the mouse.
     pub hits: HitMap,
+    last_press: Option<Press>,
     pub overlay: Overlay,
 
     pub composer: str,
@@ -143,6 +144,7 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         focus: .Composer,
         sidebar: SidebarState {},
         hits: HitMap {},
+        last_press: .None,
         overlay: .None,
         composer: "",
         draft_provider: .Codex,

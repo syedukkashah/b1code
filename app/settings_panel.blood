@@ -10,6 +10,8 @@ pub struct SettingsPanel {
     row: u64 = 0,
     /// The model whose options are shown.
     model: u64 = 0,
+    /// The first row shown, on a screen too small for all.
+    scroll: u64 = 0,
     /// The text being typed into the selected row.
     editing: Option<str> = .None,
     error: Option<str> = .None,
@@ -271,7 +273,7 @@ fn AppState.commit_setting(mut app: AppState, typed: str) {
 
 const SETTINGS_LABEL_COLUMNS: u64 = 20
 
-fn draw_settings(app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
+fn draw_settings(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
     let palette = app.palette
     let width = std.num.min(76, screen_width)
     let inner = sub_sat(width, 2)
@@ -279,18 +281,21 @@ fn draw_settings(app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_w
     let height = std.num.min(rows.len() + 7, screen_height)
 
     let tabs: Vec<Span> = []
-    for kind in backend.configurable_providers() {
-        let text = " ${provider_icon(kind)} ${kind.display_name()} "
-        tabs.push(if kind == app.settings_kind() {
-            Span { text, fg: palette.selected_text, bg: palette.selection, bold: true }
+    let kinds = backend.configurable_providers()
+    for i in 0..kinds.len() {
+        let text = " ${provider_icon(kinds[i])} ${kinds[i].display_name()} "
+        tabs.push(if i == app.settings.provider {
+            Span { text, fg: palette.selected_text, bg: palette.selection, bold: true, hit: .SettingsTab(i) }
         } else {
-            span(text, palette.muted)
+            Span { text, fg: palette.muted, hit: .SettingsTab(i) }
         })
     }
 
-    // The list scrolls to keep the selected row in view.
+    // The list scrolls to keep the selected row in view, and no further: a clicked row stays put.
     let room = sub_sat(height, 7)
-    let skip = sub_sat(app.settings.row + 1, room)
+    app.settings.scroll = std.num.min(app.settings.scroll, std.num.min(app.settings.row, sub_sat(rows.len(), room)))
+    app.settings.scroll = std.num.max(app.settings.scroll, sub_sat(app.settings.row + 1, room))
+    let skip = app.settings.scroll
     let list: Vec<Line> = []
     for i in 0..rows.len() {
         if i >= skip && list.len() < room { list.push(app.setting_line(rows[i], i == app.settings.row, inner)) }
@@ -304,14 +309,19 @@ fn draw_settings(app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_w
     } else {
         line_of(span(" ${app.settings_note()}", palette.subtle))
     })
-    lines.push(line_of(span(if app.settings.editing.is_some() {
-        " Enter save · Esc cancel"
+    lines.push(hint_line(if app.settings.editing.is_some() {
+        [("Enter save", .Enter), ("Esc cancel", .Esc)]
     } else {
-        " ↑/↓ row · ←/→ change · Enter edit · Del clear · Tab provider · Esc close"
-    }, palette.muted)))
+        // Del has no undo and no question, so it stays a key.
+        [
+            ("↑/↓ row", .Other), ("←/→ change", .Other), ("Enter edit", .Enter), ("Del clear", .Other),
+            ("Tab provider", .Tab), ("Esc close", .Esc),
+        ]
+    }, palette.muted))
 
     let popup = boxed(.Some(span(" Provider Settings ", palette.accent)), lines, width, height, palette.accent, palette.popup)
     let (x, y) = popup_origin(width, height, screen_width, screen_height)
+    app.hits.add_popup(popup, x, y)
     draw_popup(mut v, "settings", popup, x, y, width)
 }
 
@@ -350,10 +360,13 @@ fn AppState.setting_line(app: AppState, row: SettingsRow, selected: bool, width:
         }
         shown.push(CARET)
     }
-    Line {
-        spans: [
-            Span { text: head, fg: if selected { palette.accent } else { palette.muted }, bold: selected },
-            span(shown, if selected { palette.text } else { palette.muted }),
-        ],
+    let color = if selected { palette.text } else { palette.muted }
+    let spans: Vec<Span> = [Span { text: head, fg: if selected { palette.accent } else { palette.muted }, bold: selected, hit: .SettingsRow(row) }]
+    if row == .Model && selected && shown.starts_with("‹ ") {
+        // The arrow back steps back; the rest of the value steps on.
+        spans.push(Span { text: "‹ ", fg: color, hit: .SettingsBack })
+        shown = shown[4..shown.len()].clone()
     }
+    spans.push(Span { text: shown, fg: color, hit: .SettingsValue(row) })
+    Line { spans }
 }
