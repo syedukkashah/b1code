@@ -96,7 +96,7 @@ cd C:\path\to\your\project
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
 - **It does not yet match t1code.** Missing: source control and `git` actions, branch and worktree
   selection, project scripts, answering an agent's questions, the plan sidebar, themes, editing
-  keybindings, project rename, Open in Editor and Open Folder. This list may not be complete.
+  keybindings, Open in Editor and Open Folder. This list may not be complete.
 - **Diffs need a `git` repository.** b1code snapshots the tree before and after each turn into
   `snapshots/` in the data folder, including untracked files that are not ignored. Your index, branches
   and stash are left alone. A running turn shows its changes when it ends. Snapshots are never deleted.
