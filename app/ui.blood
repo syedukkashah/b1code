@@ -17,6 +17,7 @@ const DEFAULT_STATUS: str = "Ctrl+K palette · Ctrl+N new · Ctrl+J terminal · 
 
 const HEADER_ROWS: u64 = 3
 const TERMINAL_ROWS: u64 = 8
+const TERMINAL_MAX_ROWS: u64 = 12
 
 fn provider_icon(kind: provider.ProviderKind) -> str {
     match kind {
@@ -65,13 +66,13 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
     let sidebar = if sidebar_width > 0 { sidebar_lines(app, sidebar_width, body_rows, now) } else { [] }
 
     let composer_rows = std.num.min(composer_height(app), body_rows)
-    let terminal_rows = if app.terminal_open { std.num.min(TERMINAL_ROWS, body_rows - composer_rows) } else { 0 }
+    let terminal_rows = if app.terminal_open { std.num.min(std.num.max(TERMINAL_ROWS, std.num.min(TERMINAL_MAX_ROWS, body_rows / 3)), body_rows - composer_rows) } else { 0 }
     let header_rows = std.num.min(HEADER_ROWS, body_rows - composer_rows - terminal_rows)
     let timeline_rows = body_rows - composer_rows - terminal_rows - header_rows
 
     let main = header_lines(app, main_width, header_rows)
     main.append_cloned(timeline_block(mut app, main_width, timeline_rows, now))
-    if terminal_rows > 0 { main.append_cloned(terminal_lines(app, main_width, terminal_rows)) }
+    if terminal_rows > 0 { main.append_cloned(terminal_lines(mut app, main_width, terminal_rows)) }
     main.append_cloned(composer_lines(app, main_width, composer_rows))
 
     v.col(tui.Box { width: .Fill, height: .Fill, background: palette.canvas }) { mut v =>
@@ -366,16 +367,6 @@ fn timeline_block(mut app: AppState, width: u64, height: u64, now: u64) -> Vec<L
         block.push(fit_line(Line { spans }, width, palette.main))
     }
     block
-}
-
-fn terminal_lines(app: AppState, width: u64, height: u64) -> Vec<Line> {
-    let palette = app.palette
-    let border = if app.focus == .Terminal { palette.accent } else { palette.border }
-    let body: Vec<Line> = [line_of(span("b1code terminal drawer", palette.subtle))]
-    for row in wrap_cells("$$ ${plain(app.terminal_input)}$CARET", sub_sat(width, 2)) {
-        body.push(line_of(span(row, palette.text)))
-    }
-    boxed(.Some(span(" Terminal ", palette.muted)), body, width, height, border, palette.input)
 }
 
 // --- Composer ---

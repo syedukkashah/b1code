@@ -1,0 +1,388 @@
+// The terminal drawer's command runner. r1code sent the drawer to a server-side PTY; here each
+// line runs in its own `cmd.exe` with no console input, so interactive programs (editors, REPLs,
+// password prompts, pagers) are not supported.
+//
+// A worker task runs the commands and reports through a bounded channel, which the draw callback
+// drains on every tick. A command that floods output therefore waits for the UI, not the reverse.
+namespace app
+
+const TERMINAL_ID: str = "drawer"
+/// The variable that carries the line. `cmd` keeps the code page it started with, so one `cmd`
+/// sets it and a second one runs the line. Delayed expansion hands the line over unparsed.
+const LINE_VARIABLE: str = "B1CODE_SHELL_LINE"
+const TERMINAL_HINT: str = "Runs one command at a time in cmd.exe. Interactive programs are not supported."
+/// Output is reported at least this often while a command writes.
+const REPORT_EVERY_NS: u64 = 80_000_000
+const REPORT_BYTES: u64 = 32_768
+/// Reports waiting for the UI before the running command is held back.
+const REPORT_QUEUE: u64 = 8
+
+/// A command line for the worker. Ids grow, so a stop request can never hit a later command.
+pub struct ShellCommand { pub id: u64, pub line: str, pub cwd: str }
+
+/// What the worker tells the UI.
+pub struct ShellReport {
+    pub event: input.TerminalEvent,
+    /// The shell's directory when the command ended.
+    pub cwd: Option<str> = .None,
+}
+
+/// The drawer's state.
+pub struct TerminalDrawer {
+    pub session: Option<input.TerminalSession> = .None,
+    /// Where the next command runs, and the project directory it started from.
+    pub cwd: str = "",
+    pub project_dir: str = "",
+    /// Rows scrolled up from the newest output.
+    pub scroll: u64 = 0,
+    pub running: Option<u64> = .None,
+    pub next_id: u64 = 1,
+    /// The command the event loop must hand to the worker next.
+    pub queued: Option<ShellCommand> = .None,
+    /// The newest command the user asked to stop.
+    pub stop_id: u64 = 0,
+}
+
+// --- State ---
+
+/// Follow the selected thread's project. `cd` lasts until another project is selected.
+fn AppState.sync_terminal_dir(mut app: AppState) {
+    if app.terminal.running.is_some() { return }
+    let dir = if app.active_thread() is .Some(thread) {
+        app.thread_cwd(thread.id)
+    } else if app.engine.model().project(app.selected_project.clone() ?? "") is .Some(project) {
+        project.workspace_root.clone()
+    } else {
+        "."
+    }
+    if dir != app.terminal.project_dir {
+        app.terminal.cwd = dir.clone()
+        app.terminal.project_dir = dir
+    }
+}
+
+/// Queue the typed line. A line typed while a command runs stays in the input.
+fn AppState.submit_terminal(mut app: AppState) {
+    if app.terminal.running.is_some() {
+        app.status = .Some("A command is running. Ctrl+C stops it")
+        return
+    }
+    let line = app.terminal_input.trim().clone()
+    app.terminal_input = ""
+    if line.is_empty() { return }
+    app.sync_terminal_dir()
+    let id = app.terminal.next_id
+    app.terminal.next_id += 1
+    app.terminal.running = .Some(id)
+    app.terminal.scroll = 0
+    let cwd = app.terminal.cwd.clone()
+    app.apply_terminal_report(ShellReport {
+        event: .Output { terminal_id: TERMINAL_ID, created_at: "", data: "${plain(cwd)}> ${plain(line)}\n" },
+    })
+    if std.mem.take(mut app.terminal.session) is .Some(session) {
+        let next = session.clone()
+        next.status = "running"
+        next.has_running_subprocess = true
+        next.exit_code = .None
+        next.error = .None
+        app.terminal.session = .Some(next)
+    }
+    app.terminal.queued = .Some(ShellCommand { id, line, cwd })
+}
+
+/// Ask the worker to stop the running command. False when the key is not the drawer's to handle.
+fn AppState.stop_terminal_command(mut app: AppState) -> bool {
+    if app.focus != .Terminal || !app.terminal_open { return false }
+    let .Some(id) = app.terminal.running else { return false }
+    app.terminal.stop_id = id
+    app.status = .Some("Stopping command")
+    true
+}
+
+/// Fold one worker report into the drawer.
+fn AppState.apply_terminal_report(mut app: AppState, report: ShellReport) {
+    match report.event {
+        .Output { data, .. } => {
+            // Keep the rows on screen still while the user reads older output.
+            if app.terminal.scroll > 0 { app.terminal.scroll += std.bytes.count_byte(data, 10) }
+        }
+        .Exited { .. } => {
+            app.terminal.running = .None
+            if app.status == Option.Some("Stopping command") { app.status = .Some("Command stopped") }
+        }
+        .Error { .. } => {
+            app.terminal.running = .None
+            // The directory may be gone; start again from the project.
+            app.terminal.cwd = app.terminal.project_dir.clone()
+        }
+        _ => ()
+    }
+    if report.cwd is .Some(cwd) { app.terminal.cwd = cwd.clone() }
+    let session = std.mem.take(mut app.terminal.session)
+    app.terminal.session = .Some(input.apply_terminal_event(move session, report.event))
+}
+
+/// Apply every report that has arrived.
+fn AppState.drain_terminal(mut app: AppState, reports: std.sync.Channel<ShellReport>) {
+    loop {
+        let report = reports.try_recv() catch { _ => break }
+        app.apply_terminal_report(report)
+    }
+}
+
+/// Hand the drawer's requests to the worker.
+fn AppState.send_terminal_requests(
+    mut app: AppState,
+    commands: std.sync.Channel<ShellCommand>,
+    stop: std.sync.Atomic<u64>,
+) {
+    if std.mem.take(mut app.terminal.queued) is .Some(command) {
+        // The channel is unbounded and closes only after the loop ends.
+        let _ = commands.try_send(ShellCommand { id: command.id, line: command.line.clone(), cwd: command.cwd.clone() })
+    }
+    stop.store(app.terminal.stop_id, .Release)
+}
+
+// --- Rendering ---
+
+/// What a terminal shows for a line: a carriage return starts the line over, as progress bars do.
+fn visible_line(raw: str) -> str {
+    let shown = ""
+    for part in raw.split("\r") {
+        if !part.is_empty() { shown = part.clone() }
+    }
+    plain(shown.replace("\t", "    "))
+}
+
+/// Cut a line into rows of `width` cells, keeping its spacing.
+fn hard_wrap(line: str, width: u64) -> Vec<str> {
+    let limit = std.num.max(width, 1)
+    let rows: Vec<str> = []
+    let row = ""
+    let used: u64 = 0
+    // One pass: a line can be as long as the whole scrollback.
+    for c in line.chars() {
+        let wide = if c < 128 { 1 } else {
+            let one = ""
+            one.push_char(c)
+            cells(one)
+        }
+        if used + wide > limit && used > 0 {
+            rows.push(row)
+            row = ""
+            used = 0
+        }
+        row.push_char(c)
+        used += wide
+    }
+    rows.push(row)
+    rows
+}
+
+/// The `height` rows that end `scroll` rows above the newest one, and the scroll clamped to the
+/// output. Only the rows it needs are wrapped.
+fn output_rows(output: str, width: u64, height: u64, scroll: u64) -> (Vec<str>, u64) {
+    let lines = output.split("\n")
+    let wanted = height + scroll
+    // Newest first.
+    let rows: Vec<str> = []
+    let i = lines.len()
+    // The text after a final newline is not a row yet.
+    if i > 0 && lines[i - 1].is_empty() { i -= 1 }
+    while i > 0 && rows.len() < wanted {
+        i -= 1
+        let wrapped = hard_wrap(visible_line(lines[i]), width)
+        let j = wrapped.len()
+        while j > 0 {
+            j -= 1
+            rows.push(wrapped[j].clone())
+        }
+    }
+    let from = std.num.min(scroll, sub_sat(rows.len(), height))
+    let shown: Vec<str> = []
+    let k = std.num.min(from + height, rows.len())
+    while k > from {
+        k -= 1
+        shown.push(rows[k].clone())
+    }
+    (shown, from)
+}
+
+fn terminal_lines(mut app: AppState, width: u64, height: u64) -> Vec<Line> {
+    app.sync_terminal_dir()
+    let palette = app.palette
+    let border = if app.focus == .Terminal { palette.accent } else { palette.border }
+    let inner = sub_sat(width, 2)
+    let inner_rows = sub_sat(height, 2)
+    let running = app.terminal.running.is_some()
+    let typed = plain(app.terminal_input)
+    let prompt = hard_wrap(if running { "$typed$CARET" } else { "${plain(app.terminal.cwd)}> $typed$CARET" }, inner)
+    // A long line shows its end, where the caret is.
+    let prompt_rows = std.num.min(prompt.len(), std.num.max(inner_rows / 2, 1))
+
+    let output = if app.terminal.session is .Some(session) { session.output.clone() } else { "$TERMINAL_HINT\n" }
+    let (rows, scroll) = output_rows(output, inner, sub_sat(inner_rows, prompt_rows), app.terminal.scroll)
+    app.terminal.scroll = scroll
+    let body: Vec<Line> = []
+    for row in rows { body.push(line_of(span(row, palette.subtle))) }
+    for i in prompt.len() - prompt_rows..prompt.len() { body.push(line_of(span(prompt[i], palette.text))) }
+
+    let title = " Terminal · ${input.format_terminal_status(app.terminal.session)} "
+    if running { title.push("· Ctrl+C stops ") }
+    if scroll > 0 { title.push("· $scroll rows up ") }
+    boxed(.Some(span(title, palette.muted)), body, width, height, border, palette.input)
+}
+
+// --- Worker ---
+
+/// What every command shares.
+struct ShellSetup {
+    exe: str,
+    /// Where a finished command hands back its exit code and directory.
+    state_path: str,
+    env: Vec<str>,
+}
+
+fn shell_setup() -> ShellSetup needs { std.sys.Env, std.sys.Process } {
+    let env: Vec<str> = []
+    for entry in std.sys.Env.vars() {
+        // Windows keeps per-drive directories in names that start with `=`.
+        if !entry.0.is_empty() && !entry.0.starts_with("=") { env.push("${entry.0}=${entry.1}") }
+    }
+    ShellSetup {
+        exe: env_or("COMSPEC", "C:\\Windows\\System32\\cmd.exe"),
+        state_path: "${env_or("TEMP", ".")}\\b1code-shell-${std.sys.Process.pid()}.txt",
+        env,
+    }
+}
+
+/// Run queued commands one at a time until `commands` closes. Cancelling the task kills the
+/// running command.
+fn run_shell_commands(
+    setup: ShellSetup,
+    commands: std.sync.Channel<ShellCommand>,
+    reports: std.sync.Channel<ShellReport>,
+    stop: std.sync.Atomic<u64>,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let command = commands.recv() catch { _ => break }
+        run_shell_command(setup, command, reports, stop)
+        std.sys.Fs.remove(setup.state_path) catch { _ => () }
+    }
+    std.sys.Fs.remove(setup.state_path) catch { _ => () }
+}
+
+/// The user's line, then the exit code and directory it left behind written to `state_path`. `cd`
+/// itself resets the exit code, hence the separate `echo`; `call` delays its expansion until the
+/// line has run.
+fn shell_script(line: str, state_path: str) -> str {
+    // An open quote would swallow the suffix and print it.
+    if std.bytes.count_byte(line, 34) % 2 == 1 { return line.clone() }
+    // Without parentheses the suffix would join the body of a `for` or `if`.
+    let word = line.lower()
+    let compound = word.starts_with("for ") || word.starts_with("if ")
+    let balanced = std.bytes.count_byte(line, 40) == std.bytes.count_byte(line, 41)
+    let body = if compound && balanced { "($line)" } else { line.clone() }
+    "$body & call >\"$state_path\" echo %^errorlevel%& cd >>\"$state_path\""
+}
+
+/// Parse what `shell_script` wrote.
+fn parse_shell_state(text: str) -> Option<(i32, str)> {
+    let lines = text.lines()
+    if lines.len() < 2 || lines[1].trim().is_empty() { return .None }
+    let at: u64 = 0
+    // Windows codes such as 0xC000013A print as negative numbers.
+    let code = std.bytes.parse_i64(lines[0].trim(), 10, mut at) catch { _ => return .None }
+    if code < -2_147_483_648 || code > 2_147_483_647 { return .None }
+    .Some((code.to_i32(), lines[1].trim().clone()))
+}
+
+/// How much of `pending` to report now. Holding back an unfinished line keeps escape sequences
+/// and characters whole across reports; a prompt or progress line is sent once output pauses.
+fn reportable(pending: [u8], paused: bool) -> u64 {
+    if paused { return pending.len() }
+    let i = pending.len()
+    while i > 0 {
+        if pending[i - 1] == 10 { return i }
+        i -= 1
+    }
+    if pending.len() >= REPORT_BYTES { pending.len() } else { 0 }
+}
+
+fn report_output(reports: std.sync.Channel<ShellReport>, bytes: [u8]) {
+    if bytes.len() == 0 { return }
+    let data = std.text.from_utf8_lossy(bytes)
+    let _ = reports.send(ShellReport { event: .Output { terminal_id: TERMINAL_ID, created_at: "", data } })
+}
+
+fn run_shell_command(
+    setup: ShellSetup,
+    request: ShellCommand,
+    reports: std.sync.Channel<ShellReport>,
+    stop: std.sync.Atomic<u64>,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let command = std.sys.command(setup.exe)
+    command.raw_win_args = .Some("/d /v:on /s /c \">nul chcp 65001& cmd /d /v:off /s /c \"!$LINE_VARIABLE!\"\"")
+    let env = setup.env.clone()
+    env.push("$LINE_VARIABLE=${shell_script(request.line, setup.state_path)}")
+    command.env = .Some(env)
+    command.cwd = request.cwd.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        e => {
+            let message = "could not start in ${request.cwd}: ${e.kind.message()}"
+            let _ = reports.send(ShellReport { event: .Error { terminal_id: TERMINAL_ID, created_at: "", message } })
+            return
+        }
+    }
+    let pending = std.bytes.Bytes.new()
+    let reported_at = std.sys.Clock.now()
+    let ended = false
+    while !ended && stop.load(.Acquire) < request.id {
+        let paused = false
+        try {
+            if child.read_stdout_within(mut pending, REPORT_EVERY_NS)? == 0 { ended = true }
+        } catch {
+            e => {
+                if e.kind != .TimedOut {
+                    // The read failed or the task was cancelled.
+                    break
+                }
+                paused = true
+            }
+        }
+        let now = std.sys.Clock.now()
+        if !paused && !ended && pending.len() < REPORT_BYTES && now - reported_at < REPORT_EVERY_NS { continue }
+        let bytes: Vec<u8> = pending.view_of().to_vec()
+        let count = reportable(bytes, paused || ended)
+        report_output(reports, bytes[0..count])
+        pending.consume(count)
+        reported_at = now
+    }
+
+    let code: Option<i32> = .None
+    let cwd: Option<str> = .None
+    if ended {
+        code = try {
+            match std.sys.IoChild.close_exit(move child)? {
+                .Code { code } => .Some(code.to_i32())
+                _ => .None
+            }
+        } catch { _ => .None }
+        // Missing when the line itself ended the shell, as `exit 3` does.
+        let state = std.sys.Fs.read_text(setup.state_path) catch { _ => "" }
+        if parse_shell_state(state) is .Some(found) {
+            code = .Some(found.0)
+            cwd = .Some(found.1.clone())
+        }
+    } else {
+        // Ends the whole process tree.
+        std.sys.IoChild.abort(move child)
+        report_output(reports, pending.view_of())
+        report_output(reports, "^C\n")
+    }
+    let event = input.TerminalEvent.Exited { terminal_id: TERMINAL_ID, created_at: "", exit_code: code, exit_signal: .None }
+    let _ = reports.send(ShellReport { event, cwd })
+}

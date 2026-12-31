@@ -38,6 +38,15 @@ blood check
 blood test <package>
 ```
 
+## Terminal drawer
+
+Ctrl+J opens a drawer that runs one command line at a time in `cmd.exe` (Windows only), starting in
+the thread's project directory. `cd` lasts between commands; `set` does not. Up, Down, PageUp,
+PageDown, Home and End scroll. Ctrl+C stops the running command and its child processes.
+
+It is not a full terminal: interactive programs (editors, REPLs, password prompts, pagers) are not
+supported. They get no input.
+
 ## Not done yet
 
 - Approval prompts

@@ -194,6 +194,7 @@ pub fn handle_paste(mut app: AppState, text: str) {
 }
 
 fn handle_ctrl_c(mut app: AppState) {
+    if app.stop_terminal_command() { return }
     if app.quit_armed {
         app.should_quit = true
         return
@@ -318,11 +319,20 @@ fn handle_composer(mut app: AppState, key: Key) needs { std.sys.Clock } {
     }
 }
 
+const TERMINAL_PAGE: u64 = 5
+
 fn handle_terminal(mut app: AppState, key: Key) {
     match key.code {
-        .Enter => { app.status = .Some("$$ ${std.mem.take(mut app.terminal_input)}") }
+        .Enter => app.submit_terminal()
         .Backspace => { app.terminal_input = without_last_char(app.terminal_input) }
         .Char(c) => push_scalar(mut app.terminal_input, c)
+        // Rendering clamps the scroll to the output.
+        .Up => { app.terminal.scroll += 1 }
+        .Down => { app.terminal.scroll = sub_sat(app.terminal.scroll, 1) }
+        .PageUp => { app.terminal.scroll += TERMINAL_PAGE }
+        .PageDown => { app.terminal.scroll = sub_sat(app.terminal.scroll, TERMINAL_PAGE) }
+        .Home => { app.terminal.scroll = input.TUI_TERMINAL_MAX_OUTPUT_CHARS }
+        .End => { app.terminal.scroll = 0 }
         _ => ()
     }
 }

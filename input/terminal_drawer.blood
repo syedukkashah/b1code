@@ -68,6 +68,17 @@ fn skip_range(bytes: [u8], from: u64, low: u8, high: u8) -> u64 {
     j
 }
 
+/// The end of an escape string whose text starts at `from`. Without a terminator only the two
+/// introducing bytes are dropped, so a stray introducer cannot hide the rest of the output.
+fn string_end(bytes: [u8], from: u64) -> u64 {
+    for j in from..bytes.len() {
+        if bytes[j] == 0x07 { return j + 1 }
+        if bytes[j] == 0x1b { return if j + 1 < bytes.len() && bytes[j + 1] == 0x5c { j + 2 } else { j } }
+        if bytes[j] == 0x0a { break }
+    }
+    from
+}
+
 /// Strip ANSI escape sequences. Every byte of a sequence is ASCII, so scanning bytes is safe.
 pub fn strip_terminal_ansi_sequences(value: str) -> str {
     let bytes: [u8] = value
@@ -81,7 +92,14 @@ pub fn strip_terminal_ansi_sequences(value: str) -> str {
             continue
         }
         let c = bytes[i + 1]
-        let end = if (c >= 0x40 && c <= 0x5a) || (c >= 0x5c && c <= 0x5f) {
+        let end = if c == 0x50 || c == 0x58 || (c >= 0x5d && c <= 0x5f) {
+            // A string (OSC window titles and links, DCS, SOS, PM, APC): ESC ] text BEL-or-ST.
+            string_end(bytes, i + 2)
+        } else if c >= 0x20 && c <= 0x2f {
+            // ESC intermediates final, such as the character set choice ESC ( B.
+            let j = skip_range(bytes, i + 1, 0x20, 0x2f)
+            if j < n && bytes[j] >= 0x30 && bytes[j] <= 0x7e { j + 1 } else { j }
+        } else if (c >= 0x40 && c <= 0x5a) || (c >= 0x5c && c <= 0x5f) {
             // Two-char escapes: ESC followed by @-Z or \-_.
             i + 2
         } else if c == 0x5b {

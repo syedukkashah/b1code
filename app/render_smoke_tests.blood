@@ -86,7 +86,7 @@ test "renders overlays and terminal drawer" {
 
         app.overlay = .None
         app.run_command("terminal.toggle")
-        assert render(mut app, 120, 40).contains("b1code terminal drawer")
+        assert render(mut app, 120, 40).contains("Interactive programs are not supported")
     }
 }
 

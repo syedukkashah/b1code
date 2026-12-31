@@ -1,0 +1,112 @@
+namespace app
+
+fn drawer_app() -> AppState needs { std.sys.Clock } {
+    let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), "C:\\work")
+    app.run_command("terminal.toggle")
+    app
+}
+
+fn enter_line(mut app: AppState, line: str) needs { std.sys.Clock } {
+    type_text(mut app, line)
+    press(mut app, .Enter)
+}
+
+fn output_report(data: str) -> ShellReport {
+    ShellReport { event: .Output { terminal_id: TERMINAL_ID, created_at: "", data: data.clone() } }
+}
+
+fn exit_report(code: Option<i32>, move cwd: Option<str>) -> ShellReport {
+    ShellReport { event: .Exited { terminal_id: TERMINAL_ID, created_at: "", exit_code: code, exit_signal: .None }, cwd }
+}
+
+test "enter queues one command in the project directory and cd lasts" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        enter_line(mut app, "cd sub")
+        let .Some(first) = std.mem.take(mut app.terminal.queued) else { assert false; return }
+        assert first.line == "cd sub"
+        assert first.cwd == "C:\\work"
+
+        // A second line waits in the input while the first runs.
+        enter_line(mut app, "dir")
+        assert app.terminal.queued.is_none()
+        assert app.terminal_input == "dir"
+
+        app.apply_terminal_report(exit_report(.Some(0), .Some("C:\\work\\sub")))
+        press(mut app, .Enter)
+        let .Some(second) = std.mem.take(mut app.terminal.queued) else { assert false; return }
+        assert second.cwd == "C:\\work\\sub"
+        assert second.id > first.id
+    }
+}
+
+test "ctrl+c stops the running command and otherwise arms quit" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        enter_line(mut app, "ping localhost")
+        press_ctrl(mut app, 'c')
+        press_ctrl(mut app, 'c')
+        assert app.terminal.stop_id == 1
+        assert !app.should_quit && !app.quit_armed
+
+        app.apply_terminal_report(exit_report(.None, .None))
+        assert app.terminal.running.is_none()
+        press_ctrl(mut app, 'c')
+        assert app.quit_armed
+    }
+}
+
+test "a failed start returns to the project directory" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        app.sync_terminal_dir()
+        app.terminal.cwd = "C:\\gone"
+        app.apply_terminal_report(ShellReport {
+            event: .Error { terminal_id: TERMINAL_ID, created_at: "", message: "could not start" },
+        })
+        assert app.terminal.cwd == "C:\\work"
+        assert app.terminal.running.is_none()
+    }
+}
+
+test "output rows keep spacing, wrap, scroll and clamp" {
+    assert hard_wrap("a  b", 10) == ["a  b"]
+    assert hard_wrap("abcdef", 4) == ["abcd", "ef"]
+    assert hard_wrap("", 4) == [""]
+    assert visible_line("10%\r50%\r") == "50%"
+    let (newest, none) = output_rows("1\n\n3\n4\n", 10, 2, 0)
+    assert newest == ["3", "4"]
+    assert none == 0
+    let (oldest, top) = output_rows("1\n\n3\n4\n", 10, 2, 99)
+    assert oldest == ["1", ""]
+    assert top == 2
+}
+
+test "output is reported in whole lines until it pauses" {
+    let bytes: [u8] = "one\ntw"
+    assert reportable(bytes, false) == 4
+    assert reportable(bytes, true) == 6
+}
+
+test "shell state survives open quotes and bad files" {
+    assert shell_script("echo \"a", "C:\\s.txt") == "echo \"a"
+    // The suffix must not run once per iteration.
+    assert shell_script("for %i in (1 2) do @echo %i", "s").starts_with("(for %i in (1 2) do @echo %i) & ")
+    assert shell_script("echo :)", "s").starts_with("echo :) & ")
+    assert parse_shell_state("3\r\nC:\\a b\r\n") == Option.Some((3i32, "C:\\a b"))
+    assert parse_shell_state("").is_none()
+}
+
+test "the drawer renders output and its limits" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        assert render(mut app, 120, 40).contains("Interactive programs are not supported")
+        enter_line(mut app, "echo hi")
+        app.apply_terminal_report(output_report("hi\n"))
+        assert render(mut app, 120, 40).contains("Ctrl+C stops")
+        app.apply_terminal_report(exit_report(.Some(3), .None))
+        let frame = render(mut app, 120, 40)
+        assert frame.contains("C:\\work> echo hi")
+        assert frame.contains("Exited 3")
+    }
+}

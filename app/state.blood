@@ -76,6 +76,7 @@ pub struct AppState {
 
     pub terminal_open: bool,
     pub terminal_input: str,
+    pub terminal: TerminalDrawer,
 
     pub status: Option<str>,
     pub timeline_scroll: u64,
@@ -119,6 +120,7 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         draft_interaction: .Default,
         terminal_open: false,
         terminal_input: "",
+        terminal: TerminalDrawer {},
         status: .None,
         timeline_scroll: 0,
         viewport_columns: 120,
