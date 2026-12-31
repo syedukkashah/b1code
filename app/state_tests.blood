@@ -151,3 +151,26 @@ test "thread navigation wraps" {
         assert app.selected_thread == first
     }
 }
+
+test "a follow-up continues the session until a resume fails" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "one"
+        app.submit_composer()
+        app.apply_provider_event(.SessionReady { session_id: .Some("s1") })
+        app.apply_provider_event(.Completed)
+        app.composer = "two"
+        app.submit_composer()
+        let .Some(second) = app.take_pending() else { assert false; return }
+        assert second.request.resume_id() == Option.Some("s1")
+
+        // What the backend sends when the CLI no longer knows the session.
+        app.apply_provider_event(.SessionReady { session_id: .Some("") })
+        app.apply_provider_event(.Failed("gone"))
+        assert !app.is_streaming()
+        app.composer = "three"
+        app.submit_composer()
+        let .Some(third) = app.take_pending() else { assert false; return }
+        assert third.request.resume_id().is_none()
+    }
+}

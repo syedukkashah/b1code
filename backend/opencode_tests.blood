@@ -33,3 +33,13 @@ test "opencode command line" {
     assert command.cwd == "C:\\work dir"
     assert command.args == ["run", "--format", "json", "say \"hi\""]
 }
+
+test "opencode reports its session once and resumes it" {
+    let events = run_opencode([
+        r#"{"type":"step_start","sessionID":"ses_1","part":{}}"#,
+        r#"{"type":"text","sessionID":"ses_1","part":{"text":"Hi"}}"#,
+    ])
+    assert events == [ProviderEvent.SessionReady { session_id: .Some("ses_1") }, ProviderEvent.AssistantDelta("Hi")]
+    assert opencode_command(resuming(.FullAccess, "ses_1")).args
+        == ["run", "--format", "json", "--session", "ses_1", "say \"hi\""]
+}

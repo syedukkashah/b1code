@@ -35,9 +35,15 @@ fn sample_request(runtime_mode: provider.RuntimeMode) -> TurnRequest {
     }
 }
 
+fn resuming(runtime_mode: provider.RuntimeMode, id: str) -> TurnRequest {
+    let request = sample_request(runtime_mode)
+    request.resume = .Some(id.clone())
+    request
+}
+
 /// What the scripted child does.
 @derive(Copy)
-enum Script { Noisy, SilentOk, SilentFail, SilentFailBlank, NoStart }
+enum Script { Noisy, SilentOk, SilentFail, SilentFailBlank, NoStart, FailAfterReady }
 
 /// A child process that only exists on paper: `codex` and `claude` are installed,
 /// `opencode` is not. The VM engine refuses layers that hold non-Copy state, so
@@ -56,6 +62,10 @@ layer ScriptedProcess(script: Script): AgentProcess {
             .SilentOk => .Exited { success: true, stderr: "warning" }
             .SilentFail => .Exited { success: false, stderr: "first\n  last  \n\n" }
             .SilentFailBlank => .Exited { success: false, stderr: " \n" }
+            .FailAfterReady => {
+                on_line(r#"{"type":"thread.started","thread_id":"t"}"#)
+                .Exited { success: false, stderr: "offline" }
+            }
             .NoStart => .StartFailed { reason: "program not found: codex" }
         }
     }
@@ -137,4 +147,35 @@ test "line buffer joins chunks, splits characters safely and drops line endings"
     assert buffer.push(bytes.view_of()[2..bytes.len()]) == ["hé", ""]
     assert buffer.finish() == Option.Some("last")
     assert buffer.finish() == .None
+}
+
+fn stream_resumed(script: Script) -> Vec<ProviderEvent> {
+    let events: Vec<ProviderEvent> = []
+    provide { ScriptedProcess(script), ScriptedFallback, DenyApprovals } {
+        ProviderAdapter.Codex { available: true }.run(resuming(.FullAccess, "t")) { event => events.push(event.clone()) }
+    }
+    events
+}
+
+test "a failed resume reports an error and drops the session id" {
+    assert stream_resumed(.SilentFail) == [
+        ProviderEvent.SessionReady { session_id: .Some("") },
+        ProviderEvent.Failed("could not continue the session, the next prompt starts a new one: last"),
+    ]
+    // The session exists, or the CLI never ran: keep the id.
+    assert stream_resumed(.FailAfterReady)
+        == [ProviderEvent.SessionReady { session_id: .Some("t") }, ProviderEvent.Failed("offline")]
+    assert stream_resumed(.NoStart)
+        == [ProviderEvent.Failed("failed to start provider: program not found: codex")]
+}
+
+test "only plain session ids are resumed" {
+    for id in ["0199a213-81c0-7800-8aa1-bbab2a035a53", "ses_4aBz09"] {
+        assert resuming(.FullAccess, id).resume_id() == Option.Some(id.clone())
+    }
+    for id in ["", "-", "--last", "-c", "a b", "a\nb", "a\"b", "../a", "a=b", "é", "a[", "a@", "a`", "a{", "a;"] {
+        assert resuming(.FullAccess, id).resume_id().is_none()
+    }
+    assert resuming(.FullAccess, "a".repeat(128)).resume_id().is_some()
+    assert resuming(.FullAccess, "a".repeat(129)).resume_id().is_none()
 }

@@ -54,3 +54,15 @@ test "codex command line follows the runtime mode" {
         "exec", "--json", "--skip-git-repo-check", "-m", "the-model", "-s", "read-only", "say \"hi\"",
     ]
 }
+
+test "codex resumes a session with the same model and runtime" {
+    assert codex_command(resuming(.FullAccess, "abc-1")).args == [
+        "exec", "resume", "--json", "--skip-git-repo-check", "-m", "the-model",
+        "--dangerously-bypass-approvals-and-sandbox", "abc-1", "say \"hi\"",
+    ]
+    assert codex_command(resuming(.ApprovalRequired, "abc-1")).args == [
+        "exec", "resume", "--json", "--skip-git-repo-check", "-m", "the-model",
+        "-c", "sandbox_mode=read-only", "abc-1", "say \"hi\"",
+    ]
+    assert codex_command(resuming(.FullAccess, "--last")).args == codex_command(sample_request(.FullAccess)).args
+}

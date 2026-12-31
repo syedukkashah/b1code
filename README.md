@@ -29,6 +29,7 @@ can run commands and change files without asking. Set `B1CODE_MOCK=1` to stay of
 |---|---|
 | `B1CODE_MOCK=1` | Use the offline mock instead of real CLIs |
 | `B1CODE_HEADLESS=1` | Print one turn without the UI |
+| `B1CODE_FOLLOW_UP=…` | Headless: send this second prompt in the same thread |
 | `B1CODE_DUMP=1` | Print one frame using the mock |
 
 ## Test
@@ -41,7 +42,6 @@ blood test <package>
 ## Not done yet
 
 - Approval prompts
-- Resuming a provider session between prompts
 - Saving threads to disk
 - Real `codex`, `claude` and `opencode` turns have not been tested
 - Over SSH, without kitty keyboard protocol support, chords can lose modifiers: Shift+Enter and

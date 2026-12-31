@@ -16,15 +16,20 @@ pub fn opencode_adapter() -> ProviderAdapter needs { AgentProcess } {
 /// mode are not passed on.
 pub fn opencode_command(request: TurnRequest) -> std.sys.Command {
     let command = std.sys.command(OPENCODE_BIN)
-    command.args = ["run", "--format", "json", request.prompt.clone()]
+    command.args = ["run", "--format", "json"]
+    if request.resume_id() is .Some(id) {
+        command.args.push("--session")
+        command.args.push(id.clone())
+    }
+    command.args.push(request.prompt.clone())
     command.cwd = request.cwd.clone()
     command
 }
 
 /// Per-turn parser state for the OpenCode stream.
-pub struct OpenCodeState { priv last_text: str }
+pub struct OpenCodeState { priv last_text: str, priv ready: bool }
 
-pub fn OpenCodeState.new() -> OpenCodeState { OpenCodeState { last_text: "" } }
+pub fn OpenCodeState.new() -> OpenCodeState { OpenCodeState { last_text: "", ready: false } }
 
 fn non_empty(move text: Option<str>) -> Option<str> {
     if text is .Some(t) { if t.len() == 0 { return .None } }
@@ -48,6 +53,12 @@ fn extract_text(value: std.json.Value) -> Option<str> {
 /// Handle one OpenCode JSON event. Returns whether it was a terminal event.
 fn opencode_handle_event(value: std.json.Value, mut out: Vec<ProviderEvent>, mut state: OpenCodeState) -> bool {
     let event_type = (str_field(value, "type") ?? "").lower()
+
+    // There is no start event: every event carries the session id instead.
+    if !state.ready && non_empty(str_field(value, "sessionID")) is .Some(id) {
+        out.push(.SessionReady { session_id: .Some(id.clone()) })
+        state.ready = true
+    }
 
     if event_type.contains("error") {
         out.push(.Failed(extract_text(value) ?? "OpenCode error"))

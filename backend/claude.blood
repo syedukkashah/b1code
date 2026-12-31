@@ -30,6 +30,10 @@ pub fn claude_command(request: TurnRequest) -> std.sys.Command {
         "--permission-mode",
         permission_mode,
     ]
+    if request.resume_id() is .Some(id) {
+        command.args.push("--resume")
+        command.args.push(id.clone())
+    }
     command.cwd = request.cwd.clone()
     command
 }
@@ -67,7 +71,7 @@ fn claude_handle_event(value: std.json.Value, mut out: Vec<ProviderEvent>, mut s
         "result" => {
             let is_error: bool = if value.get_view("is_error") is .Some(flag) { flag.as_bool() ?? false } else { false }
             if is_error {
-                out.push(.Failed(str_field(value, "result") ?? str_field(value, "error") ?? "Claude turn failed"))
+                out.push(.Failed(str_field(value, "result") ?? str_field(value, "error") ?? first_error(value) ?? "Claude turn failed"))
             } else {
                 let result = str_field(value, "result") ?? ""
                 if !state.text_emitted && result.len() > 0 { out.push(.AssistantDelta(result)) }
@@ -77,6 +81,13 @@ fn claude_handle_event(value: std.json.Value, mut out: Vec<ProviderEvent>, mut s
         }
         _ => false
     }
+}
+
+/// A turn that never started, such as a failed `--resume`, reports only an `errors` list.
+fn first_error(value: std.json.Value) -> Option<str> {
+    let .Some(errors) = value.get_view("errors") else { return .None }
+    if !errors.is_array() { return .None }
+    if errors.at_view(0) is .Some(error) { error.as_str() } else { .None }
 }
 
 fn claude_handle_delta(event: std.json.Value, mut out: Vec<ProviderEvent>, mut state: ClaudeState) {

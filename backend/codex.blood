@@ -10,17 +10,22 @@ pub fn codex_adapter() -> ProviderAdapter needs { AgentProcess } {
     .Codex { available: AgentProcess.detect(CODEX_BIN) }
 }
 
-/// The command line for one Codex turn.
+/// The command line for one Codex turn. `exec resume` has no `-s`, so a resumed turn sets
+/// the sandbox through the config key behind it.
 pub fn codex_command(request: TurnRequest) -> std.sys.Command {
     let command = std.sys.command(CODEX_BIN)
-    command.args = ["exec", "--json", "--skip-git-repo-check", "-m", request.model.clone()]
+    let resume = request.resume_id()
+    command.args = if resume.is_some() { ["exec", "resume"] } else { ["exec"] }
+    let shared: Vec<str> = ["--json", "--skip-git-repo-check", "-m", request.model.clone()]
+    for arg in shared { command.args.push(arg.clone()) }
     match request.runtime_mode {
         .FullAccess => command.args.push("--dangerously-bypass-approvals-and-sandbox")
         .ApprovalRequired => {
-            command.args.push("-s")
-            command.args.push("read-only")
+            command.args.push(if resume.is_some() { "-c" } else { "-s" })
+            command.args.push(if resume.is_some() { "sandbox_mode=read-only" } else { "read-only" })
         }
     }
+    if resume is .Some(id) { command.args.push(id.clone()) }
     command.args.push(request.prompt.clone())
     command.cwd = request.cwd.clone()
     command

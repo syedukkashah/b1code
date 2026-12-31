@@ -55,3 +55,16 @@ test "claude command line follows the runtime mode" {
     let limited = claude_command(sample_request(.ApprovalRequired))
     assert limited.args[9] == "default"
 }
+
+test "claude resumes a session with the same flags" {
+    let expected = claude_command(sample_request(.ApprovalRequired)).args
+    assert claude_command(resuming(.ApprovalRequired, "--help")).args == expected
+    expected.push("--resume")
+    expected.push("abc-1")
+    assert claude_command(resuming(.ApprovalRequired, "abc-1")).args == expected
+}
+
+test "claude reports why a resume failed" {
+    assert run_claude([r#"{"type":"result","is_error":true,"session_id":"x","errors":["No conversation found"]}"#])
+        == [ProviderEvent.Failed("No conversation found")]
+}
