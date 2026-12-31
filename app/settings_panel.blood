@@ -1,0 +1,359 @@
+// The provider settings panel: `/settings`, or "Provider settings" in the command palette.
+// After the provider section of t1code's settings view (`ui.tsx`), as a list driven by keys.
+// Changes apply from the next turn on and are saved at once (see settings_file.blood).
+namespace app
+
+/// The panel's selection, and what the event loop has to do for it.
+pub struct SettingsPanel {
+    /// Index into `backend.configurable_providers()`.
+    provider: u64 = 0,
+    row: u64 = 0,
+    /// The model whose options are shown.
+    model: u64 = 0,
+    /// The text being typed into the selected row.
+    editing: Option<str> = .None,
+    error: Option<str> = .None,
+    /// The CLIs and logins must be looked up again.
+    recheck: bool = false,
+    store: Option<SettingsStore> = .None,
+}
+
+/// One line of the panel that can be selected.
+@derive(Copy, Eq, Show)
+enum SettingsRow { Enabled, Binary, Home, Custom(u64), AddModel, Model, Option(u64) }
+
+pub fn AppState.open_settings(mut app: AppState) {
+    let kind = app.draft_provider
+    app.settings.provider = backend.configurable_providers().find_index({ k => k == kind }) ?? 0
+    app.settings.editing = .None
+    app.focus_settings_provider()
+    let slug = app.draft_model.clone()
+    app.settings.model = app.entry(app.settings_kind()).models.find_index({ m => m.slug == slug }) ?? 0
+    app.overlay = .Settings
+}
+
+/// Go to the first row of the provider just chosen.
+fn AppState.focus_settings_provider(mut app: AppState) {
+    app.settings.row = 0
+    app.settings.model = 0
+    app.settings.error = .None
+}
+
+fn AppState.settings_kind(app: AppState) -> provider.ProviderKind {
+    backend.configurable_providers()[app.settings.provider]
+}
+
+/// The model whose options are shown.
+fn AppState.settings_model(app: AppState) -> provider.ProviderModel {
+    let models = app.entry(app.settings_kind()).models
+    models[std.num.min(app.settings.model, models.len() - 1)].clone()
+}
+
+fn AppState.settings_options(app: AppState) -> Vec<backend.OptionDescriptor> {
+    let kind = app.settings_kind()
+    let efforts = app.settings_model().efforts
+    if efforts.is_empty() {
+        // A custom model is not in the account's list: offer every level that list knows.
+        for model in app.entry(kind).models {
+            for level in model.efforts {
+                if !efforts.contains(level) { efforts.push(level.clone()) }
+            }
+        }
+    }
+    backend.option_descriptors(kind, efforts)
+}
+
+fn AppState.settings_rows(app: AppState) -> Vec<SettingsRow> {
+    let kind = app.settings_kind()
+    let rows: Vec<SettingsRow> = [.Enabled, .Binary]
+    if backend.home_variable(kind).is_some() { rows.push(.Home) }
+    if backend.takes_model(kind) {
+        for i in 0..app.registry.settings.get(kind).custom_models.len() { rows.push(.Custom(i)) }
+        rows.push(.AddModel)
+        rows.push(.Model)
+        for i in 0..app.settings_options().len() { rows.push(.Option(i)) }
+    }
+    rows
+}
+
+fn AppState.enabled(app: AppState, kind: provider.ProviderKind) -> bool { app.registry.settings.get(kind).enabled }
+
+fn AppState.set_login(mut app: AppState, kind: provider.ProviderKind, status: backend.LoginStatus) {
+    app.logins.retain({ entry => entry.0 != kind })
+    app.logins.push((kind, status.clone()))
+}
+
+/// Replace a provider's settings and bring the draft in line with them.
+fn AppState.configure(mut app: AppState, kind: provider.ProviderKind, next: backend.CliConfig) {
+    let old = app.registry.settings.get(kind)
+    app.registry.settings.set(kind, next)
+    let moved = old.binary_path != next.binary_path || old.home_dir != next.home_dir
+    if moved {
+        // Another CLI or account: what was detected no longer holds.
+        if kind == .Codex { app.codex_models = [] }
+        app.set_login(kind, .Unknown)
+    }
+    if moved || old.enabled != next.enabled { app.settings.recheck = true }
+    if app.draft_provider != kind { return }
+    if !next.enabled {
+        app.select_provider(app.catalog()[0].kind)
+    } else {
+        let slug = app.draft_model.clone()
+        let removed = old.custom_models.contains(slug) && !next.custom_models.contains(slug)
+        if removed && app.entry(kind).models.find_index({ m => m.slug == slug }).is_none() { app.select_provider(kind) }
+    }
+}
+
+/// A key press while the panel is open.
+fn handle_settings(mut app: AppState, key: Key) {
+    if app.settings.editing.is_some() {
+        handle_settings_edit(mut app, key)
+        return
+    }
+    app.settings.error = .None
+    let rows = app.settings_rows()
+    app.settings.row = std.num.min(app.settings.row, rows.len() - 1)
+    let row = rows[app.settings.row]
+    let kinds = backend.configurable_providers().len()
+    match key.code {
+        .Esc => { app.overlay = .None }
+        .Tab => {
+            app.settings.provider = (app.settings.provider + 1) % kinds
+            app.focus_settings_provider()
+        }
+        .BackTab => {
+            app.settings.provider = (app.settings.provider + kinds - 1) % kinds
+            app.focus_settings_provider()
+        }
+        .Up => { app.settings.row = sub_sat(app.settings.row, 1) }
+        .Down => { app.settings.row = std.num.min(app.settings.row + 1, rows.len() - 1) }
+        .Left => app.step_setting(row, false)
+        .Right => app.step_setting(row, true)
+        .Enter => app.activate_setting(row)
+        .Char(c) => { if c == ' ' && !key.ctrl { app.activate_setting(row) } }
+        .Delete | .Backspace => app.clear_setting(row)
+        _ => ()
+    }
+}
+
+fn AppState.activate_setting(mut app: AppState, row: SettingsRow) {
+    let config = app.registry.settings.get(app.settings_kind())
+    match row {
+        .Enabled | .Model | .Option(_) => app.step_setting(row, true)
+        .Binary => { app.settings.editing = .Some(config.binary_path.clone()) }
+        .Home => { app.settings.editing = .Some(config.home_dir.clone()) }
+        .AddModel => { app.settings.editing = .Some("") }
+        .Custom(_) => { app.settings.error = .Some("Delete removes this model") }
+    }
+}
+
+/// Step a row's value. Options cycle through the CLI's default and each choice.
+fn AppState.step_setting(mut app: AppState, row: SettingsRow, forward: bool) {
+    let kind = app.settings_kind()
+    let config = app.registry.settings.get(kind)
+    match row {
+        .Enabled => {
+            config.enabled = !config.enabled
+            app.configure(kind, config)
+        }
+        .Model => { app.settings.model = cycle(app.settings.model, app.entry(kind).models.len(), forward) }
+        .Option(i) => {
+            let d = app.settings_options()[i].clone()
+            let model = app.settings_model().slug
+            // Position 0 is the default. So is a stored value that is no longer offered.
+            let at: u64 = 0
+            if config.option(model, d.id) is .Some(value) {
+                if d.choices.find_index({ c => c == value }) is .Some(found) { at = found + 1 }
+            }
+            let next = cycle(at, d.choices.len() + 1, forward)
+            config.set_option(model, d.id, if next == 0 { .None } else { .Some(d.choices[next - 1].clone()) })
+            app.configure(kind, config)
+        }
+        .Binary | .Home | .Custom(_) | .AddModel => ()
+    }
+}
+
+fn cycle(at: u64, count: u64, forward: bool) -> u64 {
+    if count == 0 { return 0 }
+    let current = std.num.min(at, count - 1)
+    if forward { (current + 1) % count } else { (current + count - 1) % count }
+}
+
+/// Put a row back to its default, or remove a custom model with its options.
+fn AppState.clear_setting(mut app: AppState, row: SettingsRow) {
+    let kind = app.settings_kind()
+    let config = app.registry.settings.get(kind)
+    match row {
+        .Binary => { config.binary_path = "" }
+        .Home => { config.home_dir = "" }
+        .Custom(i) => {
+            let id = config.custom_models[i].clone()
+            config.custom_models.retain({ m => m != id })
+            config.model_options.retain({ o => o.model != id })
+        }
+        .Option(i) => {
+            let id = app.settings_options()[i].id.clone()
+            config.set_option(app.settings_model().slug, id, .None)
+        }
+        .Enabled | .AddModel | .Model => return
+    }
+    app.configure(kind, config)
+}
+
+fn handle_settings_edit(mut app: AppState, key: Key) {
+    let text = app.settings.editing.clone() ?? ""
+    match key.code {
+        .Esc => {
+            app.settings.editing = .None
+            app.settings.error = .None
+        }
+        .Enter => app.commit_setting(text)
+        .Backspace => { app.settings.editing = .Some(without_last_char(text)) }
+        .Char(c) => {
+            // AltGr characters arrive with Ctrl and Alt both set.
+            if key.ctrl && !key.alt { return }
+            push_scalar(mut text, c)
+            app.settings.editing = .Some(text)
+        }
+        _ => ()
+    }
+}
+
+/// Text pasted while the panel is open; it only goes into a row being edited.
+fn AppState.paste_setting(mut app: AppState, text: str) {
+    if app.settings.editing.clone() is .Some(typed) { app.settings.editing = .Some("$typed$text") }
+}
+
+/// Take the typed text into the selected row, or say why not and keep editing.
+fn AppState.commit_setting(mut app: AppState, typed: str) {
+    let kind = app.settings_kind()
+    let config = app.registry.settings.get(kind)
+    let row = app.settings_rows()[app.settings.row]
+    // Windows' "Copy as path" puts quotes around a path.
+    let text = typed.trim()
+    if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") { text = text[1..text.len() - 1].clone() }
+    let error: Option<str> = .None
+    match row {
+        .Binary => {
+            if text.is_empty() || backend.is_binary_path(text) { config.binary_path = text } else {
+                error = .Some("Use a full path, or a program name to find on PATH")
+            }
+        }
+        .Home => {
+            if text.is_empty() || backend.is_home_dir(text) { config.home_dir = text } else {
+                error = .Some("Use a full path")
+            }
+        }
+        .AddModel => {
+            if text.is_empty() {
+                app.settings.editing = .None
+                return
+            }
+            if !backend.is_custom_model_id(text) {
+                error = .Some("Not a model id")
+            } else if app.entry(kind).models.find_index({ m => m.slug == text }).is_some() {
+                error = .Some("$text is already in the list")
+            } else {
+                config.custom_models.push(text)
+                // Stay on "Add model", which moves down one row.
+                app.settings.row += 1
+            }
+        }
+        .Enabled | .Custom(_) | .Model | .Option(_) => ()
+    }
+    app.settings.error = error.clone()
+    if error.is_some() { return }
+    app.settings.editing = .None
+    app.configure(kind, config)
+}
+
+// --- Drawing ---
+
+const SETTINGS_LABEL_COLUMNS: u64 = 20
+
+fn draw_settings(app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
+    let palette = app.palette
+    let width = std.num.min(76, screen_width)
+    let inner = sub_sat(width, 2)
+    let rows = app.settings_rows()
+    let height = std.num.min(rows.len() + 7, screen_height)
+
+    let tabs: Vec<Span> = []
+    for kind in backend.configurable_providers() {
+        let text = " ${provider_icon(kind)} ${kind.display_name()} "
+        tabs.push(if kind == app.settings_kind() {
+            Span { text, fg: palette.selected_text, bg: palette.selection, bold: true }
+        } else {
+            span(text, palette.muted)
+        })
+    }
+
+    // The list scrolls to keep the selected row in view.
+    let room = sub_sat(height, 7)
+    let skip = sub_sat(app.settings.row + 1, room)
+    let list: Vec<Line> = []
+    for i in 0..rows.len() {
+        if i >= skip && list.len() < room { list.push(app.setting_line(rows[i], i == app.settings.row, inner)) }
+    }
+
+    let lines: Vec<Line> = [Line { spans: tabs }, blank_line()]
+    for line in list { lines.push(line.clone()) }
+    lines.push(blank_line())
+    lines.push(if app.settings.error is .Some(message) {
+        line_of(span(" $message", palette.warning))
+    } else {
+        line_of(span(" ${app.settings_note()}", palette.subtle))
+    })
+    lines.push(line_of(span(if app.settings.editing.is_some() {
+        " Enter save · Esc cancel"
+    } else {
+        " ↑/↓ row · ←/→ change · Enter edit · Del clear · Tab provider · Esc close"
+    }, palette.muted)))
+
+    let popup = boxed(.Some(span(" Provider Settings ", palette.accent)), lines, width, height, palette.accent, palette.popup)
+    let (x, y) = popup_origin(width, height, screen_width, screen_height)
+    draw_popup(mut v, "settings", popup, x, y, width)
+}
+
+/// The provider's detected state.
+fn AppState.settings_note(app: AppState) -> str {
+    let kind = app.settings_kind()
+    if !app.registry.settings.get(kind).enabled { return "${kind.display_name()} is disabled" }
+    app.login(kind).describe(kind)
+}
+
+fn AppState.setting_line(app: AppState, row: SettingsRow, selected: bool, width: u64) -> Line {
+    let palette = app.palette
+    let kind = app.settings_kind()
+    let config = app.registry.settings.get(kind)
+    let (label, value) = match row {
+        .Enabled => ("Enabled", if config.enabled { "on" } else { "off" })
+        .Binary => ("CLI path", if config.binary_path.is_empty() { "${backend.default_binary(kind)} (from PATH)" } else { config.binary_path.clone() })
+        .Home => ("Config folder", if config.home_dir.is_empty() { "default" } else { config.home_dir.clone() })
+        .Custom(i) => ("Custom model", config.custom_models[i].clone())
+        .AddModel => ("Add model", "type a model id")
+        .Model => ("Options for", "‹ ${app.settings_model().name} ›")
+        .Option(i) => {
+            let d = app.settings_options()[i].clone()
+            ("  ${d.label}", config.option(app.settings_model().slug, d.id) ?? "default")
+        }
+    }
+    let room = sub_sat(width, SETTINGS_LABEL_COLUMNS + 2)
+    let name = take_cells(label, SETTINGS_LABEL_COLUMNS)
+    let head = "${if selected { "❯ " } else { "  " }}$name${std.text.repeat(" ", sub_sat(SETTINGS_LABEL_COLUMNS, cells(name)))}"
+    let shown = take_cells(plain(value), room)
+    if selected && app.settings.editing is .Some(typed) {
+        // Keep the end of the text, where the caret is, in view.
+        shown = plain(typed)
+        while cells(shown) + 1 > room && !shown.is_empty() {
+            shown = shown[std.text.decode_char(shown, 0).len..shown.len()].clone()
+        }
+        shown.push(CARET)
+    }
+    Line {
+        spans: [
+            Span { text: head, fg: if selected { palette.accent } else { palette.muted }, bold: selected },
+            span(shown, if selected { palette.text } else { palette.muted }),
+        ],
+    }
+}

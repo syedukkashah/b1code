@@ -1,0 +1,241 @@
+namespace app
+
+// Messages as t1code's server sent them, shortened.
+const SNAPSHOT_ANSWER: str = r#"{"id":"1","result":{"snapshotSequence":28,"projects":[{"id":"p1","title":"server","workspaceRoot":"D:\\srv","defaultModel":"gpt-5-codex","scripts":[],"createdAt":"2026-12-31T17:09:45.344Z","updatedAt":"2026-12-31T17:09:45.344Z","deletedAt":null},{"id":"p0","title":"gone","workspaceRoot":"D:\\gone","createdAt":"2026-12-31T17:09:45.344Z","updatedAt":"2026-12-31T17:09:45.344Z","deletedAt":"2026-12-31T17:09:46.344Z"}],"threads":[{"id":"t0","projectId":"p1","title":"Older","model":"claude-opus-4","runtimeMode":"full-access","interactionMode":"plan","branch":null,"latestTurn":null,"createdAt":"2026-12-31T17:09:45.490Z","updatedAt":"2026-12-31T17:09:45.490Z","archivedAt":null,"deletedAt":null,"messages":[],"proposedPlans":[],"activities":[],"checkpoints":[],"session":null},{"id":"t1","projectId":"p1","title":"Probe","model":"gpt-5.4","runtimeMode":"approval-required","interactionMode":"default","branch":null,"worktreePath":null,"latestTurn":{"turnId":"turn-1","state":"running","requestedAt":"2026-12-31T17:12:10.231Z","startedAt":"2026-12-31T17:12:10.231Z","completedAt":null,"assistantMessageId":null},"createdAt":"2026-12-31T17:12:10.220Z","updatedAt":"2026-12-31T17:12:10.400Z","archivedAt":null,"deletedAt":null,"messages":[{"id":"m1","role":"user","text":"please approve","attachments":[{"type":"image","id":"i1","name":"shot.png","mimeType":"image/png","sizeBytes":3}],"turnId":null,"streaming":false,"createdAt":"2026-12-31T17:12:10.231Z","updatedAt":"2026-12-31T17:12:10.231Z"}],"proposedPlans":[],"activities":[{"id":"a1","tone":"approval","kind":"approval.requested","summary":"Command approval requested","payload":{"requestId":"r1","requestKind":"command","requestType":"command_execution_approval","detail":"echo mock"},"turnId":"turn-1","createdAt":"2026-12-31T17:12:10.399Z"}],"checkpoints":[],"session":{"threadId":"t1","status":"running","providerName":"codex","runtimeMode":"approval-required","activeTurnId":"turn-1","lastError":null,"updatedAt":"2026-12-31T17:12:10.400Z"}}],"updatedAt":"2026-12-31T17:12:10.400Z"}}"#
+
+fn message_push(sequence: u64, text: str, streaming: bool) -> str {
+    "{\"type\":\"push\",\"sequence\":3,\"channel\":\"orchestration.domainEvent\",\"data\":{\"sequence\":$sequence,\"type\":\"thread.message-sent\",\"payload\":{\"threadId\":\"t1\",\"messageId\":\"m2\",\"role\":\"assistant\",\"text\":${std.json.encode(text)},\"turnId\":\"turn-1\",\"streaming\":$streaming,\"createdAt\":\"2026-12-31T17:12:11.000Z\",\"updatedAt\":\"2026-12-31T17:12:11.000Z\"}}}"
+}
+
+fn a_server() -> SavedServer { SavedServer { url: "ws://127.0.0.1:3773", token: "s3cret&x" } }
+
+fn feed(mut app: AppState, move news: RemoteNews) needs { std.sys.Clock } {
+    app.apply_remote_report(RemoteReport { session: app.remote.session, news })
+}
+
+fn feed_snapshot(mut app: AppState, text: str, done: Vec<u64>) needs { std.sys.Clock } {
+    let snapshot = read_snapshot(text) catch { _ => RemoteSnapshot { model: orchestration.ReadModel {}, approvals: [] } }
+    assert !snapshot.model.projects.is_empty()
+    feed(mut app, .Snapshot { snapshot, done: done.clone() })
+}
+
+/// An app that shows the server of `SNAPSHOT_ANSWER`.
+fn connected() -> AppState needs { std.sys.Clock } {
+    let app = demo()
+    app.connect_server(a_server())
+    feed(mut app, .Online)
+    feed_snapshot(mut app, SNAPSHOT_ANSWER, [])
+    app
+}
+
+test "a snapshot becomes projects, threads and open questions" {
+    let snapshot = read_snapshot(SNAPSHOT_ANSWER)?
+    assert snapshot.model.projects.len() == 1
+    assert snapshot.model.projects[0].workspace_root == "D:\\srv"
+    let older = snapshot.model.threads[0]
+    assert older.provider == .ClaudeAgent
+    assert older.interaction_mode == .Plan
+    assert !older.is_running()
+    let thread = snapshot.model.threads[1]
+    assert thread.provider == .Codex
+    assert thread.runtime_mode == .ApprovalRequired
+    assert thread.is_running()
+    assert thread.messages[0].text == "please approve\n[image: shot.png]"
+    assert thread.created_at == 1798737130220
+    assert snapshot.approvals.len() == 1
+    assert snapshot.approvals[0].summary.contains("echo mock")
+}
+
+test "an answered or forgotten question is not open" {
+    let resolved = SNAPSHOT_ANSWER.replace("\"checkpoints\":[],\"session\":{", "\"x\":0,\"session\":{")
+        .replace("\"createdAt\":\"2026-12-31T17:12:10.399Z\"}]", "\"createdAt\":\"2026-12-31T17:12:10.399Z\"},{\"id\":\"a2\",\"kind\":\"KIND\",\"payload\":{\"requestId\":\"r1\",\"detail\":\"Unknown pending approval request: r1\"}}]")
+    assert read_snapshot(resolved.replace("KIND", "approval.resolved"))?.approvals.is_empty()
+    assert read_snapshot(resolved.replace("KIND", "provider.approval.respond.failed"))?.approvals.is_empty()
+    assert read_snapshot(resolved.replace("KIND", "other"))?.approvals.len() == 1
+}
+
+test "commands are written as the server's schemas want them" {
+    let turn = wire_command(.ThreadTurnStart {
+        thread_id: "t1", message_id: "m9", text: "say \"hi\"\n", provider: .ClaudeAgent, model: "claude-opus-4",
+        runtime_mode: .ApprovalRequired, interaction_mode: .Default,
+    }, "c1", 1798737130231) ?? ""
+    assert turn == r#"{"commandId":"c1","type":"thread.turn.start","threadId":"t1","message":{"messageId":"m9","role":"user","text":"say \"hi\"\n","attachments":[]},"provider":"claudeAgent","model":"claude-opus-4","assistantDeliveryMode":"streaming","runtimeMode":"approval-required","interactionMode":"default","createdAt":"2026-12-31T17:12:10.231Z"}"#
+    assert wire_command(.ProjectArchive { project_id: "p1" }, "c2", 0).is_none()
+    let answer = wire_approval(RemoteApproval { thread_id: "t1", request_id: "r1", summary: "" }, false, "c3", 0)
+    assert answer.contains("\"decision\":\"decline\"")
+}
+
+test "server errors lose their class name and stack trace" {
+    assert read_error("OrchestrationCommandInvariantError: Thread 'x' does not exist.\n    at f (a.ts:1)") == "Thread 'x' does not exist."
+    assert read_error("") == "the server reported an error"
+}
+
+test "traffic: one command at a time, and a failure drops the rest of its batch" {
+    let reports = std.sync.Channel.new<RemoteReport>(0)
+    let t = Traffic {}
+    t.batches.push(LinkBatch { id: 7, commands: ["{\"a\":1}", "{\"a\":2}"] })
+    t.batches.push(LinkBatch { id: 8, commands: ["{\"a\":3}"] })
+    assert (t.next_request(1_000_000_000) ?? "").contains("{\"a\":1}")
+    assert (t.next_request(1_000_000_000) ?? "").contains("getSnapshot")
+    assert t.next_request(1_000_000_000).is_none()
+    assert t.receive("{\"id\":\"1\",\"error\":{\"message\":\"no\"}}", 1_000_000_000, 1, reports).is_none()
+    // The second command of batch 7 is never sent.
+    assert (t.next_request(1_000_000_001) ?? "").contains("{\"a\":3}")
+    let failed = false
+    if reports.try_recv() is .Ok(report) && report.news is .BatchFailed { batch, reason } { failed = batch == 7 && reason == "no" }
+    assert failed
+    std.sync.Channel.release(move reports)
+}
+
+test "traffic: text that a snapshot may lack is added after it, once" {
+    let reports = std.sync.Channel.new<RemoteReport>(0)
+    let t = Traffic {}
+    assert t.next_request(1_000_000_000).is_some()
+    assert t.receive(message_push(28, "old", true), 1_000_000_000, 1, reports).is_none()
+    assert t.receive(message_push(29, "new", true), 1_000_000_000, 1, reports).is_none()
+    assert t.receive(SNAPSHOT_ANSWER, 1_000_000_000, 1, reports).is_none()
+    let seen = ""
+    while reports.try_recv() is .Ok(report) {
+        match report.news {
+            .Snapshot { .. } => seen.push("snapshot ")
+            .Message { message, .. } => seen.push(message.text)
+            _ => seen.push("other")
+        }
+    }
+    assert seen == "snapshot new"
+    assert t.receive("not json", 1_000_000_000, 1, reports).is_some()
+    std.sync.Channel.release(move reports)
+}
+
+test "connecting shows the server and disconnecting brings local mode back unchanged" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        let before = app.engine.model().to_owned()
+        let thread = app.selected_thread.clone()
+        app.connect_server(a_server())
+        assert app.engine.model().projects.is_empty()
+        assert app.store.is_none()
+        feed(mut app, .Online)
+        feed_snapshot(mut app, SNAPSHOT_ANSWER, [])
+        // The thread used last is selected, with its modes.
+        assert app.selected_thread == Option.Some("t1".clone())
+        assert app.draft_runtime == .ApprovalRequired
+        assert app.is_streaming()
+        app.disconnect_server()
+        assert app.engine.model() == before
+        assert app.selected_thread == thread
+        assert !app.is_streaming()
+        assert app.approval.is_none()
+        // Late news of the old connection changes nothing.
+        feed(mut app, .Waiting { reason: "x" })
+        assert app.status == Option.Some("Local mode".clone())
+    }
+}
+
+test "streamed text grows the message and the final event keeps it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        let texts: Vec<(str, bool)> = [("Hel", true), ("lo", true), ("", false)]
+        for part in texts {
+            let push: MessagePush = std.json.decode(message_push(30, part.0, part.1))?
+            feed(mut app, .Message { thread_id: "t1", message: read_message(push.data.payload) })
+        }
+        let messages = app.engine.model().threads[1].messages
+        assert messages.len() == 2
+        assert messages[1].text == "Hello"
+        assert !messages[1].streaming
+    }
+}
+
+test "a prompt sets the thread's runtime mode before it starts the turn" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        app.selected_thread = .Some("t0")
+        app.draft_runtime = .ApprovalRequired
+        app.composer = "go"
+        app.submit_composer()
+        let queued = app.remote.link.queued
+        let mode = queued.find_index({ c => c.contains("thread.runtime-mode.set") && c.contains("approval-required") }) ?? 99
+        assert mode < queued.len() - 1
+        assert queued[queued.len() - 1].contains("thread.turn.start")
+        assert app.pending_turn.is_none()
+        assert app.composer.is_empty()
+        assert app.is_streaming()
+        // The server refuses it: the text comes back.
+        let jobs = std.sync.Channel.new<RemoteJob>(0)
+        app.send_remote_requests(jobs)
+        std.sync.Channel.release(move jobs)
+        let batch = app.remote.link.sent[0].id
+        feed(mut app, .BatchFailed { batch, reason: "no" })
+        assert app.composer == "go"
+    }
+}
+
+test "a new thread stays selected until the server's state has it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        app.run_command("chat.new")
+        let created = app.selected_thread.clone()
+        assert created != Option.Some("t1".clone())
+        let jobs = std.sync.Channel.new<RemoteJob>(0)
+        app.send_remote_requests(jobs)
+        std.sync.Channel.release(move jobs)
+        feed_snapshot(mut app, SNAPSHOT_ANSWER, [])
+        assert app.selected_thread == created
+        let batch = app.remote.link.sent[0].id
+        feed_snapshot(mut app, SNAPSHOT_ANSWER, [batch])
+        assert app.selected_thread == Option.Some("t1".clone())
+    }
+}
+
+test "a question opens, is answered once and closes when the server settles it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        assert app.approval.is_some()
+        app.approval = .None
+        app.approval_answer = .Some(ApprovalAnswer { id: "r1", allow: true })
+        app.answer_remote_approval()
+        assert app.remote.link.queued[0].contains("\"decision\":\"accept\"")
+        feed_snapshot(mut app, SNAPSHOT_ANSWER, [])
+        assert app.approval.is_none()
+        // The answer did not get through: ask again.
+        feed(mut app, .BatchFailed { batch: 0, reason: "lost" })
+        assert app.approval.is_some()
+        feed_snapshot(mut app, SNAPSHOT_ANSWER.replace("approval.requested", "other"), [])
+        assert app.approval.is_none()
+    }
+}
+
+test "without a connection nothing is sent and the prompt stays" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        feed(mut app, .Waiting { reason: "the server cannot be reached" })
+        assert app.approval.is_none()
+        app.selected_thread = .Some("t0")
+        app.composer = "go"
+        app.submit_composer()
+        assert app.composer == "go"
+        assert app.remote.link.queued.is_empty()
+    }
+}
+
+test "Escape and /stop interrupt the server's turn" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        app.approval = .None
+        app.focus = .Composer
+        handle_key(mut app, Key { code: .Esc })
+        assert app.remote.link.queued[0].contains("thread.turn.interrupt")
+    }
+}
+
+test "a finished slash command of a server runs on the first Enter" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        app.approval = .None
+        app.focus = .Composer
+        app.composer = "/disconnect"
+        handle_key(mut app, Key { code: .Enter })
+        assert !app.remote.is_on()
+    }
+}

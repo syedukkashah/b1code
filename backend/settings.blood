@@ -1,0 +1,433 @@
+// Provider settings: which CLIs may run, where they live, which extra models to offer and the
+// options passed for each model. After t1code `providerSettings.ts` and `providerOptionSelections.ts`.
+//
+// t1code can also run several instances of one provider. b1code has one per provider: threads,
+// sessions, logins and the event log all identify a provider by its `ProviderKind` alone.
+//
+// Only options the CLIs document are offered (checked with `--help` of Claude Code 2.1.358 and
+// codex-cli 0.180.0). OpenCode turns pass no model, so it has no model settings.
+namespace backend
+
+const SETTINGS_VERSION: u64 = 1
+
+/// The options chosen for one model.
+@derive(Eq, Show)
+pub struct ModelOptions { pub model: str, pub selections: Vec<provider.ProviderOptionSelection> }
+
+/// One provider's settings. An empty path means the CLI's own default.
+@derive(Eq, Show)
+pub struct CliConfig {
+    pub enabled: bool,
+    pub binary_path: str,
+    pub home_dir: str,
+    pub custom_models: Vec<str>,
+    pub model_options: Vec<ModelOptions>,
+}
+
+pub fn CliConfig.default() -> CliConfig {
+    CliConfig { enabled: true, binary_path: "", home_dir: "", custom_models: [], model_options: [] }
+}
+
+/// The chosen value of an option, or `.None` for the CLI's default.
+pub fn CliConfig.option(c: CliConfig, model: str, id: str) -> Option<str> {
+    for entry in c.model_options {
+        if entry.model != model { continue }
+        for s in entry.selections {
+            if s.id == id && s.value is .Str(value) { return .Some(value.clone()) }
+        }
+    }
+    .None
+}
+
+/// Choose an option's value; `.None` goes back to the CLI's default.
+pub fn CliConfig.set_option(mut c: CliConfig, model: str, id: str, value: Option<str>) {
+    let selections: Vec<provider.ProviderOptionSelection> = []
+    let others: Vec<ModelOptions> = []
+    for entry in c.model_options {
+        if entry.model != model {
+            others.push(entry.clone())
+            continue
+        }
+        for s in entry.selections {
+            if s.id != id { selections.push(s.clone()) }
+        }
+    }
+    if value is .Some(chosen) {
+        selections.push(provider.ProviderOptionSelection { id: id.clone(), value: .Str(chosen.clone()) })
+    }
+    if !selections.is_empty() { others.push(ModelOptions { model: model.clone(), selections }) }
+    c.model_options = others
+}
+
+/// The settings of every provider that has a CLI.
+@derive(Eq, Show)
+pub struct CliSettings { priv codex: CliConfig, priv claude: CliConfig, priv opencode: CliConfig }
+
+pub fn CliSettings.default() -> CliSettings {
+    CliSettings { codex: CliConfig.default(), claude: CliConfig.default(), opencode: CliConfig.default() }
+}
+
+/// The providers with settings. Cursor has no CLI.
+pub fn configurable_providers() -> Vec<provider.ProviderKind> { [.Codex, .ClaudeAgent, .OpenCode] }
+
+pub fn CliSettings.get(s: CliSettings, kind: provider.ProviderKind) -> CliConfig {
+    match kind {
+        .Codex => s.codex.clone()
+        .ClaudeAgent => s.claude.clone()
+        .OpenCode => s.opencode.clone()
+        .Cursor => CliConfig.default()
+    }
+}
+
+pub fn CliSettings.set(mut s: CliSettings, kind: provider.ProviderKind, config: CliConfig) {
+    match kind {
+        .Codex => { s.codex = config.clone() }
+        .ClaudeAgent => { s.claude = config.clone() }
+        .OpenCode => { s.opencode = config.clone() }
+        .Cursor => ()
+    }
+}
+
+// --- What each CLI supports ---
+
+/// The program run when no path is set.
+pub fn default_binary(kind: provider.ProviderKind) -> str {
+    match kind {
+        .Codex => CODEX_BIN.clone()
+        .ClaudeAgent => CLAUDE_BIN.clone()
+        .OpenCode => OPENCODE_BIN.clone()
+        .Cursor => ""
+    }
+}
+
+/// The environment variable that moves a CLI's config folder.
+pub fn home_variable(kind: provider.ProviderKind) -> Option<str> {
+    match kind {
+        .Codex => .Some("CODEX_HOME")
+        .ClaudeAgent => .Some("CLAUDE_CONFIG_DIR")
+        .OpenCode | .Cursor => .None
+    }
+}
+
+/// Whether turns of this provider pass a model, so that custom models mean something.
+pub fn takes_model(kind: provider.ProviderKind) -> bool { kind == .Codex || kind == .ClaudeAgent }
+
+/// A per-model option and its values.
+@derive(Eq, Show)
+pub struct OptionDescriptor { pub id: str, pub label: str, pub flag: str, pub choices: Vec<str> }
+
+/// The options of a provider's models. `efforts` are the levels the account reports for a Codex
+/// model; Codex documents no fixed list, so without them only the three common ones are offered.
+pub fn option_descriptors(kind: provider.ProviderKind, efforts: Vec<str>) -> Vec<OptionDescriptor> {
+    match kind {
+        .ClaudeAgent => [OptionDescriptor {
+            id: "effort", label: "Effort", flag: "--effort", choices: ["low", "medium", "high", "xhigh", "max"],
+        }]
+        .Codex => [
+            OptionDescriptor {
+                id: "effort", label: "Reasoning effort", flag: "--effort",
+                choices: if efforts.is_empty() { ["low", "medium", "high"] } else { efforts.clone() },
+            },
+            OptionDescriptor {
+                id: "summary", label: "Reasoning summary", flag: "--reasoning-summary",
+                choices: ["auto", "concise", "detailed", "none"],
+            },
+            OptionDescriptor { id: "verbosity", label: "Verbosity", flag: "--verbosity", choices: ["low", "medium", "high"] },
+        ]
+        .OpenCode | .Cursor => []
+    }
+}
+
+/// Whether a stored option may be passed to the CLI. A Codex effort is any plain word.
+fn option_allowed(kind: provider.ProviderKind, id: str, value: str) -> bool {
+    for d in option_descriptors(kind, []) {
+        if d.id == id { return d.choices.contains(value) || (kind == .Codex && id == "effort" && is_model_id(value)) }
+    }
+    false
+}
+
+// --- Checking input ---
+
+/// A model id typed by the user, such as `claude-opus-5-6[1m]` or `openai/gpt-oss-120b`. It becomes
+/// a command-line argument, so it cannot start like a flag or hold spaces.
+pub fn is_custom_model_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    let first = true
+    for c: u32 in id.chars() {
+        let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        let mark = c == '-' || c == '.' || c == '_' || c == ':' || c == '/' || c == '@' || c == '[' || c == ']'
+        if !word && (first || !mark) { return false }
+        first = false
+    }
+    true
+}
+
+fn has_control(text: str) -> bool {
+    for c: u32 in text.chars() {
+        if c < 32 || c == 127 { return true }
+    }
+    false
+}
+
+fn is_absolute_path(path: str) -> bool { std.path.OsPath.from_str(path).is_absolute() }
+
+/// A program: a full path, or a bare name to look up on `PATH`. A relative path would depend on
+/// the project a turn runs in.
+pub fn is_binary_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("-") || has_control(path) { return false }
+    is_absolute_path(path) || !(path.contains("/") || path.contains("\\") || path.contains(":"))
+}
+
+pub fn is_home_dir(path: str) -> bool { !has_control(path) && is_absolute_path(path) }
+
+// --- The settings file ---
+
+/// The settings as the text of `settings.json`.
+pub fn CliSettings.encode(s: CliSettings) -> str {
+    let providers: Vec<str> = []
+    for kind in configurable_providers() {
+        let c = s.get(kind)
+        let models = std.text.join(c.custom_models.map { m => json_str(m) }, ",")
+        let options: Vec<str> = []
+        for entry in c.model_options {
+            let values: Vec<str> = []
+            for sel in entry.selections {
+                if sel.value is .Str(value) { values.push("${json_str(sel.id)}:${json_str(value)}") }
+            }
+            options.push("${json_str(entry.model)}:{${std.text.join(values, ",")}}")
+        }
+        providers.push("${json_str(kind.id())}:{\"enabled\":${c.enabled},\"binaryPath\":${json_str(c.binary_path)},\"homePath\":${json_str(c.home_dir)},\"customModels\":[$models],\"modelOptions\":{${std.text.join(options, ",")}}}")
+    }
+    let text = "{\"version\":$SETTINGS_VERSION,\"providers\":{${std.text.join(providers, ",")}}}"
+    std.json.format_pretty(text) catch { _ => text }
+}
+
+/// Settings read from a file. Not `intact` means that some of the file was not understood and
+/// would be lost by writing the settings back.
+pub struct DecodedSettings { pub settings: CliSettings, pub intact: bool }
+
+/// Read the text of `settings.json`. Whatever cannot be used keeps its default.
+pub fn decode_settings(text: str) -> DecodedSettings {
+    let settings = CliSettings.default()
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(root) = parsed else { return DecodedSettings { settings, intact: false } }
+    let version: Option<u64> = if root.get_view("version") is .Some(v) { v.as_u64() } else { .None }
+    let .Some(providers) = root.get_view("providers") else { return DecodedSettings { settings, intact: false } }
+    let intact = version == .Some(SETTINGS_VERSION) && root.len() == 2 && providers.is_object()
+    let known: u64 = 0
+    for kind in configurable_providers() {
+        if providers.get_view(kind.id()) is .Some(value) {
+            known += 1
+            let config = CliConfig.default()
+            if !decode_config(kind, value, mut config) { intact = false }
+            settings.set(kind, config)
+        }
+    }
+    DecodedSettings { settings, intact: intact && known == providers.len() }
+}
+
+/// Fill `c` from one provider's object. Returns whether all of it was understood.
+fn decode_config(kind: provider.ProviderKind, value: std.json.Value, mut c: CliConfig) -> bool {
+    let .Object { keys, values } = value else { return false }
+    let intact = true
+    for m in 0..value.len() {
+        let field = std.buf.get(values, m)
+        let used = match std.buf.get(keys, m) {
+            "enabled" => match field.as_bool() {
+                .Some(on) => {
+                    c.enabled = on
+                    true
+                }
+                .None => false
+            }
+            "binaryPath" => decode_path(field, mut c.binary_path) { p => is_binary_path(p) }
+            "homePath" => decode_path(field, mut c.home_dir) { p => is_home_dir(p) }
+            "customModels" => decode_models(field, mut c.custom_models)
+            "modelOptions" => decode_options(kind, field, mut c)
+            _ => false
+        }
+        if !used { intact = false }
+    }
+    intact
+}
+
+fn decode_path(value: std.json.Value, mut into: str, valid: |str| -> bool) -> bool {
+    let .Some(path) = value.as_str() else { return false }
+    if !path.is_empty() && !valid(path) { return false }
+    into = path
+    true
+}
+
+fn decode_models(value: std.json.Value, mut models: Vec<str>) -> bool {
+    if !value.is_array() { return false }
+    let intact = true
+    let i: u64 = 0
+    while value.at_view(i) is .Some(item) {
+        i += 1
+        let id = item.as_str() ?? ""
+        if is_custom_model_id(id) && !models.contains(id) { models.push(id) } else { intact = false }
+    }
+    intact
+}
+
+fn decode_options(kind: provider.ProviderKind, value: std.json.Value, mut c: CliConfig) -> bool {
+    let .Object { keys, values } = value else { return false }
+    let intact = true
+    for m in 0..value.len() {
+        let model = std.buf.get(keys, m)
+        let chosen_options = std.buf.get(values, m)
+        let .Object { keys: ids, values: choices } = chosen_options else {
+            intact = false
+            continue
+        }
+        for o in 0..chosen_options.len() {
+            let id = std.buf.get(ids, o)
+            let chosen = std.buf.get(choices, o).as_str() ?? ""
+            if is_custom_model_id(model) && option_allowed(kind, id, chosen) {
+                c.set_option(model, id, .Some(chosen))
+            } else {
+                intact = false
+            }
+        }
+    }
+    intact
+}
+
+// --- Applying settings to a CLI run ---
+
+/// How to start a provider's CLI for one run.
+@derive(Eq, Show)
+pub struct CliSetup {
+    pub binary: str,
+    /// The whole environment as `KEY=VALUE`, or `.None` to inherit this process's.
+    pub env: Option<Vec<str>>,
+    pub options: Vec<provider.ProviderOptionSelection>,
+}
+
+/// The chosen value of an option for this run.
+fn CliSetup.option(s: CliSetup, id: str) -> Option<str> {
+    for o in s.options {
+        if o.id == id && o.value is .Str(value) { return .Some(value.clone()) }
+    }
+    .None
+}
+
+/// `command` with the configured program and environment.
+fn CliSetup.launch(s: CliSetup, move command: std.sys.Command) -> std.sys.Command {
+    command.program = s.binary.clone()
+    command.env = s.env.clone()
+    command
+}
+
+/// `command` as the request's settings want it: program and environment, and for a one-shot
+/// command also the model options as flags. They go before all other arguments (after `exec` or
+/// `exec resume` for Codex), so they cannot end up behind the prompt or a list of files.
+fn configured(move command: std.sys.Command, request: TurnRequest, kind: provider.ProviderKind) -> std.sys.Command {
+    let .Some(setup) = request.setup else { return command }
+    let at: u64 = 0
+    if kind == .Codex { at = if command.args.len() > 1 && command.args[1] == "resume" { 2 } else { 1 } }
+    let args: Vec<str> = []
+    for i in 0..command.args.len() {
+        if i == at { push_flags(setup, kind, mut args) }
+        args.push(command.args[i].clone())
+    }
+    command.args = args
+    setup.launch(command)
+}
+
+fn push_flags(setup: CliSetup, kind: provider.ProviderKind, mut args: Vec<str>) {
+    for d in option_descriptors(kind, []) {
+        if setup.option(d.id) is .Some(value) {
+            args.push(d.flag.clone())
+            args.push(value.clone())
+        }
+    }
+}
+
+/// `codex app-server` takes no option flags: the program and environment only.
+fn configured_server(move command: std.sys.Command, request: TurnRequest) -> std.sys.Command {
+    if request.setup is .Some(setup) { setup.launch(command) } else { command }
+}
+
+/// The options that `turn/start` takes, as JSON members with a leading comma.
+fn codex_turn_options(request: TurnRequest) -> str {
+    let out = ""
+    let .Some(setup) = request.setup else { return out }
+    if setup.option("effort") is .Some(value) { out.push(",\"effort\":${json_str(value)}") }
+    if setup.option("summary") is .Some(value) { out.push(",\"summary\":${json_str(value)}") }
+    out
+}
+
+/// The option that only the thread's `config` takes, as a JSON member with a leading comma.
+fn codex_thread_options(request: TurnRequest) -> str {
+    let .Some(setup) = request.setup else { return "" }
+    if setup.option("verbosity") is .Some(value) { ",\"config\":{\"model_verbosity\":${json_str(value)}}" } else { "" }
+}
+
+/// `env` as `KEY=VALUE` entries with `name` set to `value`. Windows ignores case in names, and
+/// lists hidden entries without one.
+fn env_with(env: Vec<(str, str)>, name: str, value: str) -> Vec<str> {
+    let windows = std.os.target() is .Windows
+    let entries: Vec<str> = []
+    for entry in env {
+        let same = if windows { entry.0.lower() == name.lower() } else { entry.0 == name }
+        if !same && !entry.0.is_empty() && !entry.0.contains("=") { entries.push("${entry.0}=${entry.1}") }
+    }
+    entries.push("$name=$value")
+    entries
+}
+
+// --- The registry's side ---
+
+/// The registry for `settings`: real CLIs, looked up where the settings say. `env` is this
+/// process's environment, which a CLI with its own config folder gets with one variable changed.
+pub fn AdapterRegistry.configured(settings: CliSettings, env: Vec<(str, str)>) -> AdapterRegistry needs { AgentProcess } {
+    let r = AdapterRegistry { adapters: [], uses_clis: true, settings: settings.clone(), env: env.clone() }
+    for kind in configurable_providers() { r.set_available(kind, r.detect(kind)) }
+    r
+}
+
+/// Whether the provider is enabled and its CLI runs.
+fn AdapterRegistry.detect(r: AdapterRegistry, kind: provider.ProviderKind) -> bool needs { AgentProcess } {
+    r.settings.get(kind).enabled && AgentProcess.detect(r.setup(kind, "").binary)
+}
+
+/// Record whether a provider's CLI can be used.
+pub fn AdapterRegistry.set_available(mut r: AdapterRegistry, kind: provider.ProviderKind, available: bool) {
+    let adapters: Vec<ProviderAdapter> = []
+    for a in r.adapters {
+        if a.kind() != kind { adapters.push(a) }
+    }
+    if available {
+        match kind {
+            .Codex => adapters.push(.Codex { available })
+            .ClaudeAgent => adapters.push(.Claude { available })
+            .OpenCode => adapters.push(.OpenCode { available })
+            .Cursor => ()
+        }
+    }
+    r.adapters = adapters
+}
+
+/// How to start `kind`'s CLI for a turn with `model`.
+pub fn AdapterRegistry.setup(r: AdapterRegistry, kind: provider.ProviderKind, model: str) -> CliSetup {
+    let c = r.settings.get(kind)
+    let options: Vec<provider.ProviderOptionSelection> = []
+    for entry in c.model_options {
+        if entry.model == model { options = entry.selections.clone() }
+    }
+    let env: Option<Vec<str>> = .None
+    if !c.home_dir.is_empty() && home_variable(kind) is .Some(name) { env = .Some(env_with(r.env, name, c.home_dir)) }
+    CliSetup { binary: if c.binary_path.is_empty() { default_binary(kind) } else { c.binary_path.clone() }, env, options }
+}
+
+/// Look again for the CLIs and logins, after a change of settings.
+pub fn AdapterRegistry.recheck(mut r: AdapterRegistry, emit: |ProviderEvent| -> ()) needs { AgentProcess } {
+    if !r.uses_clis { return }
+    for kind in configurable_providers() {
+        let available = r.detect(kind)
+        r.set_available(kind, available)
+        emit(.CliDetected { kind, available })
+    }
+    r.detect_logins(emit)
+}

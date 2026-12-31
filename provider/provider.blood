@@ -68,7 +68,12 @@ pub fn InteractionMode.label(m: InteractionMode) -> str {
 
 /// A model exposed by a provider.
 @derive(Eq, Show)
-pub struct ProviderModel { pub slug: str, pub name: str }
+pub struct ProviderModel {
+    pub slug: str,
+    pub name: str,
+    /// The reasoning effort levels the account reports; empty when unknown.
+    pub efforts: Vec<str> = [],
+}
 
 /// A provider entry in the catalog.
 @derive(Show)

@@ -56,7 +56,17 @@ pub fn decide<I: IdSource>(
         }
         .ProjectDelete { project_id } => {
             require_project(model, project_id)?
+            require_no_running_turn(model, project_id)?
             [EventPayload.ProjectDeleted { project_id: project_id.clone() }]
+        }
+        .ProjectArchive { project_id } => {
+            require_project(model, project_id)?
+            require_no_running_turn(model, project_id)?
+            [EventPayload.ProjectArchived { project_id: project_id.clone() }]
+        }
+        .ProjectUnarchive { project_id } => {
+            require_project(model, project_id)?
+            [EventPayload.ProjectUnarchived { project_id: project_id.clone() }]
         }
 
         .ThreadCreate { thread_id, project_id, title, provider, model: model_slug, runtime_mode, interaction_mode } => {
@@ -75,11 +85,11 @@ pub fn decide<I: IdSource>(
             }]
         }
         .ThreadDelete { thread_id } => {
-            require_thread(model, thread_id)?
+            require_idle_thread(model, thread_id)?
             [EventPayload.ThreadDeleted { thread_id: thread_id.clone() }]
         }
         .ThreadArchive { thread_id } => {
-            require_thread(model, thread_id)?
+            require_idle_thread(model, thread_id)?
             [EventPayload.ThreadArchived { thread_id: thread_id.clone() }]
         }
         .ThreadUnarchive { thread_id } => {
@@ -106,12 +116,12 @@ pub fn decide<I: IdSource>(
             }]
         }
 
-        .ThreadTurnStart { thread_id, message_id, text, provider, model: model_slug, runtime_mode, .. } => {
+        .ThreadTurnStart { thread_id, message_id, text, provider, model: model_slug, runtime_mode, images, .. } => {
             let thread = require_thread(model, thread_id)?
             if thread.is_running() {
                 fail invariant("thread.turn.running", "thread already has a running turn")
             }
-            if is_blank(text) {
+            if is_blank(text) && images.is_empty() {
                 fail invariant("thread.turn.empty", "cannot start an empty turn")
             }
             let turn_id = ids.next("turn")
@@ -120,6 +130,7 @@ pub fn decide<I: IdSource>(
                     thread_id: thread_id.clone(),
                     message_id: message_id.clone(),
                     text: text.clone(),
+                    images: images.clone(),
                 },
                 EventPayload.ThreadTurnStartRequested {
                     thread_id: thread_id.clone(),
@@ -205,6 +216,20 @@ fn require_project(model: ReadModel, project_id: str) -> view Project fails { In
         fail invariant("project.missing", "project not found")
     }
     project
+}
+
+/// Deleting or archiving a thread would hide an agent that is still working on the user's files.
+fn require_idle_thread(model: ReadModel, thread_id: str) fails { InvariantError } {
+    let thread = require_thread(model, thread_id)?
+    if thread.is_running() { fail invariant("thread.turn.running", "wait for the running turn to finish first") }
+}
+
+fn require_no_running_turn(model: ReadModel, project_id: str) fails { InvariantError } {
+    for thread in model.threads {
+        if thread.project_id == project_id && thread.is_running() {
+            fail invariant("thread.turn.running", "wait for the running turn to finish first")
+        }
+    }
 }
 
 fn require_thread(model: ReadModel, thread_id: str) -> view Thread fails { InvariantError } {

@@ -1,0 +1,396 @@
+// Syntax highlighting of fenced code. One pass over the bytes finds keywords, strings, comments and
+// numbers; it does not parse. t1code used tree-sitter grammars (`codeBlockParsers.ts`), which have no
+// Blood counterpart. Text in a language that is not listed in `code_language` stays plain.
+namespace present
+
+@derive(Copy, Eq, Show)
+pub enum CodeKind { Plain, Keyword, Text, Comment, Number }
+
+/// A stretch of code in one color. It starts where the run before it ends.
+@derive(Copy, Eq, Show)
+pub struct CodeRun { pub end: u64, pub kind: CodeKind }
+
+@derive(Copy, Eq)
+enum CodeLanguage { Python, Script, Rust, Go, Json, Shell, Toml, Yaml, Blood }
+
+fn code_language(filetype: str) -> Option<CodeLanguage> {
+    match filetype {
+        "python" | "python3" | "py3" | "pyi" => .Some(.Python)
+        "javascript" | "javascriptreact" | "typescript" | "typescriptreact" | "node" | "mjs" | "cjs" | "mts" | "cts" => .Some(.Script)
+        "rust" => .Some(.Rust)
+        "go" | "golang" => .Some(.Go)
+        "json" | "jsonc" | "json5" | "jsonl" => .Some(.Json)
+        "sh" | "bash" | "zsh" | "ksh" | "shell" | "shellscript" => .Some(.Shell)
+        "toml" => .Some(.Toml)
+        "yaml" | "yml" => .Some(.Yaml)
+        "blood" => .Some(.Blood)
+        _ => .None
+    }
+}
+
+/// The color of a run.
+pub fn CodeKind.color(kind: CodeKind, palette: Palette) -> ui.tokens.PackedColor {
+    match kind {
+        .Plain => palette.text
+        .Keyword => palette.info
+        .Text => palette.success
+        .Comment => palette.subtle
+        .Number => palette.warning
+    }
+}
+
+/// Color `code`, whose language is a resolved filetype (`resolve_code_block_filetype`). The runs
+/// cover the whole text, break only between characters, and may span lines.
+pub fn highlight_code(code: str, filetype: Option<str>) -> Vec<CodeRun> {
+    let runs: Vec<CodeRun> = []
+    let language: Option<CodeLanguage> = if filetype is .Some(name) { code_language(name) } else { .None }
+    let .Some(lang) = language else {
+        push_run(mut runs, code.len(), .Plain)
+        return runs
+    }
+    let at: u64 = 0
+    while at < code.len() {
+        let (end, kind) = next_run(code, at, lang)
+        push_run(mut runs, end, kind)
+        at = end
+    }
+    runs
+}
+
+fn push_run(mut runs: Vec<CodeRun>, end: u64, kind: CodeKind) {
+    let count = runs.len()
+    if count > 0 && runs[count - 1].kind == kind {
+        runs[count - 1].end = end
+    } else if end > 0 {
+        runs.push(CodeRun { end, kind })
+    }
+}
+
+/// The token at `at`: where it ends and its color.
+fn next_run(code: str, at: u64, lang: CodeLanguage) -> (u64, CodeKind) {
+    let b = code.byte(at)
+    if comment_end(code, at, lang) is .Some(end) { return (end, .Comment) }
+    if string_end(code, at, lang) is .Some(end) { return (end, .Text) }
+    // `-5` in a config file.
+    let sign: u64 = if b == '-' && is_loose(lang) && is_digit(byte_at(code, at + 1)) { 1 } else { 0 }
+    if is_digit(byte_at(code, at + sign)) {
+        let end = number_end(code, at + sign)
+        return (end, if stands_alone(code, at, end, lang) { .Number } else { .Plain })
+    }
+    if !is_word_byte(b) { return (at + 1, .Plain) }
+
+    let end = at + 1
+    while end < code.len() && is_word_byte(code.byte(end)) { end += 1 }
+    // `r"..."`, `b'...'`, `f"..."` and the like.
+    if has_string_prefix(code[at..end], lang) {
+        if raw_string_end(code, at, end, lang) is .Some(close) { return (close, .Text) }
+    }
+    // `x.type` is a field, but `x.await` is not. The dot of a range, `..`, is no field access.
+    let field = at > 0 && code.byte(at - 1) == '.' && !(at > 1 && code.byte(at - 2) == '.') && code[at..end] != "await"
+    let keyword = !field && is_code_keyword(code[at..end], lang) && stands_alone(code, at, end, lang)
+    (end, if keyword { .Keyword } else { .Plain })
+}
+
+// --- Bytes ---
+
+/// The byte at `at`, or 0 past the end.
+fn byte_at(code: str, at: u64) -> u8 { if at < code.len() { code.byte(at) } else { 0 } }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Bytes of characters beyond ASCII count as letters, so no token ever ends inside one.
+fn is_word_byte(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128
+}
+
+fn is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Languages in which bare words hold characters such as `-` and `/`.
+fn is_loose(lang: CodeLanguage) -> bool { lang is .Shell | .Toml | .Yaml }
+
+/// Whether `at..end` is a word of its own, and not a piece of `no-cache` or `v1.2`.
+fn stands_alone(code: str, at: u64, end: u64, lang: CodeLanguage) -> bool {
+    if !is_loose(lang) { return true }
+    let before: u8 = if at == 0 { ' ' } else { code.byte(at - 1) }
+    let after: u8 = if end >= code.len() { ' ' } else { code.byte(end) }
+    let opens = is_space(before) || before == '(' || before == '[' || before == '{' || before == ','
+        || before == ';' || before == '=' || before == '|' || before == '&' || before == '`'
+    let closes = is_space(after) || after == ')' || after == ']' || after == '}' || after == ','
+        || after == ';' || after == '|' || after == '&' || after == '`'
+    opens && closes
+}
+
+fn line_end(code: str, from: u64) -> u64 {
+    let at = from
+    while at < code.len() && code.byte(at) != '\n' { at += 1 }
+    at
+}
+
+fn number_end(code: str, from: u64) -> u64 {
+    let at = from
+    let hex = code.byte(from) == '0' && (byte_at(code, from + 1) | 0x20) == 'x'
+    while at < code.len() {
+        let b = code.byte(at)
+        if is_word_byte(b) {
+            at += 1
+        } else if b == '.' && is_digit(byte_at(code, at + 1)) {
+            at += 1
+        } else if (b == '-' || b == '+') && !hex && at > from && (code.byte(at - 1) | 0x20) == 'e' && is_digit(byte_at(code, at + 1)) {
+            at += 1
+        } else {
+            break
+        }
+    }
+    at
+}
+
+// --- Comments ---
+
+fn comment_end(code: str, at: u64, lang: CodeLanguage) -> Option<u64> {
+    let b = code.byte(at)
+    match lang {
+        .Python | .Toml => if b == '#' { .Some(line_end(code, at)) } else { .None }
+        .Shell | .Yaml => {
+            // `a#b` and `$#` are no comments.
+            let starts = at == 0 || is_space(code.byte(at - 1)) || code.byte(at - 1) == ';'
+            if b == '#' && starts { .Some(line_end(code, at)) } else { .None }
+        }
+        .Script | .Rust | .Go | .Json | .Blood => {
+            if b != '/' { return .None }
+            let next = byte_at(code, at + 1)
+            if next == '/' { return .Some(line_end(code, at)) }
+            // Blood has line comments only.
+            if next != '*' || lang == .Blood { return .None }
+            .Some(block_comment_end(code, at + 2, lang == .Rust))
+        }
+    }
+}
+
+fn block_comment_end(code: str, from: u64, nested: bool) -> u64 {
+    let depth: u64 = 1
+    let at = from
+    while at + 1 < code.len() {
+        let b = code.byte(at)
+        let next = code.byte(at + 1)
+        if b == '*' && next == '/' {
+            depth -= 1
+            at += 2
+            if depth == 0 { return at }
+        } else if nested && b == '/' && next == '*' {
+            depth += 1
+            at += 2
+        } else {
+            at += 1
+        }
+    }
+    code.len()
+}
+
+// --- Strings ---
+
+/// Where the string that opens at `at` ends. One without a closing quote ends with its line, or
+/// with the text if it may span lines.
+fn string_end(code: str, at: u64, lang: CodeLanguage) -> Option<u64> {
+    let quote = code.byte(at)
+    if quote != '"' && quote != '\'' && quote != '`' { return .None }
+    let double = quote == '"'
+    match lang {
+        .Python | .Toml => {
+            if quote == '`' { return .None }
+            let escapes = double || lang == .Python
+            if byte_at(code, at + 1) == quote && byte_at(code, at + 2) == quote {
+                return .Some(triple_string_end(code, at + 3, quote, escapes))
+            }
+            .Some(quoted_end(code, at + 1, quote, escapes, false))
+        }
+        .Script => {
+            if quote == '`' { .Some(template_end(code, at + 1, quote, true)) } else { .Some(quoted_end(code, at + 1, quote, true, false)) }
+        }
+        .Json => if quote == '`' { .None } else { .Some(quoted_end(code, at + 1, quote, true, false)) }
+        .Rust => if double { .Some(quoted_end(code, at + 1, quote, true, true)) } else { char_end(code, at) }
+        .Go => {
+            if quote == '`' { return .Some(quoted_end(code, at + 1, quote, false, true)) }
+            if double { .Some(quoted_end(code, at + 1, quote, true, false)) } else { char_end(code, at) }
+        }
+        .Blood => if double { .Some(template_end(code, at + 1, quote, false)) } else { char_end(code, at) }
+        .Shell => {
+            if quote == '`' || (at > 0 && code.byte(at - 1) == '\\') { return .None }
+            let end = quoted_end(code, at + 1, quote, double, true)
+            // An apostrophe in a here-document must not color everything after it.
+            let closed = end > at + 1 && code.byte(end - 1) == quote
+            .Some(if closed { end } else { line_end(code, at) })
+        }
+        .Yaml => {
+            // The apostrophe of `don't` opens nothing.
+            if quote == '`' || (at > 0 && is_word_byte(code.byte(at - 1))) { return .None }
+            .Some(quoted_end(code, at + 1, quote, double, false))
+        }
+    }
+}
+
+/// The end of a string whose content starts at `from`.
+fn quoted_end(code: str, from: u64, quote: u8, escapes: bool, multiline: bool) -> u64 {
+    let at = from
+    while at < code.len() {
+        let b = code.byte(at)
+        if b == quote { return at + 1 }
+        if b == '\n' && !multiline { return at }
+        // An escaped line end continues the string.
+        at += if b == '\\' && escapes && at + 1 < code.len() { 2 } else { 1 }
+        // The escaped character may be longer than a byte.
+        while at < code.len() && is_continuation(code.byte(at)) { at += 1 }
+    }
+    at
+}
+
+fn is_continuation(b: u8) -> bool { b >= 128 && b < 192 }
+
+fn triple_string_end(code: str, from: u64, quote: u8, escapes: bool) -> u64 {
+    let at = from
+    while at < code.len() {
+        let b = code.byte(at)
+        if b == quote && byte_at(code, at + 1) == quote && byte_at(code, at + 2) == quote { return at + 3 }
+        // Not past the end, and never into the middle of a character: only ASCII is skipped blindly.
+        at += if b == '\\' && escapes && byte_at(code, at + 1) < 128 && at + 1 < code.len() { 2 } else { 1 }
+    }
+    at
+}
+
+/// The end of a string that can hold `${...}`, inside which quotes do not close it.
+fn template_end(code: str, from: u64, quote: u8, multiline: bool) -> u64 {
+    let at = from
+    let depth: u64 = 0
+    while at < code.len() {
+        let b = code.byte(at)
+        if b == '\n' && !multiline { return at }
+        if depth == 0 && b == quote { return at + 1 }
+        let next = byte_at(code, at + 1)
+        if depth == 0 && b == '\\' && next < 128 && at + 1 < code.len() {
+            at += 2
+            continue
+        }
+        // `$$` is an escaped dollar in Blood.
+        if depth == 0 && b == '$' && next == '$' && !multiline {
+            at += 2
+            continue
+        }
+        if depth == 0 && b == '$' && next == '{' {
+            depth = 1
+            at += 2
+            continue
+        }
+        if depth > 0 && b == '{' { depth += 1 }
+        if depth > 0 && b == '}' { depth -= 1 }
+        at += 1
+    }
+    at
+}
+
+/// A character literal, or `.None` for a Rust lifetime.
+fn char_end(code: str, at: u64) -> Option<u64> {
+    if code.byte(at) != '\'' { return .None }
+    if byte_at(code, at + 1) == '\\' {
+        let end = quoted_end(code, at + 1, '\'', true, false)
+        return if code.byte(end - 1) == '\'' { .Some(end) } else { .None }
+    }
+    let end = at + 2
+    while end < code.len() && is_continuation(code.byte(end)) { end += 1 }
+    if byte_at(code, at + 1) != '\'' && byte_at(code, end) == '\'' { .Some(end + 1) } else { .None }
+}
+
+fn has_string_prefix(word: view str, lang: CodeLanguage) -> bool {
+    if word.len() > 2 { return false }
+    match lang {
+        .Python => match word {
+            "r" | "R" | "b" | "B" | "f" | "F" | "u" | "U" | "rb" | "Rb" | "rB" | "RB" | "br" | "Br" | "bR" | "BR"
+            | "fr" | "Fr" | "fR" | "FR" | "rf" | "Rf" | "rF" | "RF" => true
+            _ => false
+        }
+        .Rust => word == "r" || word == "b" || word == "br" || word == "c" || word == "cr"
+        .Blood => word == "r"
+        _ => false
+    }
+}
+
+/// The end of the string whose prefix is `at..quote_at`, if a string follows it.
+fn raw_string_end(code: str, at: u64, quote_at: u64, lang: CodeLanguage) -> Option<u64> {
+    if lang == .Python || code.byte(quote_at - 1) != 'r' {
+        return if quote_at < code.len() { string_end(code, quote_at, lang) } else { .None }
+    }
+    let hashes: u64 = 0
+    while byte_at(code, quote_at + hashes) == '#' { hashes += 1 }
+    // `r#type` is a name.
+    if byte_at(code, quote_at + hashes) != '"' { return .None }
+    let i = quote_at + hashes + 1
+    while i < code.len() {
+        if code.byte(i) == '"' {
+            let found: u64 = 0
+            while found < hashes && byte_at(code, i + 1 + found) == '#' { found += 1 }
+            if found == hashes { return .Some(i + 1 + hashes) }
+            // Those `#`s cannot be part of the end.
+            i += found
+        }
+        i += 1
+    }
+    .Some(code.len())
+}
+
+// --- Keywords ---
+
+fn is_code_keyword(word: view str, lang: CodeLanguage) -> bool {
+    match lang {
+        .Python => match word {
+            "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break" | "case" | "class"
+            | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally" | "for" | "from" | "global" | "if"
+            | "import" | "in" | "is" | "lambda" | "match" | "nonlocal" | "not" | "or" | "pass" | "raise" | "return"
+            | "try" | "while" | "with" | "yield" => true
+            _ => false
+        }
+        .Script => match word {
+            "abstract" | "any" | "as" | "async" | "await" | "boolean" | "break" | "case" | "catch" | "class" | "const"
+            | "continue" | "debugger" | "declare" | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends"
+            | "false" | "finally" | "for" | "from" | "function" | "if" | "implements" | "import" | "in" | "instanceof"
+            | "interface" | "keyof" | "let" | "namespace" | "never" | "new" | "null" | "number" | "of" | "private"
+            | "protected" | "public" | "readonly" | "return" | "satisfies" | "static" | "string" | "super" | "switch"
+            | "this" | "throw" | "true" | "try" | "type" | "typeof" | "undefined" | "unknown" | "var" | "void" | "while"
+            | "with" | "yield" => true
+            _ => false
+        }
+        .Rust => match word {
+            "Self" | "as" | "async" | "await" | "bool" | "break" | "char" | "const" | "continue" | "crate" | "dyn" | "else"
+            | "enum" | "extern" | "f32" | "f64" | "false" | "fn" | "for" | "i128" | "i16" | "i32" | "i64" | "i8" | "if"
+            | "impl" | "in" | "isize" | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return"
+            | "self" | "static" | "str" | "struct" | "super" | "trait" | "true" | "type" | "u128" | "u16" | "u32" | "u64"
+            | "u8" | "unsafe" | "use" | "usize" | "where" | "while" => true
+            _ => false
+        }
+        .Go => match word {
+            "any" | "bool" | "break" | "byte" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else"
+            | "error" | "fallthrough" | "false" | "float32" | "float64" | "for" | "func" | "go" | "goto" | "if" | "import"
+            | "int" | "int16" | "int32" | "int64" | "int8" | "interface" | "iota" | "map" | "nil" | "package" | "range"
+            | "return" | "rune" | "select" | "string" | "struct" | "switch" | "true" | "type" | "uint" | "uint16"
+            | "uint32" | "uint64" | "uint8" | "var" => true
+            _ => false
+        }
+        .Json | .Toml => word == "true" || word == "false" || word == "null"
+        .Yaml => match word {
+            "true" | "false" | "null" | "True" | "False" | "yes" | "no" | "on" | "off" => true
+            _ => false
+        }
+        .Shell => match word {
+            "break" | "case" | "continue" | "do" | "done" | "elif" | "else" | "esac" | "eval" | "exec" | "exit" | "export"
+            | "fi" | "for" | "function" | "if" | "in" | "local" | "readonly" | "return" | "set" | "shift" | "source"
+            | "then" | "trap" | "unset" | "until" | "while" => true
+            _ => false
+        }
+        .Blood => match word {
+            "Self" | "all" | "bool" | "break" | "buf" | "catch" | "const" | "continue" | "defer" | "else" | "ensures"
+            | "enum" | "errdefer" | "extern" | "f32" | "f64" | "fail" | "fails" | "false" | "fn" | "for" | "fork" | "from"
+            | "i16" | "i32" | "i64" | "i8" | "if" | "impl" | "in" | "is" | "layer" | "let" | "linear" | "loop" | "match"
+            | "move" | "mut" | "namespace" | "needs" | "priv" | "provide" | "pub" | "race" | "recur" | "region"
+            | "requires" | "return" | "scope" | "service" | "shareable" | "str" | "struct" | "test" | "trait" | "true"
+            | "try" | "type" | "u16" | "u32" | "u64" | "u8" | "view" | "where" | "while" => true
+            _ => false
+        }
+    }
+}

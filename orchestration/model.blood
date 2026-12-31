@@ -12,6 +12,8 @@ pub struct Message {
     pub id: str,
     pub role: MessageRole,
     pub text: str,
+    /// Paths of the images sent with a user message.
+    pub images: Vec<str> = [],
     pub turn_id: Option<str>,
     pub streaming: bool,
     pub created_at: u64,
@@ -97,6 +99,7 @@ pub struct Project {
     pub id: str,
     pub title: str,
     pub workspace_root: str,
+    pub archived: bool = false,
     pub created_at: u64,
     pub updated_at: u64,
 }

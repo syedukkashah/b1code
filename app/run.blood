@@ -6,8 +6,11 @@ namespace app
 const TICK_MS: u64 = 80
 
 /// The adapters to use. `B1CODE_MOCK=1` never looks for a CLI, so no turn can reach a real provider.
-fn registry_from_env() -> backend.AdapterRegistry needs { std.sys.Env, backend.AgentProcess } {
-    if env_or("B1CODE_MOCK", "") == "1" { backend.AdapterRegistry.all_fallback() } else { backend.AdapterRegistry.production() }
+fn registry_from_env(settings: backend.CliSettings) -> backend.AdapterRegistry needs { std.sys.Env, backend.AgentProcess } {
+    if env_or("B1CODE_MOCK", "") != "1" { return backend.AdapterRegistry.configured(settings, std.sys.Env.vars()) }
+    let registry = backend.AdapterRegistry.all_fallback()
+    registry.settings = settings.clone()
+    registry
 }
 
 /// An environment variable, or `fallback` when it is not set.
@@ -42,14 +45,23 @@ fn run_asking_turns(
     provide { UserApprovals(answers) } { run_turns(turns, events) }
 }
 
-/// Send each detected login to the UI as it arrives.
+/// Send each detected login to the UI as it arrives, again for each registry in `changed`.
 fn report_logins(
     registry: backend.AdapterRegistry,
+    changed: std.sync.Channel<backend.AdapterRegistry>,
     events: std.sync.Channel<backend.ProviderEvent>,
 ) needs { backend.AgentProcess } {
     let sink = events.sink()
     registry.detect_logins { event =>
         let _ = sink.send(event.clone())
+    }
+    loop {
+        let next = changed.recv() catch { _ => break }
+        // Only the latest settings matter.
+        while changed.try_recv() is .Ok(newer) { next = newer }
+        next.recheck { event =>
+            let _ = sink.send(event.clone())
+        }
     }
     std.sync.Sink.release(move sink)
 }
@@ -59,15 +71,20 @@ fn report_logins(
 /// The turns run on a worker task and their events come back through a channel that `tui.run`
 /// drains, so the UI keeps drawing and taking keys during a turn. Logins are detected on another
 /// task the same way. The terminal drawer's
-/// commands run on a third. Quitting cancels all of them.
+/// commands run on a third, and folder lookups and clones on two more. Quitting cancels all of them.
 pub fn run_interactive() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
     terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.Approvals, backend.FallbackProvider, HeldKeys,
+    std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls,
 } {
-    let registry = registry_from_env()
+    let settings = load_settings(input.resolve_tui_paths_from_process().home_dir)
+    let registry = registry_from_env(settings.store.saved)
     let app = if env_or("B1CODE_MOCK", "") == "1" { demo_app(registry.clone()) } else { saved_app(registry.clone()) }
-    // r1code did not capture the mouse, which leaves text selection to the terminal.
-    let config = tui.RunConfig { title: "b1code", mouse: false, tick_ms: TICK_MS }
+    app.attach_settings(settings)
+    app.attach_servers(input.resolve_tui_paths_from_process().home_dir, unique_id())
+    // Capturing the mouse takes text selection from the terminal, which then needs Shift held (Option
+    // in iTerm2, Fn in Terminal.app). `B1CODE_MOUSE=0` gives it back.
+    let config = tui.RunConfig { title: "b1code", mouse: env_or("B1CODE_MOUSE", "1") != "0", tick_ms: TICK_MS }
     let rt = tui.Runtime.new<backend.ProviderEvent>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
@@ -83,16 +100,44 @@ pub fn run_interactive() -> u8 needs {
     defer std.sync.Channel.release(move reports)
     let stop = std.sync.Atomic.new<u64>(0)
     let setup = shell_setup()
+    let lookups = std.sync.Channel.new<LookupJob>(0)
+    defer std.sync.Channel.release(move lookups)
+    let clones = std.sync.Channel.new<CloneJob>(0)
+    defer std.sync.Channel.release(move clones)
+    let found = std.sync.Channel.new<ProjectReport>(0)
+    defer std.sync.Channel.release(move found)
+    let stop_clone = std.sync.Atomic.new<u64>(0)
+    let projects = project_setup(setup.env)
+    let image_jobs = std.sync.Channel.new<ImageJob>(0)
+    defer std.sync.Channel.release(move image_jobs)
+    let loaded = std.sync.Channel.new<ImageReport>(0)
+    defer std.sync.Channel.release(move loaded)
+    let images = image_setup()
+
+    let changed = std.sync.Channel.new<backend.AdapterRegistry>(0)
+    defer std.sync.Channel.release(move changed)
+
+    let remote_jobs = std.sync.Channel.new<RemoteJob>(0)
+    defer std.sync.Channel.release(move remote_jobs)
+    let remote_reports = std.sync.Channel.new<RemoteReport>(0)
+    defer std.sync.Channel.release(move remote_reports)
 
     let status = scope {
         let worker = fork { run_asking_turns(turns, events, answers) }
-        let logins = fork { report_logins(registry, events) }
+        let logins = fork { report_logins(registry, changed, events) }
         let shell = fork { run_shell_commands(setup, commands, reports, stop) }
+        let lookup = fork { run_lookups(projects, lookups, found) }
+        let cloner = fork { run_clones(projects, clones, found, stop_clone) }
+        let imager = fork { run_image_jobs(images, image_jobs, loaded) }
+        let remote = fork { run_remote(remote_jobs, remote_reports) }
         let status = tui.run(
             mut rt, mut app, config, wake, events,
             { mut app, mut v =>
                 // Every tick draws, so command output shows within one tick.
                 app.drain_terminal(reports)
+                if app.drain_projects(found) { app.save() }
+                app.drain_images(loaded)
+                app.drain_remote(remote_reports)
                 draw(mut app, mut v)
             },
             { mut app, move event =>
@@ -104,27 +149,61 @@ pub fn run_interactive() -> u8 needs {
             { mut app, event, bytes =>
                 let action = on_terminal_event(mut app, event, bytes, turns, answers)
                 app.save()
+                app.save_settings()
+                app.send_recheck(changed)
                 app.send_terminal_requests(commands, stop)
+                app.send_project_requests(lookups, clones, stop_clone)
+                app.send_image_requests(image_jobs)
+                app.save_servers()
+                app.send_remote_requests(remote_jobs)
                 action
             },
         )
         // A worker waiting for an answer gets a no.
         std.sync.Channel.close(answers)
+        std.sync.Channel.close(changed)
         std.sync.Channel.close(turns)
         std.sync.Channel.close(events)
         std.sync.Channel.close(commands)
         std.sync.Channel.close(reports)
+        std.sync.Channel.close(lookups)
+        std.sync.Channel.close(clones)
+        std.sync.Channel.close(found)
+        std.sync.Channel.close(image_jobs)
+        std.sync.Channel.close(loaded)
+        std.sync.Channel.close(remote_jobs)
+        std.sync.Channel.close(remote_reports)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move logins)
         std.tasks.Task.cancel(move shell)
+        std.tasks.Task.cancel(move lookup)
+        std.tasks.Task.cancel(move cloner)
+        std.tasks.Task.cancel(move imager)
+        std.tasks.Task.cancel(move remote)
         status
     }
+    // Nothing refers to the copies of images that were not sent.
+    for image in app.images.list { discard_image(image.path) }
     if status == 0 { return 0 }
     std.sys.Stdio.eprintln("b1code: the terminal could not be opened or was lost (code $status)")
     1
 }
 
-fn send_approval_answer(mut app: AppState, answers: std.sync.Channel<ApprovalAnswer>) {
+/// An id no other run has, for ids that servers get.
+fn unique_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let id = std.Uuid.v4() catch { _ => return "${now_ms()}" }
+    "$id"
+}
+
+/// Have the CLIs looked up again after a change of settings.
+fn AppState.send_recheck(mut app: AppState, changed: std.sync.Channel<backend.AdapterRegistry>) {
+    if !std.mem.replace(mut app.settings.recheck, false) { return }
+    // The channel is unbounded and closes only after the loop ends.
+    let _ = changed.try_send(app.registry.clone())
+}
+
+fn send_approval_answer(mut app: AppState, answers: std.sync.Channel<ApprovalAnswer>) needs { std.sys.Clock } {
+    if app.remote.is_on() { return app.answer_remote_approval() }
     // The channel is unbounded and closes only after the loop ends.
     if app.take_approval_answer() is .Some(answer) { let _ = answers.try_send(answer) }
 }
@@ -142,6 +221,8 @@ fn on_terminal_event(
     } else if event is .Paste { span } {
         let from = span.off.to_u64()
         handle_paste(mut app, std.text.from_utf8_lossy(bytes[from..from + span.len.to_u64()]))
+    } else if event is .Mouse { kind, button, col, row, .. } {
+        if !handle_mouse(mut app, kind, button, col.to_u64(), row.to_u64()) { return .None }
     } else {
         return .None
     }
@@ -159,7 +240,8 @@ fn on_terminal_event(
 pub fn run_headless(prompt: str) -> str needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, backend.AgentProcess, backend.Approvals, backend.FallbackProvider,
 } {
-    let registry = registry_from_env()
+    let settings = load_settings(input.resolve_tui_paths_from_process().home_dir)
+    let registry = registry_from_env(settings.store.saved)
     let app = demo_app(registry.clone())
     if provider.ProviderKind.from_id(env_or("B1CODE_PROVIDER", "")) is .Some(kind) { app.select_provider(kind) }
     let model = env_or("B1CODE_MODEL", "")

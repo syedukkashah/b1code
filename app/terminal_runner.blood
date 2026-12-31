@@ -70,6 +70,10 @@ fn AppState.submit_terminal(mut app: AppState) {
         app.status = .Some("A command is running. Ctrl+C stops it")
         return
     }
+    if app.remote.is_on() {
+        app.status = .Some("The terminal works on this computer only: /disconnect first")
+        return
+    }
     let line = app.terminal_input.trim().clone()
     app.terminal_input = ""
     if line.is_empty() { return }

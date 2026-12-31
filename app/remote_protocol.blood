@@ -1,0 +1,424 @@
+// The T3 Code server's WebSocket messages: what b1code reads and writes, without any I/O.
+// The schemas are in t1code `packages/contracts/src/{ws,orchestration}.ts`. Fields b1code does not
+// use are left out here and ignored when read.
+namespace app
+
+const REQUEST_SNAPSHOT: str = "{\"_tag\":\"orchestration.getSnapshot\"}"
+const DOMAIN_EVENT_CHANNEL: str = "orchestration.domainEvent"
+
+@derive(std.Json)
+struct WireError { message: str = "" }
+
+/// The parts that tell the kinds of message apart: an answer has an `id`, a push a `channel`.
+@derive(std.Json)
+struct WireEnvelope {
+    id: Option<str> = .None,
+    error: Option<WireError> = .None,
+    channel: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct WireProject {
+    id: str,
+    title: str,
+    workspaceRoot: str,
+    createdAt: str = "",
+    updatedAt: str = "",
+    deletedAt: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct WireAttachment { name: str = "" }
+
+@derive(std.Json)
+struct WireMessage {
+    id: str = "",
+    /// Set instead of `id` in events.
+    messageId: str = "",
+    threadId: str = "",
+    role: str,
+    text: str,
+    attachments: Option<Vec<WireAttachment>> = .None,
+    turnId: Option<str> = .None,
+    streaming: bool = false,
+    createdAt: str = "",
+    updatedAt: str = "",
+}
+
+@derive(std.Json)
+struct WireActivity {
+    id: str,
+    tone: str = "info",
+    kind: str = "",
+    summary: str = "",
+    payload: std.json.Value,
+    turnId: Option<str> = .None,
+    createdAt: str = "",
+}
+
+@derive(std.Json)
+struct WireTurn {
+    turnId: str,
+    state: str,
+    requestedAt: str = "",
+    completedAt: Option<str> = .None,
+    assistantMessageId: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct WireSession {
+    status: str,
+    providerName: Option<str> = .None,
+    runtimeMode: str = "",
+    activeTurnId: Option<str> = .None,
+    lastError: Option<str> = .None,
+    updatedAt: str = "",
+}
+
+@derive(std.Json)
+struct WireThread {
+    id: str,
+    projectId: str,
+    title: str,
+    model: str = "",
+    runtimeMode: str = "",
+    interactionMode: str = "",
+    latestTurn: Option<WireTurn> = .None,
+    messages: Vec<WireMessage> = [],
+    activities: Vec<WireActivity> = [],
+    session: Option<WireSession> = .None,
+    createdAt: str = "",
+    updatedAt: str = "",
+    archivedAt: Option<str> = .None,
+    deletedAt: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct WireModel { snapshotSequence: u64, projects: Vec<WireProject>, threads: Vec<WireThread> }
+
+@derive(std.Json)
+struct SnapshotAnswer { result: WireModel }
+
+@derive(std.Json)
+struct WireEvent {
+    sequence: u64,
+    @std.Json(rename: "type") kind: str,
+}
+
+@derive(std.Json)
+struct EventPush { data: WireEvent }
+
+@derive(std.Json)
+struct WireMessageEvent { payload: WireMessage }
+
+@derive(std.Json)
+struct MessagePush { data: WireMessageEvent }
+
+/// A question of a provider on the server that nobody has answered yet.
+@derive(Eq, Show)
+struct RemoteApproval { thread_id: str, request_id: str, summary: str }
+
+/// The server's state, as b1code shows it.
+@derive(Eq, Show)
+struct RemoteSnapshot { model: orchestration.ReadModel, approvals: Vec<RemoteApproval> }
+
+fn iso_ms(text: str) -> u64 {
+    let at = std.time.parse_rfc3339(text) catch { _ => return 0 }
+    if at.ns <= 0 { 0 } else { (at.ns / 1_000_000).to_u64() }
+}
+
+fn iso_time(ms: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }) }
+
+/// A mode b1code does not know counts as the one that asks.
+fn wire_runtime(text: str) -> provider.RuntimeMode {
+    if text == "full-access" { .FullAccess } else { .ApprovalRequired }
+}
+
+/// The provider of a thread: the session's, or without one the maker of the model.
+fn wire_provider(thread: WireThread) -> provider.ProviderKind {
+    if thread.session is .Some(session) && session.providerName is .Some(name) {
+        if provider.ProviderKind.from_id(name) is .Some(kind) { return kind }
+    }
+    if thread.model.lower().starts_with("claude") { .ClaudeAgent } else { .Codex }
+}
+
+fn read_message(message: WireMessage) -> orchestration.Message {
+    let text = message.text.clone()
+    if message.attachments is .Some(attachments) {
+        // The files are on the server.
+        for attachment in attachments {
+            if !text.is_empty() { text.push("\n") }
+            text.push("[image: ${attachment.name}]")
+        }
+    }
+    orchestration.Message {
+        id: if message.id.is_empty() { message.messageId.clone() } else { message.id.clone() },
+        role: match message.role { "user" => .User, "assistant" => .Assistant, _ => .System },
+        text,
+        turn_id: message.turnId.clone(),
+        streaming: message.streaming,
+        created_at: iso_ms(message.createdAt),
+        updated_at: iso_ms(message.updatedAt),
+    }
+}
+
+fn read_session(session: WireSession, kind: provider.ProviderKind) -> orchestration.Session {
+    orchestration.Session {
+        status: match session.status {
+            "starting" => .Starting
+            "running" => .Running
+            "ready" => .Ready
+            "interrupted" => .Interrupted
+            "stopped" => .Stopped
+            "error" => .Error
+            _ => .Idle
+        },
+        provider: kind,
+        runtime_mode: wire_runtime(session.runtimeMode),
+        active_turn_id: session.activeTurnId.clone(),
+        last_error: session.lastError.clone(),
+        updated_at: iso_ms(session.updatedAt),
+        resume_id: .None,
+    }
+}
+
+/// The latest turn. The server only creates it once the provider has started; until then the
+/// session tells that work is going on.
+fn read_turn(thread: WireThread) -> Option<orchestration.LatestTurn> {
+    let busy = if thread.session is .Some(session) { session.status == "starting" || session.status == "running" } else { false }
+    if thread.latestTurn is .Some(turn) {
+        return .Some(orchestration.LatestTurn {
+            turn_id: turn.turnId.clone(),
+            state: if busy { .Running } else {
+                match turn.state {
+                    "running" => .Running
+                    "interrupted" => .Interrupted
+                    "error" => .Error
+                    _ => .Completed
+                }
+            },
+            assistant_message_id: turn.assistantMessageId.clone(),
+            requested_at: iso_ms(turn.requestedAt),
+            completed_at: if !busy && turn.completedAt is .Some(at) { .Some(iso_ms(at)) } else { .None },
+        })
+    }
+    if !busy { return .None }
+    let at = iso_ms(thread.updatedAt)
+    .Some(orchestration.LatestTurn { turn_id: "", state: .Running, assistant_message_id: .None, requested_at: at, completed_at: .None })
+}
+
+fn payload_text(payload: std.json.Value, key: str) -> str {
+    if payload.get_view(key) is .Some(value) && value.as_str() is .Some(text) { text } else { "" }
+}
+
+/// The open questions of a thread, oldest first. After `derivePendingApprovals` in t1code
+/// `packages/client-core/src/sessionLogic.ts`.
+fn open_approvals(thread: WireThread) -> Vec<RemoteApproval> {
+    let open: Vec<RemoteApproval> = []
+    for activity in thread.activities {
+        let id = payload_text(activity.payload, "requestId")
+        if id.is_empty() { continue }
+        let detail = payload_text(activity.payload, "detail")
+        match activity.kind {
+            "approval.requested" => {
+                let summary = "${activity.summary} · ${thread.title}"
+                if !detail.is_empty() { summary.push("\n\n$detail") }
+                open.retain { a => a.request_id != id }
+                open.push(RemoteApproval { thread_id: thread.id.clone(), request_id: id.clone(), summary })
+            }
+            "approval.resolved" => open.retain { a => a.request_id != id }
+            "provider.approval.respond.failed" => {
+                // The provider no longer knows the question, for example after a restart.
+                let reason = detail.lower()
+                if reason.contains("stale pending") || reason.contains("unknown pending") { open.retain { a => a.request_id != id } }
+            }
+            _ => ()
+        }
+    }
+    open
+}
+
+fn read_thread(thread: WireThread) -> orchestration.Thread {
+    let kind = wire_provider(thread)
+    orchestration.Thread {
+        id: thread.id.clone(),
+        project_id: thread.projectId.clone(),
+        title: plain(thread.title),
+        provider: kind,
+        model: plain(thread.model),
+        runtime_mode: wire_runtime(thread.runtimeMode),
+        interaction_mode: if thread.interactionMode == "plan" { .Plan } else { .Default },
+        messages: thread.messages.map { m => read_message(m) },
+        activities: thread.activities.map { a =>
+            orchestration.Activity {
+                id: a.id.clone(),
+                tone: a.tone.clone(),
+                summary: plain(a.summary),
+                turn_id: a.turnId.clone(),
+                created_at: iso_ms(a.createdAt),
+            }
+        },
+        latest_turn: read_turn(thread),
+        session: if thread.session is .Some(session) { .Some(read_session(session, kind)) } else { .None },
+        archived: thread.archivedAt.is_some(),
+        created_at: iso_ms(thread.createdAt),
+        updated_at: iso_ms(thread.updatedAt),
+    }
+}
+
+/// Read the answer to `REQUEST_SNAPSHOT`.
+fn read_snapshot(text: str) -> RemoteSnapshot fails { std.json.Bad } {
+    let answer: SnapshotAnswer = std.json.decode(text)?
+    let model = orchestration.ReadModel { snapshot_sequence: answer.result.snapshotSequence }
+    let approvals: Vec<RemoteApproval> = []
+    for project in answer.result.projects {
+        if project.deletedAt.is_some() { continue }
+        model.projects.push(orchestration.Project {
+            id: project.id.clone(),
+            title: plain(project.title),
+            workspace_root: project.workspaceRoot.clone(),
+            created_at: iso_ms(project.createdAt),
+            updated_at: iso_ms(project.updatedAt),
+        })
+    }
+    for thread in answer.result.threads {
+        if thread.deletedAt.is_some() { continue }
+        model.threads.push(read_thread(thread))
+        for approval in open_approvals(thread) { approvals.push(approval.clone()) }
+    }
+    RemoteSnapshot { model, approvals }
+}
+
+/// The first line of a server error, without the class name and stack trace the server adds.
+fn read_error(message: str) -> str {
+    let end = message.find("\n") ?? message.len()
+    let line = message[0..end].clone()
+    let colon = line.find(": ") ?? line.len()
+    if colon < line.len() && line[0..colon].ends_with("Error") { line = line[colon + 2..line.len()].clone() }
+    let text = plain(line).trim().clone()
+    if text.is_empty() { "the server reported an error" } else { text }
+}
+
+// --- Writing ---
+
+/// A JSON object under construction.
+struct WireObject { text: str = "{" }
+
+fn WireObject.raw(mut o: WireObject, key: str, json: str) {
+    if o.text.len() > 1 { o.text.push(",") }
+    o.text.push(std.json.encode(key))
+    o.text.push(":")
+    o.text.push(json)
+}
+
+fn WireObject.put(mut o: WireObject, key: str, value: str) { o.raw(key, std.json.encode(value)) }
+
+fn WireObject.done(o: WireObject) -> str { "${o.text}}" }
+
+fn wire_request(id: u64, body: str) -> str { "{\"id\":\"$id\",\"body\":$body}" }
+
+fn wire_command_request(id: u64, command: str) -> str {
+    wire_request(id, "{\"_tag\":\"orchestration.dispatchCommand\",\"command\":$command}")
+}
+
+/// `command` for the server, or `.None` if the server has no such command.
+fn wire_command(command: orchestration.Command, command_id: str, now: u64) -> Option<str> {
+    let o = WireObject {}
+    o.put("commandId", command_id)
+    match command {
+        .ProjectCreate { project_id, title, workspace_root } => {
+            o.put("type", "project.create")
+            o.put("projectId", project_id)
+            o.put("title", title)
+            o.put("workspaceRoot", workspace_root)
+            o.put("createdAt", iso_time(now))
+        }
+        .ProjectMetaUpdate { project_id, title, workspace_root } => {
+            o.put("type", "project.meta.update")
+            o.put("projectId", project_id)
+            if title is .Some(value) { o.put("title", value) }
+            if workspace_root is .Some(root) { o.put("workspaceRoot", root) }
+        }
+        .ProjectDelete { project_id } => {
+            o.put("type", "project.delete")
+            o.put("projectId", project_id)
+        }
+        .ThreadCreate { thread_id, project_id, title, model, runtime_mode, interaction_mode, .. } => {
+            o.put("type", "thread.create")
+            o.put("threadId", thread_id)
+            o.put("projectId", project_id)
+            o.put("title", title)
+            o.put("model", model)
+            o.put("runtimeMode", runtime_mode.label())
+            o.put("interactionMode", interaction_mode.label())
+            o.raw("branch", "null")
+            o.raw("worktreePath", "null")
+            o.put("createdAt", iso_time(now))
+        }
+        .ThreadDelete { thread_id } => {
+            o.put("type", "thread.delete")
+            o.put("threadId", thread_id)
+        }
+        .ThreadArchive { thread_id } => {
+            o.put("type", "thread.archive")
+            o.put("threadId", thread_id)
+        }
+        .ThreadUnarchive { thread_id } => {
+            o.put("type", "thread.unarchive")
+            o.put("threadId", thread_id)
+        }
+        .ThreadMetaUpdate { thread_id, title, model } => {
+            o.put("type", "thread.meta.update")
+            o.put("threadId", thread_id)
+            if title is .Some(value) { o.put("title", value) }
+            if model is .Some(value) { o.put("model", value) }
+        }
+        .ThreadRuntimeModeSet { thread_id, runtime_mode } => {
+            o.put("type", "thread.runtime-mode.set")
+            o.put("threadId", thread_id)
+            o.put("runtimeMode", runtime_mode.label())
+            o.put("createdAt", iso_time(now))
+        }
+        .ThreadInteractionModeSet { thread_id, interaction_mode } => {
+            o.put("type", "thread.interaction-mode.set")
+            o.put("threadId", thread_id)
+            o.put("interactionMode", interaction_mode.label())
+            o.put("createdAt", iso_time(now))
+        }
+        .ThreadTurnStart { thread_id, message_id, text, provider: kind, model, runtime_mode, interaction_mode, .. } => {
+            let message = WireObject {}
+            message.put("messageId", message_id)
+            message.put("role", "user")
+            message.put("text", text)
+            message.raw("attachments", "[]")
+            o.put("type", "thread.turn.start")
+            o.put("threadId", thread_id)
+            o.raw("message", message.done())
+            o.put("provider", if kind == .ClaudeAgent { "claudeAgent" } else { "codex" })
+            o.put("model", model)
+            o.put("assistantDeliveryMode", "streaming")
+            o.put("runtimeMode", runtime_mode.label())
+            o.put("interactionMode", interaction_mode.label())
+            o.put("createdAt", iso_time(now))
+        }
+        .ThreadTurnInterrupt { thread_id } => {
+            o.put("type", "thread.turn.interrupt")
+            o.put("threadId", thread_id)
+            o.put("createdAt", iso_time(now))
+        }
+        _ => return .None
+    }
+    .Some(o.done())
+}
+
+/// The answer to an approval request. Allowing is for this one time only.
+fn wire_approval(approval: RemoteApproval, allow: bool, command_id: str, now: u64) -> str {
+    let o = WireObject {}
+    o.put("commandId", command_id)
+    o.put("type", "thread.approval.respond")
+    o.put("threadId", approval.thread_id)
+    o.put("requestId", approval.request_id)
+    o.put("decision", if allow { "accept" } else { "decline" })
+    o.put("createdAt", iso_time(now))
+    o.done()
+}

@@ -30,6 +30,11 @@ pub fn claude_command(request: TurnRequest) -> std.sys.Command {
         "--permission-mode",
         permission_mode,
     ]
+    if !request.images.is_empty() {
+        // The prompt goes in over stdin with its images (images.blood).
+        command.args[1] = "--input-format"
+        command.args.insert(2, "stream-json") catch { _ => () }
+    }
     if request.resume_id() is .Some(id) {
         command.args.push("--resume")
         command.args.push(id.clone())

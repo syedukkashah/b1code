@@ -1,0 +1,82 @@
+namespace present
+
+/// The runs that are not plain, as `kind:text`.
+fn colored(code: str, language: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for run in highlight_code(code, resolve_code_block_filetype(.Some(language.clone()))) {
+        let text = code[from..run.end].clone()
+        let tag = match run.kind { .Plain => "", .Keyword => "k", .Text => "s", .Comment => "c", .Number => "n" }
+        if !tag.is_empty() { out.push("$tag:$text") }
+        from = run.end
+    }
+    assert from == code.len()
+    out
+}
+
+fn shows(code: str, language: str, expected: Vec<str>) {
+    let got = colored(code, language)
+    if got != expected { let _ = dbg(std.text.join(got, " | ")) }
+    assert got == expected
+}
+
+test "python" {
+    shows("def f(x): # note\n    return 'a' + 1.5e-3", "py", ["k:def", "c:# note", "k:return", "s:'a'", "n:1.5e-3"])
+    shows("x = \"\"\"two\nlines\"\"\"\ny = rb'\\'' if None", "python", ["s:\"\"\"two\nlines\"\"\"", "s:rb'\\''", "k:if", "k:None"])
+    shows("defer = self.match", "py", [])
+}
+
+test "javascript and typescript" {
+    shows("const a = `x $${b(`n`)} y`; /* c\n d */ let z = 0xFF", "js", ["k:const", "s:`x $${b(`n`)} y`", "c:/* c\n d */", "k:let", "n:0xFF"])
+    shows("type A = string // t", "ts", ["k:type", "k:string", "c:// t"])
+    shows("a.default('it\\'s')", "tsx", ["s:'it\\'s'"])
+}
+
+test "rust" {
+    shows("fn f<'a>(x: &'a str) -> char { '\\'' }", "rust", ["k:fn", "k:str", "k:char", "s:'\\''"])
+    shows("/* a /* b */ c */ for i in 0..10 { x.await }", "rs", ["c:/* a /* b */ c */", "k:for", "k:in", "n:0", "n:10", "k:await"])
+    shows("let r#type = r#\"a \"b\" c\"#; 'é'", "rust", ["k:let", "k:type", "s:r#\"a \"b\" c\"#", "s:'é'"])
+}
+
+test "go" {
+    shows("func main() { s := `a\nb`; r := 'x' } // e", "go", ["k:func", "s:`a\nb`", "s:'x'", "c:// e"])
+}
+
+test "json" {
+    shows("{\"a\": [1, -2.5, true, null]}", "json", ["s:\"a\"", "n:1", "n:2.5", "k:true", "k:null"])
+}
+
+test "shell" {
+    shows("if [ $$# -gt 2 ]; then echo \"a\nb\" # c", "bash", ["k:if", "n:2", "k:then", "s:\"a\nb\"", "c:# c"])
+    shows("run --for no-if a#b v1.2", "sh", [])
+    // An apostrophe that never closes colors its own line only.
+    shows("echo don't\nexit 0", "sh", ["s:'t", "k:exit", "n:0"])
+}
+
+test "toml and yaml" {
+    shows("[a]\nx = -5 # c\ny = 'C:\\'\nz = true", "toml", ["n:-5", "c:# c", "s:'C:\\'", "k:true"])
+    shows("on:\n  a: true\n  b: don't # c\n  tag: no-cache\n  p: 80\n  v: \"1\"", "yml", ["k:true", "c:# c", "n:80", "s:\"1\""])
+}
+
+test "blood" {
+    shows(r#"pub fn f() -> str { "a ${g("b")} $$" } // c"#, "blood", ["k:pub", "k:fn", "k:str", r#"s:"a ${g("b")} $$""#, "c:// c"])
+    shows("let q = r#\"x\"y\"#", "blood", ["k:let", "s:r#\"x\"y\"#"])
+}
+
+test "unknown languages stay plain" {
+    shows("if x { return \"a\" } # 1", "cobol", [])
+    assert highlight_code("if 1", .None) == [CodeRun { end: 4, kind: .Plain }]
+    assert highlight_code("", .Some("rust")).is_empty()
+}
+
+test "text cut off anywhere, as while streaming, never breaks a character" {
+    let sample = "a = 'é\\é' \"\"\"é\\é\"\"\" `é$${é}` r#\"é\"# /* é */ '\\é' // é\n\"é\\"
+    let languages: Vec<str> = ["py", "ts", "rust", "go", "json", "sh", "toml", "yaml", "blood"]
+    for language in languages {
+        let cut = ""
+        for c in sample.chars() {
+            cut.push_char(c)
+            let _ = colored(cut, language)
+        }
+    }
+}

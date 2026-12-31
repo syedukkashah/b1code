@@ -12,7 +12,7 @@ pub struct SlashCommandDefinition {
 }
 
 /// All built-in slash commands, in display order.
-pub const SLASH_COMMAND_DEFINITIONS: [SlashCommandDefinition; 12] = [
+pub const SLASH_COMMAND_DEFINITIONS: [SlashCommandDefinition; 16] = [
     SlashCommandDefinition {
         command: "help"
         usage: "/help"
@@ -27,8 +27,8 @@ pub const SLASH_COMMAND_DEFINITIONS: [SlashCommandDefinition; 12] = [
     },
     SlashCommandDefinition {
         command: "clone"
-        usage: "/clone owner/repo [path] [provider=github|gitlab|azure-devops|bitbucket]"
-        description: "Clone a hosted repository and add it as a project"
+        usage: "/clone [url] [folder]"
+        description: "Clone a repository and add it as a project"
         template: "/clone "
     },
     SlashCommandDefinition {
@@ -42,6 +42,12 @@ pub const SLASH_COMMAND_DEFINITIONS: [SlashCommandDefinition; 12] = [
         usage: "/provider codex"
         description: "Switch provider to codex or claude"
         template: "/provider codex"
+    },
+    SlashCommandDefinition {
+        command: "settings"
+        usage: "/settings"
+        description: "Set up providers, their CLIs, models and options"
+        template: "/settings"
     },
     SlashCommandDefinition {
         command: "runtime"
@@ -84,6 +90,24 @@ pub const SLASH_COMMAND_DEFINITIONS: [SlashCommandDefinition; 12] = [
         usage: "/answer key=value"
         description: "Submit answers for the current pending input"
         template: "/answer "
+    },
+    SlashCommandDefinition {
+        command: "connect"
+        usage: "/connect"
+        description: "Connect to a T3 Code server, or go back to local mode"
+        template: "/connect"
+    },
+    SlashCommandDefinition {
+        command: "disconnect"
+        usage: "/disconnect"
+        description: "Leave the server and return to local mode"
+        template: "/disconnect"
+    },
+    SlashCommandDefinition {
+        command: "stop"
+        usage: "/stop"
+        description: "Interrupt the turn running on the server"
+        template: "/stop"
     },
 ]
 

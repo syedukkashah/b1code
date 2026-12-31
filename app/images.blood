@@ -1,0 +1,217 @@
+// Images attached to the draft. They come from the clipboard or from a pasted path, wait in the
+// composer as chips, and go out with the next prompt. Reading them is the work of image_worker.blood.
+// The limits are t1code's (`PROVIDER_SEND_TURN_MAX_*`), plus one for the whole message.
+namespace app
+
+pub const MAX_IMAGES: u64 = 8
+pub const MAX_IMAGE_BYTES: u64 = 10_485_760
+/// The providers' APIs refuse a request over 32 MB, and base64 adds a third.
+pub const MAX_MESSAGE_IMAGE_BYTES: u64 = 20_971_520
+
+/// An image that was read, checked and copied into the images directory.
+@derive(Eq, Show)
+pub struct Attachment { pub path: str, pub media_type: str, pub bytes: u64, pub data: str }
+
+@derive(Eq, Show)
+enum ImageJob {
+    Clipboard,
+    /// `pasted` is the text to insert instead if there is no such file.
+    File { path: str, pasted: str },
+    /// Delete the copy of an image that was not sent.
+    Discard { path: str },
+}
+
+@derive(Eq, Show)
+enum ImageReport { Loaded(Attachment), Missing { pasted: str }, Failed { message: str } }
+
+pub struct ComposerImages {
+    pub list: Vec<Attachment> = [],
+    /// Images still being read.
+    pub loading: u64 = 0,
+    jobs: Vec<ImageJob> = [],
+}
+
+/// The file name of an image, for display.
+fn image_name(path: str) -> str { plain(path[leaf_start(path)..path.len()].clone()) }
+
+fn image_size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1_048_576 { return "${bytes / 1024} KB" }
+    "${bytes / 1_048_576}.${bytes % 1_048_576 * 10 / 1_048_576} MB"
+}
+
+// --- Pasted paths ---
+
+/// The image files that pasted text names, one per line, or none if it is anything else. Terminals
+/// also paste the path of a file that is dropped on them.
+fn pasted_image_paths(text: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    for line in text.replace("\r", "\n").split("\n") {
+        if line.trim().is_empty() { continue }
+        let .Some(path) = image_path(line.trim()) else { return [] }
+        paths.push(path)
+    }
+    paths
+}
+
+fn image_path(typed: str) -> Option<str> {
+    let windows = std.path.host_flavor() is .Windows
+    let path = unquoted(typed)
+    if path.len() >= 2 && path.starts_with("'") && path.ends_with("'") {
+        path = path[1..path.len() - 1].clone()
+    } else if path.starts_with("file://") {
+        let decoded = ""
+        std.enc.push_percent_decode_lossy(mut decoded, path[7..path.len()])
+        // `file:///C:/a.png`
+        path = if windows && decoded.starts_with("/") && !decoded.starts_with("//") { decoded[1..decoded.len()].clone() } else { decoded }
+    } else if !windows {
+        // Terminals escape spaces in a dropped path.
+        path = path.replace("\\ ", " ")
+    }
+    // Opening a network path sends the user's credentials to the server it names, so a paste
+    // alone must not do that.
+    if path.starts_with("\\\\") || path.starts_with("//") { return .None }
+    if !is_path_query(path) || path.contains("\n") { return .None }
+    let name = path.lower()
+    for extension in [".png", ".jpg", ".jpeg", ".gif", ".webp"] {
+        if name.ends_with(extension) { return .Some(path) }
+    }
+    .None
+}
+
+// --- Attaching ---
+
+/// Why another image cannot be attached.
+fn AppState.image_refusal(app: AppState) -> Option<str> {
+    if !backend.takes_images(app.draft_provider) {
+        return .Some("${app.draft_provider.display_name()} cannot take images; pick Codex or Claude")
+    }
+    if app.images.list.len() + app.images.loading >= MAX_IMAGES { return .Some("A message can have $MAX_IMAGES images") }
+    .None
+}
+
+fn AppState.request_image(mut app: AppState, move job: ImageJob) -> bool {
+    if app.image_refusal() is .Some(reason) {
+        app.status = .Some(reason)
+        return false
+    }
+    app.images.jobs.push(job)
+    app.images.loading += 1
+    app.status = .Some("Loading image…")
+    true
+}
+
+/// Attach the image on the clipboard.
+fn AppState.paste_image(mut app: AppState) {
+    app.focus = .Composer
+    let _ = app.request_image(.Clipboard)
+}
+
+/// Attach the images that text pasted into the composer names. Returns whether it was handled.
+fn AppState.paste_image_paths(mut app: AppState, text: str) -> bool {
+    // Some terminals answer a paste of a clipboard without text with an empty paste.
+    if text.is_empty() {
+        app.paste_image()
+        return true
+    }
+    let paths = pasted_image_paths(text)
+    // The provider may still make use of the path as text.
+    if paths.is_empty() || !backend.takes_images(app.draft_provider) { return false }
+    for path in paths {
+        if !app.request_image(.File { path: path.clone(), pasted: path.clone() }) { break }
+    }
+    true
+}
+
+/// Ctrl+V reaches the app only from terminals that do not paste on it themselves; Alt+V always does.
+fn is_image_paste_key(key: Key) -> bool { (key.ctrl != key.alt) && !key.super_key && key.code is .Char(118) }
+
+pub fn AppState.remove_image(mut app: AppState, index: u64) {
+    let gone = app.images.list.remove(index) catch { _ => return }
+    app.images.jobs.push(.Discard { path: gone.path.clone() })
+    app.status = .Some("Removed ${image_name(gone.path)}")
+}
+
+fn AppState.apply_image_report(mut app: AppState, move report: ImageReport) {
+    app.images.loading = sub_sat(app.images.loading, 1)
+    match report {
+        .Loaded(image) => {
+            let total = image.bytes
+            for other in app.images.list { total += other.bytes }
+            if total > MAX_MESSAGE_IMAGE_BYTES {
+                app.images.jobs.push(.Discard { path: image.path.clone() })
+                app.status = .Some("The images of a message can have ${image_size(MAX_MESSAGE_IMAGE_BYTES)} in total")
+                return
+            }
+            app.status = .Some("Attached ${image_name(image.path)}")
+            app.images.list.push(image.clone())
+        }
+        .Missing { pasted } => {
+            app.composer.push(plain(pasted))
+            app.status = .Some("No such image file; pasted the path as text")
+        }
+        .Failed { message } => { app.status = .Some(plain(message)) }
+    }
+}
+
+/// Why the draft cannot be sent with its images yet, or at all.
+fn AppState.unsendable_images(app: AppState) -> Option<str> {
+    if app.images.loading > 0 { return .Some("An image is still loading") }
+    if app.images.list.is_empty() || backend.takes_images(app.draft_provider) { return .None }
+    .Some("${app.draft_provider.display_name()} cannot take images; remove them or pick Codex or Claude")
+}
+
+fn AppState.turn_images(app: AppState) -> Vec<backend.TurnImage> {
+    app.images.list.map { image =>
+        backend.TurnImage { path: image.path.clone(), media_type: image.media_type.clone(), data: image.data.clone() }
+    }
+}
+
+// --- The worker's channels ---
+
+fn AppState.send_image_requests(mut app: AppState, jobs: std.sync.Channel<ImageJob>) {
+    // The channel is unbounded and closes only after the loop ends.
+    for job in std.mem.replace(mut app.images.jobs, []) { let _ = jobs.try_send(job.clone()) }
+}
+
+fn AppState.drain_images(mut app: AppState, reports: std.sync.Channel<ImageReport>) {
+    while reports.try_recv() is .Ok(report) { app.apply_image_report(report) }
+}
+
+// --- Drawing ---
+
+/// The attached images as chips, as many to a row as fit. A click on one removes it.
+fn image_chips(app: AppState, width: u64) -> Vec<Line> {
+    let palette = app.palette
+    let chips: Vec<Span> = []
+    for i in 0..app.images.list.len() {
+        let image = app.images.list[i]
+        let label = take_cells("${image_name(image.path)} (${image_size(image.bytes)})", sub_sat(width, 6))
+        chips.push(Span { text: " ▣ $label × ", fg: palette.text, bg: palette.surface_user, hit: .Image(i) })
+    }
+    if app.images.loading > 0 { chips.push(span(" Loading image… ", palette.muted)) }
+
+    let rows: Vec<Line> = []
+    let spans: Vec<Span> = []
+    let used: u64 = 0
+    for chip in chips {
+        let needed = cells(chip.text) + 1
+        if used > 0 && used + needed > width {
+            rows.push(Line { spans: std.mem.replace(mut spans, []) })
+            used = 0
+        }
+        spans.push(chip.clone())
+        spans.push(span(" ", palette.text))
+        used += needed
+    }
+    if !spans.is_empty() { rows.push(Line { spans }) }
+    rows
+}
+
+/// The images of a sent message.
+fn sent_image_lines(message: orchestration.Message, width: u64, palette: present.Palette, mut lines: Vec<Line>) {
+    for path in message.images {
+        let name = take_cells(image_name(path), sub_sat(width, 4))
+        lines.push(Line { spans: [Span { text: " ▣ $name ", fg: palette.muted, bg: palette.surface_user }], right: true })
+    }
+}

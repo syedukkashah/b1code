@@ -1,0 +1,42 @@
+namespace orchestration
+
+fn turn_with(text: str, images: Vec<str>) -> Command {
+    .ThreadTurnStart {
+        thread_id: "t1",
+        message_id: "m1",
+        text: text.clone(),
+        provider: .Codex,
+        model: "gpt-5.4",
+        runtime_mode: .FullAccess,
+        interaction_mode: .Default,
+        images: images.clone(),
+    }
+}
+
+test "a message keeps its images through the saved log, even without text" {
+    let engine = Engine.new()
+    let (_, thread_id) = seed_project_and_thread(mut engine)?
+    assert rejection(mut engine, turn_with(" ", []), 3) == "thread.turn.empty"
+    assert rejection(mut engine, turn_with("", ["C:\\im g\\a.png", "b.jpg"]), 3) == "ok"
+
+    let saved: Vec<Event> = []
+    for event in engine.events() {
+        let .Some(loaded) = decode_event(encode_event(event), event.sequence) else {
+            assert false
+            continue
+        }
+        saved.push(loaded)
+    }
+    let thread = thread_of(Engine.restore(move saved, "run2"), thread_id)?
+    assert thread.messages[0].images == ["C:\\im g\\a.png", "b.jpg"]
+    assert thread.messages[0].text == ""
+}
+
+test "a message saved before images existed still loads" {
+    let line = r#"{"v":1,"at":5,"event":{"ThreadMessageSent":{"thread_id":"t","message_id":"m","text":"old"}}}"#
+    let .Some(event) = decode_event(line, 1) else {
+        assert false
+        return
+    }
+    assert event.payload == EventPayload.ThreadMessageSent { thread_id: "t", message_id: "m", text: "old", images: [] }
+}

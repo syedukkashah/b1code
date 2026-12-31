@@ -1,0 +1,116 @@
+// The composer's `@` menu: files and folders of the active project.
+// The caret is always at the end of the draft, so only its last word can open the menu.
+namespace app
+
+/// The menu's state. `items` answer `query` or an earlier one; `file_menu_items` drops those that no
+/// longer match, so a quick key press never inserts an unrelated path.
+pub struct FileMenu {
+    pub open: bool = false,
+    pub index: u64 = 0,
+    pub searching: bool = false,
+    items: Vec<str> = [],
+    /// Where the `@` is in the draft.
+    start: u64 = 0,
+    query: str = "",
+    root: str = "",
+    /// The lookup whose answer is awaited.
+    id: u64 = 0,
+    /// The user closed the menu for the `@` at this place.
+    dismissed: Option<u64> = .None,
+}
+
+/// The `@` word at the end of a draft: where it starts, and the text after the `@`.
+fn file_trigger(composer: str) -> Option<(u64, str)> {
+    let bytes: [u8] = composer
+    let i = bytes.len()
+    while i > 0 && bytes[i - 1] > 32 { i -= 1 }
+    if i >= bytes.len() || bytes[i] != 64 { return .None }
+    .Some((i, composer[i + 1..composer.len()].clone()))
+}
+
+/// Open, update or close the menu after the draft, the focus or the project changed.
+fn AppState.sync_file_menu(mut app: AppState) {
+    let trigger: Option<(u64, str)> = if app.focus == .Composer && app.overlay == .None && !app.remote.is_on() { file_trigger(app.composer) } else { .None }
+    let Option.Some((start, query)) = trigger else {
+        app.file_menu.open = false
+        app.file_menu.searching = false
+        app.file_menu.dismissed = .None
+        return
+    }
+    if app.file_menu.dismissed == Option.Some(start) { return }
+    app.file_menu.dismissed = .None
+    let root = app.active_root()
+    let reopened = !app.file_menu.open || app.file_menu.start != start || app.file_menu.root != root
+    if !reopened && app.file_menu.query == query { return }
+    if reopened { app.file_menu.items = [] }
+    app.file_menu.open = true
+    app.file_menu.searching = true
+    app.file_menu.index = 0
+    app.file_menu.start = start
+    app.file_menu.query = query.clone()
+    app.file_menu.root = root.clone()
+    // Not `next_job_id`: that would make the project prompt's answers stale.
+    app.file_menu.id += 1
+    app.project_entry.lookups.push(.Files { id: app.file_menu.id, root, query, reopened })
+}
+
+fn AppState.apply_found_files(mut app: AppState, id: u64, found: Vec<str>) {
+    if !app.file_menu.open || id != app.file_menu.id { return }
+    // A second, fresher answer must not move the highlight off the path the user is on.
+    let current = app.file_menu_items()
+    let kept: Option<u64> = .None
+    if app.file_menu.index < current.len() {
+        let path = current[app.file_menu.index].clone()
+        kept = found.find_index { item => item == path }
+    }
+    app.file_menu.items = found.clone()
+    app.file_menu.index = if app.file_menu.index == 0 { 0 } else { kept ?? 0 }
+    app.file_menu.searching = false
+}
+
+/// The paths to offer for the draft as it is now.
+fn AppState.file_menu_items(app: AppState) -> Vec<str> {
+    let shown: Vec<str> = []
+    if !app.file_menu.open { return shown }
+    let Option.Some((start, query)) = file_trigger(app.composer) else { return shown }
+    if start != app.file_menu.start { return shown }
+    let needle = file_needle(query)
+    for item in app.file_menu.items {
+        if file_rank(file_entry(item), needle) is .Some(_) { shown.push(item.clone()) }
+    }
+    shown
+}
+
+/// The composer text for a path. Quotes keep a path with spaces in one piece.
+fn file_mention(path: str) -> str { if path.contains(" ") { "@\"$path\" " } else { "@$path " } }
+
+/// Let the open menu take a key. False when the key is the composer's.
+fn AppState.file_menu_key(mut app: AppState, key: Key) -> bool {
+    if !app.file_menu.open || key.shift { return false }
+    let items = app.file_menu_items()
+    match key.code {
+        .Esc => {
+            app.file_menu.open = false
+            app.file_menu.searching = false
+            app.file_menu.dismissed = .Some(app.file_menu.start)
+            true
+        }
+        .Up if !items.is_empty() => {
+            app.file_menu.index = sub_sat(app.file_menu.index, 1)
+            true
+        }
+        .Down if !items.is_empty() => {
+            app.file_menu.index = std.num.min(app.file_menu.index + 1, items.len() - 1)
+            true
+        }
+        .Tab | .Enter if !items.is_empty() => {
+            let path = items[std.num.min(app.file_menu.index, items.len() - 1)].clone()
+            app.composer = "${app.composer[0..app.file_menu.start]}${file_mention(path)}"
+            app.file_menu.open = false
+            true
+        }
+        // Tab during a search must not move the focus away.
+        .Tab => app.file_menu.searching
+        _ => false
+    }
+}

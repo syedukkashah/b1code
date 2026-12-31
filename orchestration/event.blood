@@ -33,6 +33,8 @@ pub enum EventPayload {
         workspace_root: Option<str>,
     },
     ProjectDeleted { project_id: str },
+    ProjectArchived { project_id: str },
+    ProjectUnarchived { project_id: str },
 
     ThreadCreated {
         thread_id: str,
@@ -64,6 +66,8 @@ pub enum EventPayload {
         thread_id: str,
         message_id: str,
         text: str,
+        /// Logs written before images were supported do not have it.
+        images: Vec<str> = [],
     },
     ThreadTurnStartRequested {
         thread_id: str,
@@ -113,7 +117,9 @@ pub fn EventPayload.aggregate(p: EventPayload) -> (AggregateKind, str) {
     match p {
         .ProjectCreated { project_id, .. }
         | .ProjectMetaUpdated { project_id, .. }
-        | .ProjectDeleted { project_id } => (.Project, project_id.clone())
+        | .ProjectDeleted { project_id }
+        | .ProjectArchived { project_id }
+        | .ProjectUnarchived { project_id } => (.Project, project_id.clone())
         .ThreadCreated { thread_id, .. }
         | .ThreadDeleted { thread_id }
         | .ThreadArchived { thread_id }

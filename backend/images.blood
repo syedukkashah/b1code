@@ -1,0 +1,57 @@
+// Images sent with a prompt. Codex takes files: `exec --image=<path>` in full access, `localImage`
+// input items in the app server. Claude takes base64 content blocks, which only its stream-json
+// input carries, so a turn with images sends its prompt over stdin in both runtime modes.
+// Checked with codex-cli 0.180.0 and Claude Code 2.1.358 against a local stand-in for their APIs.
+namespace backend
+
+/// An image of a turn. The app checked the content before making one.
+@derive(Eq, Show)
+pub struct TurnImage {
+    /// An absolute path to a file that stays in place for the whole turn.
+    pub path: str,
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: str,
+    /// The file's bytes in base64.
+    pub data: str,
+}
+
+/// Whether b1code can send images to this provider.
+pub fn takes_images(kind: provider.ProviderKind) -> bool { kind is .Codex | .ClaudeAgent }
+
+/// Why this turn's images cannot be sent, if they cannot. Losing one silently would be worse.
+fn image_refusal(a: ProviderAdapter, request: TurnRequest) -> Option<str> {
+    if request.images.is_empty() { return .None }
+    if !takes_images(a.kind()) { return .Some("${a.kind().display_name()} cannot take images here") }
+    if a is .Codex { .. } && request.runtime_mode == .FullAccess {
+        for image in request.images {
+            // `--image` splits its value at commas and has no way to escape one.
+            if image.path.contains(",") {
+                return .Some("Codex cannot take an image whose path has a comma: ${image.path}")
+            }
+        }
+    }
+    .None
+}
+
+/// The user message for Claude's stream-json input, as one line.
+fn claude_user_message(request: TurnRequest) -> str {
+    let content = json_str(request.prompt)
+    if !request.images.is_empty() {
+        let blocks: Vec<str> = request.images.map { image =>
+            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${json_str(image.media_type)},\"data\":${json_str(image.data)}}}"
+        }
+        // The API refuses an empty text block.
+        if !request.prompt.trim().is_empty() { blocks.push("{\"type\":\"text\",\"text\":$content}") }
+        content = "[${std.text.join(blocks, ",")}]"
+    }
+    "{\"type\":\"user\",\"session_id\":\"\",\"message\":{\"role\":\"user\",\"content\":$content},\"parent_tool_use_id\":null}\n"
+}
+
+/// The `input` of Codex's `turn/start`.
+fn codex_input(request: TurnRequest) -> str {
+    let items: Vec<str> = request.images.map { image => "{\"type\":\"localImage\",\"path\":${json_str(image.path)}}" }
+    if items.is_empty() || !request.prompt.trim().is_empty() {
+        items.push("{\"type\":\"text\",\"text\":${json_str(request.prompt)},\"text_elements\":[]}")
+    }
+    "[${std.text.join(items, ",")}]"
+}

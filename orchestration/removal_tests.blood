@@ -1,0 +1,45 @@
+namespace orchestration
+
+test "a running turn blocks delete and archive of its thread and project" {
+    let engine = Engine.new()
+    let (project_id, thread_id) = seed_project_and_thread(mut engine)?
+    let msg_id = engine.mint_id("msg")
+    engine.dispatch(start_turn(thread_id, msg_id, "hello"), 1)?
+    let before = engine.events().len()
+
+    assert rejection(mut engine, .ThreadDelete { thread_id: thread_id.clone() }, 2) == "thread.turn.running"
+    assert rejection(mut engine, .ThreadArchive { thread_id: thread_id.clone() }, 2) == "thread.turn.running"
+    assert rejection(mut engine, .ProjectDelete { project_id: project_id.clone() }, 2) == "thread.turn.running"
+    assert rejection(mut engine, .ProjectArchive { project_id: project_id.clone() }, 2) == "thread.turn.running"
+    assert engine.events().len() == before
+
+    engine.dispatch(.ThreadTurnInterrupt { thread_id: thread_id.clone() }, 3)?
+    engine.dispatch(.ThreadDelete { thread_id }, 4)?
+    engine.dispatch(.ProjectDelete { project_id }, 5)?
+    assert engine.model().projects.is_empty()
+}
+
+test "archiving a project keeps its threads and can be undone" {
+    let engine = Engine.new()
+    let (project_id, thread_id) = seed_project_and_thread(mut engine)?
+    engine.dispatch(.ProjectArchive { project_id: project_id.clone() }, 5)?
+    assert engine.model().projects[0].archived
+    assert engine.model().thread(thread_id).is_some()
+    assert Engine.replay(engine.events()) == engine.model()
+
+    engine.dispatch(.ProjectUnarchive { project_id }, 6)?
+    assert !engine.model().projects[0].archived
+}
+
+// Another instance can delete a thread while this one still streams into it.
+test "events for a deleted thread are ignored on replay" {
+    let engine = Engine.new()
+    let (_, thread_id) = seed_project_and_thread(mut engine)?
+    engine.dispatch(.ThreadDelete { thread_id: thread_id.clone() }, 2)?
+    let log: Vec<Event> = []
+    for event in engine.events() { log.push(event.clone()) }
+    let late = r#"{"v":1,"at":5,"event":{"ThreadMessageSent":{"thread_id":"ID","message_id":"m","text":"late"}}}"#.replace("ID", thread_id)
+    let .Some(event) = decode_event(late, log.len() + 1) else { assert false; return }
+    log.push(event.clone())
+    assert Engine.replay(log).threads.is_empty()
+}

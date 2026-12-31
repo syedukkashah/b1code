@@ -25,6 +25,9 @@ pub fn codex_command(request: TurnRequest) -> std.sys.Command {
             command.args.push(if resume.is_some() { "sandbox_mode=read-only" } else { "read-only" })
         }
     }
+    for image in request.images { command.args.push("--image=${image.path}") }
+    // `--image` takes a list: without the separator the id or the prompt could join it.
+    if !request.images.is_empty() { command.args.push("--") }
     if resume is .Some(id) { command.args.push(id.clone()) }
     command.args.push(request.prompt.clone())
     command.cwd = request.cwd.clone()

@@ -21,6 +21,8 @@ test "every kind of event round-trips on one line" {
         .ProjectCreated { project_id: "p", title: "a\nb", workspace_root: "C:\\x \"y\"" },
         .ProjectMetaUpdated { project_id: "p", title: .None, workspace_root: .Some("ü") },
         .ProjectDeleted { project_id: "p" },
+        .ProjectArchived { project_id: "p" },
+        .ProjectUnarchived { project_id: "p" },
         .ThreadCreated {
             thread_id: "t", project_id: "p", title: "", provider: .OpenCode, model: "m",
             runtime_mode: .FullAccess, interaction_mode: .Plan,

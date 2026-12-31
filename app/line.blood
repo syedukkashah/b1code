@@ -10,10 +10,12 @@ pub struct Span {
     pub fg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
     pub bg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
     pub bold: bool = false,
+    /// What a click on it means (mouse.blood). `.None` takes the meaning of its line.
+    pub hit: Hit = .None,
 }
 
 /// One row of spans.
-pub struct Line { pub spans: Vec<Span>, pub right: bool = false }
+pub struct Line { pub spans: Vec<Span>, pub right: bool = false, pub hit: Hit = .None }
 
 /// Text from a user, a model or a file: escape sequences and control characters are removed.
 pub fn plain(text: str) -> str { terminal.sanitize(text) }
@@ -50,10 +52,11 @@ fn fit_line(line: Line, width: u64, bg: ui.tokens.PackedColor) -> Line {
         let text = take_cells(s.text, width - used)
         used = used + cells(text)
         if text.is_empty() { continue }
-        spans.push(Span { text, fg: s.fg, bg: if s.bg.is_default() { bg } else { s.bg }, bold: s.bold })
+        let hit = if s.hit == Hit.None { line.hit.clone() } else { s.hit.clone() }
+        spans.push(Span { text, fg: s.fg, bg: if s.bg.is_default() { bg } else { s.bg }, bold: s.bold, hit })
     }
     if used < width {
-        let pad = Span { text: std.text.repeat(" ", width - used), bg }
+        let pad = Span { text: std.text.repeat(" ", width - used), bg, hit: line.hit.clone() }
         if line.right { spans.insert(0, move pad) catch { _ => () } } else { spans.push(move pad) }
     }
     Line { spans }

@@ -1,0 +1,143 @@
+// Saved servers: `connections.json` in the data directory, readable only by the user where the
+// system has file modes, because it holds the tokens. Never derive `Show` for these types.
+namespace app
+
+const CONNECTIONS_FILE: str = "connections.json"
+const CONNECTIONS_WAIT_NS: i64 = 2_000_000_000
+
+/// A server the user added. `url` is `ws://host:port` or `wss://host:port`; an empty token means none.
+@derive(Eq, std.Json)
+struct SavedServer { url: str, token: str = "" }
+
+@derive(std.Json)
+struct ConnectionsFile { servers: Vec<SavedServer> }
+
+/// Host and port, for the screen.
+fn SavedServer.label(s: SavedServer) -> str { s.url[(s.url.find("://") ?? 0) + 3..s.url.len()].clone() }
+
+fn SavedServer.is_secure(s: SavedServer) -> bool { s.url.starts_with("wss://") }
+
+/// Whether connecting would send the token readable to anyone on the way.
+fn SavedServer.exposes_token(s: SavedServer) -> bool {
+    if s.is_secure() || s.token.is_empty() { return false }
+    let label = s.label()
+    !is_loopback(label[0..label.find(":") ?? label.len()])
+}
+
+/// The address to dial. It contains the token, as the server expects; never show it.
+fn SavedServer.dial_url(s: SavedServer) -> str {
+    if s.token.is_empty() { return "${s.url}/" }
+    let url = "${s.url}/?token="
+    std.url.encode_component(mut url, s.token)
+    url
+}
+
+fn is_loopback(host: str) -> bool {
+    if host.lower() == "localhost" { return true }
+    match http.parse_ip(host) {
+        .Some(.V4 { addr }) => addr >> 24 == 127
+        _ => false
+    }
+}
+
+/// Read an address as typed or pasted: `host:port`, or a `ws`, `wss`, `http` or `https` URL that may
+/// contain `?token=…`. Returns `.None` if it is not one.
+fn parse_server(text: str) -> Option<SavedServer> {
+    let raw = text.trim().clone()
+    if raw.starts_with("http://") || raw.starts_with("https://") { raw = "ws${raw[4..raw.len()]}" }
+    if !raw.contains("://") { raw = "ws://$raw" }
+    let info = input.parse_server_connection(raw)?
+    for c: u32 in info.host.chars() {
+        let plain_letter = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        // Anything else, such as `@` or an IPv6 address, would be dialed as something else than shown.
+        if !plain_letter && c != '.' && c != '-' { return .None }
+    }
+    let port = std.text.parse_u64(info.port) catch { _ => return .None }
+    if info.host.is_empty() || port == 0 || port > 65535 { return .None }
+    let scheme = if raw.starts_with("wss://") { "wss" } else { "ws" }
+    let token = ""
+    if info.auth_token is .Some(coded) {
+        std.url.decode_component(coded, mut token) catch { _ => token = coded.clone() }
+    }
+    .Some(SavedServer { url: "$scheme://${info.host.lower()}:$port", token })
+}
+
+/// The saved servers. Fails if the file is there but cannot be used.
+fn read_servers(path: str) -> Vec<SavedServer> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? { return [] }
+    let file: ConnectionsFile = std.json.decode(settings_text(path)?)?
+    file.servers
+}
+
+/// Load the servers saved in `data_dir`. `client_id` must be unique to this run.
+fn AppState.attach_servers(mut app: AppState, data_dir: str, client_id: str) needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, CONNECTIONS_FILE)
+    app.remote.client_id = client_id.clone()
+    try { app.remote.servers = read_servers(path)? } catch {
+        _ => app.status = .Some("⚠ Saved servers cannot be read from $path; the file is copied before it changes")
+    }
+    app.remote.path = .Some(path)
+}
+
+/// A change to the saved servers that is not in the file yet.
+struct ServerChange { server: SavedServer, remove: bool }
+
+/// Add `server`, or give the saved one with its address the new token; or remove that one.
+fn AppState.change_server(mut app: AppState, server: SavedServer, remove: bool) {
+    app.remote.servers = changed_servers(app.remote.servers, server, remove)
+    app.remote.changes.push(ServerChange { server: server.clone(), remove })
+}
+
+/// Write the changes since the last call. Each starts from the file as it is now, so that another
+/// running b1code's changes stay.
+fn AppState.save_servers(mut app: AppState) needs { std.sys.Clock, std.sys.Fs } {
+    let changes = std.mem.take(mut app.remote.changes)
+    let .Some(path) = app.remote.path.clone() else { return }
+    for change in changes {
+        try { app.remote.servers = change_servers(path, change.server, change.remove)? } catch {
+            _ => app.status = .Some("⚠ The servers could not be saved to $path")
+        }
+    }
+}
+
+fn changed_servers(servers: Vec<SavedServer>, server: SavedServer, remove: bool) -> Vec<SavedServer> {
+    let next = servers.clone()
+    if remove {
+        next.retain { s => s.url != server.url }
+    } else if next.find_index({ s => s.url == server.url }) is .Some(i) {
+        next[i] = server.clone()
+    } else {
+        next.push(server.clone())
+    }
+    next
+}
+
+fn change_servers(path: str, server: SavedServer, remove: bool) -> Vec<SavedServer> needs {
+    std.sys.Clock, std.sys.Fs,
+} fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { _ => "." })?
+    let lock = std.sys.Fs.lock_path_within(path, std.time.Duration { ns: CONNECTIONS_WAIT_NS })?
+    defer std.sys.Fs.Lock.release(move lock)
+    let saved = read_servers(path) catch {
+        std.json.Bad { .. } => {
+            write_private("$path.corrupt-${now_ms()}", settings_text(path)?)?
+            []
+        }
+        e => fail e
+    }
+    let next = changed_servers(saved, server, remove)
+    write_private(path, "${std.json.encode(ConnectionsFile { servers: next.clone() })}\n")?
+    next
+}
+
+/// Replace `path` by a file that only the user can read.
+fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    file.write_all(std.bytes.of_str(text)) catch {
+        e => {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        }
+    }
+    std.sys.AtomicFile.commit(move file)?
+}

@@ -92,6 +92,11 @@ fn AppState.save(mut app: AppState) needs { std.sys.Clock, std.sys.Fs } {
 
 /// Select the project at `cwd`, adding it if it is new, and its most recently used thread.
 fn AppState.open_directory(mut app: AppState, cwd: str) needs { std.sys.Clock } {
+    if app.remote.is_on() {
+        // A clone that ends while a server is shown. The folder is on this computer.
+        app.status = .Some("Ready: $cwd. Add it in local mode")
+        return
+    }
     let flavor = std.path.host_flavor()
     let found: Option<str> = .None
     for project in app.engine.model().projects {
@@ -105,6 +110,8 @@ fn AppState.open_directory(mut app: AppState, cwd: str) needs { std.sys.Clock } 
         found = app.create_project(title, cwd)
     }
     let .Some(project_id) = found else { return }
+    // Working in its directory again brings an archived project back.
+    if is_archived(app, .Project(project_id.clone())) { app.dispatch(.ProjectUnarchive { project_id: project_id.clone() }) }
     app.selected_project = .Some(project_id.clone())
     app.expanded_projects.insert(project_id.clone())
 

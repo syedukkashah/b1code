@@ -1,0 +1,84 @@
+// The provider settings file: `settings.json` in the data directory (`B1CODE_HOME`, see
+// `input.TuiPaths.home_dir`). t1code keeps these settings on its server; b1code has none.
+//
+// The file is read at startup and again, under a lock, for every write. So a provider changed by
+// another instance in the meantime keeps that change, and a file with parts that cannot be read is
+// copied before it is replaced.
+namespace app
+
+const SETTINGS_FILE: str = "settings.json"
+
+/// Where settings are saved, and the settings last read from or written there.
+struct SettingsStore { path: str, saved: backend.CliSettings }
+
+struct LoadedSettings { store: SettingsStore, problem: Option<str> }
+
+/// The settings file in `data_dir`. A missing file means defaults. So does whatever part of a
+/// damaged file cannot be used; the file itself is left alone.
+fn load_settings(data_dir: str) -> LoadedSettings needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, SETTINGS_FILE)
+    let problem: Option<str> = .None
+    let saved = backend.CliSettings.default()
+    try {
+        if std.sys.Fs.exists(path)? {
+            let decoded = backend.decode_settings(settings_text(path)?)
+            saved = decoded.settings.clone()
+            if !decoded.intact {
+                problem = .Some("⚠ Parts of $path could not be read and use defaults; the file is copied before it changes")
+            }
+        }
+    } catch { e => problem = .Some("⚠ Provider settings use defaults: cannot read $path ($e)") }
+    LoadedSettings { store: SettingsStore { path, saved }, problem }
+}
+
+/// The file's text. Text that is not UTF-8 reads as empty, which is not valid settings.
+fn settings_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.text.from_utf8_slice(bytes.view_of()) catch { _ => "" }
+}
+
+/// Save later changes to where `loaded` came from. The registry already has the settings.
+fn AppState.attach_settings(mut app: AppState, loaded: LoadedSettings) {
+    if loaded.problem is .Some(message) { app.status = .Some(message.clone()) }
+    app.settings.store = .Some(SettingsStore { path: loaded.store.path.clone(), saved: loaded.store.saved.clone() })
+}
+
+/// Write the settings if they changed. On failure they stay unsaved, so the next call retries.
+fn AppState.save_settings(mut app: AppState) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(store) = std.mem.take(mut app.settings.store) else { return }
+    let next = store
+    if app.registry.settings != next.saved {
+        let failure: Option<str> = .None
+        try {
+            let merged = write_settings(next, app.registry.settings)?
+            next.saved = merged.clone()
+            app.registry.settings = merged
+        } catch { e => failure = .Some("⚠ Could not save the provider settings ($e)") }
+        if failure.is_some() { app.status = failure }
+    }
+    app.settings.store = .Some(next)
+}
+
+/// Write `ours`, with the providers not changed since `store.saved` as they are in the file now.
+/// Returns what was written.
+fn write_settings(store: SettingsStore, ours: backend.CliSettings) -> backend.CliSettings needs {
+    std.sys.Clock, std.sys.Fs,
+} fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(store.path) catch { _ => "." })?
+    let lock = std.sys.Fs.lock_path_within(store.path, std.time.Duration { ns: SAVE_WAIT_NS })?
+    defer std.sys.Fs.Lock.release(move lock)
+    let merged = ours.clone()
+    if std.sys.Fs.exists(store.path)? {
+        let current = backend.decode_settings(settings_text(store.path)?)
+        if current.intact {
+            for kind in backend.configurable_providers() {
+                if ours.get(kind) == store.saved.get(kind) { merged.set(kind, current.settings.get(kind)) }
+            }
+        } else {
+            let copy = "${store.path}.corrupt-${now_ms()}"
+            std.sys.Fs.copy_file_with(store.path, copy, std.sys.CopyOptions { overwrite: .FailIfExists })?
+        }
+    }
+    std.sys.Fs.write_atomic(store.path, std.bytes.of_str("${merged.encode()}\n"))?
+    merged
+}

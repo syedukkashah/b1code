@@ -1,0 +1,49 @@
+// Fenced code in a reply: colored by `present.highlight_code` and wrapped at the edge of the pane.
+namespace app
+
+/// Whether a byte continues a character that started before it.
+fn is_utf8_tail(b: u8) -> bool { b >= 128 && b < 192 }
+
+/// Where the row that starts at `from` ends.
+fn code_row_end(content: str, from: u64, line_end: u64, limit: u64) -> u64 {
+    // Printable ASCII, nearly all code, takes a cell per byte and needs no measuring.
+    let at = from
+    let ascii_end = std.num.min(line_end, from + limit)
+    while at < ascii_end && content.byte(at) >= 32 && content.byte(at) < 127 { at += 1 }
+    // A character that combines with the last one belongs to it.
+    if at == line_end || (at == ascii_end && content.byte(at) < 128) { return at }
+
+    // Measure only a piece: a minified file can be a single line of many thousand cells.
+    let piece_end = std.num.min(line_end, from + limit * 8 + 64)
+    while piece_end < line_end && is_utf8_tail(content.byte(piece_end)) { piece_end -= 1 }
+    let head = take_cells(content[from..piece_end].clone(), limit)
+    // A character wider than the row still has to make progress.
+    if head.is_empty() { line_end } else { from + head.len() }
+}
+
+/// Add `content` as rows on the code background. Unlike prose it breaks at the last cell that fits,
+/// so no character, not even a space, goes missing.
+fn code_lines(content: str, language: Option<str>, width: u64, palette: present.Palette, mut lines: Vec<Line>) {
+    if content.is_empty() { return }
+    let runs = present.highlight_code(content, present.resolve_code_block_filetype(language))
+    let limit = std.num.max(sub_sat(width, 2), 1)
+    let run: u64 = 0
+    let from: u64 = 0
+    for raw in content.split("\n") {
+        let line_end = from + raw.len()
+        loop {
+            let row_end = code_row_end(content, from, line_end, limit)
+            let spans: Vec<Span> = [Span { text: " ", fg: palette.text, bg: palette.code_block_bg }]
+            while from < row_end {
+                while runs[run].end <= from { run += 1 }
+                let end = std.num.min(runs[run].end, row_end)
+                spans.push(Span { text: content[from..end].clone(), fg: runs[run].kind.color(palette), bg: palette.code_block_bg })
+                from = end
+            }
+            spans.push(Span { text: " ", fg: palette.text, bg: palette.code_block_bg })
+            lines.push(Line { spans })
+            if from >= line_end { break }
+        }
+        from = line_end + 1
+    }
+}

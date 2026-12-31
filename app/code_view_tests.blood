@@ -1,0 +1,49 @@
+namespace app
+
+fn code_rows(content: str, language: str, width: u64) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    code_lines(content, .Some(language.clone()), width, present.Palette.default_dark(), mut lines)
+    lines
+}
+
+fn row_text(line: Line) -> str {
+    let out = ""
+    for s in line.spans { out.push(s.text) }
+    out
+}
+
+test "code is colored and keeps its indentation when it wraps" {
+    let palette = present.Palette.default_dark()
+    let rows = code_rows("fn f() {\n    \"é日本語\" // c\n\n}", "rust", 12)
+    let texts: Vec<str> = rows.map { row => row_text(row) }
+    assert texts == [" fn f() { ", "     \"é日本 ", " 語\" // c ", "  ", " } "]
+    assert rows[0].spans[1].text == "fn" && rows[0].spans[1].fg == palette.info
+    // A string that wraps keeps its color on the next row.
+    assert rows[2].spans[1].text == "語\"" && rows[2].spans[1].fg == palette.success
+}
+
+test "every row of code fits its width" {
+    for width in 0..9 {
+        for row in code_rows("let 日 = 1\tx", "rust", width) { assert width < 4 || cells(row_text(row)) <= width }
+    }
+}
+
+test "a long reply still draws quickly" {
+    provide { std.sys.Host } {
+        let code = ""
+        for i in 0..5000 { code.push("    let value_$i = call(\"text $i\", $i) // note\n") }
+        let start = std.sys.Clock.now()
+        let rows = code_rows(code, "rust", 100)
+        let took_ms = (std.sys.Clock.now() - start) / 1_000_000
+        let _ = dbg("5000 lines: $took_ms ms")
+        assert rows.len() == 5001
+        // Far above what it takes; a scan that starts over on every line would not make it.
+        assert took_ms < 2000
+
+        let start = std.sys.Clock.now()
+        assert code_rows(std.text.repeat("[1,\"é\"],", 30_000), "json", 100).len() > 2000
+        let took_ms = (std.sys.Clock.now() - start) / 1_000_000
+        let _ = dbg("one long line: $took_ms ms")
+        assert took_ms < 2000
+    }
+}

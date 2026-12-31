@@ -1,0 +1,36 @@
+// A read model owned by a server: the engine shows it instead of building it from its own log.
+namespace orchestration
+
+/// An engine that shows `model`. `run` must be unique among all clients of the server, because
+/// the ids minted here are used there.
+pub fn Engine.mirror(move model: ReadModel, run: str) -> Engine {
+    Engine { sequence: model.snapshot_sequence, model, ids: IdCounter { run: run.clone() } }
+}
+
+/// Replace what a mirror shows. Commands applied ahead of the server's answer are forgotten.
+pub fn Engine.replace_model(mut e: Engine, move model: ReadModel) {
+    e.sequence = model.snapshot_sequence
+    e.model = model
+    e.log = []
+}
+
+/// Apply one message event of the server. A `streaming` message adds text to the one with its id;
+/// the final one replaces the text, unless it is empty.
+pub fn Engine.mirror_message(mut e: Engine, thread_id: str, message: Message) {
+    for thread in mut e.model.threads {
+        if thread.id != thread_id { continue }
+        thread.updated_at = message.updated_at
+        let .Some(i) = thread.find_message_index(message.id) else {
+            thread.messages.push(message.clone())
+            return
+        }
+        if message.streaming {
+            thread.messages[i].text.push(message.text)
+        } else if !message.text.is_empty() {
+            thread.messages[i].text = message.text.clone()
+        }
+        thread.messages[i].streaming = message.streaming
+        thread.messages[i].updated_at = message.updated_at
+        return
+    }
+}

@@ -1,0 +1,160 @@
+namespace backend
+
+fn chosen(id: str, value: str) -> provider.ProviderOptionSelection {
+    provider.ProviderOptionSelection { id: id.clone(), value: .Str(value.clone()) }
+}
+
+/// A full path on this system.
+fn full(name: str) -> str { if std.os.target() is .Windows { "D:\\tools\\$name" } else { "/tools/$name" } }
+
+fn set_up(mode: provider.RuntimeMode, options: Vec<provider.ProviderOptionSelection>) -> TurnRequest {
+    let request = sample_request(mode)
+    request.setup = .Some(CliSetup { binary: "my-cli", env: .Some(["A=1"]), options: options.clone() })
+    request
+}
+
+test "options become flags before the other arguments" {
+    let request = set_up(.FullAccess, [chosen("effort", "high"), chosen("summary", "concise"), chosen("verbosity", "low")])
+    let command = configured(codex_command(request), request, .Codex)
+    assert command.program == "my-cli"
+    assert command.env == .Some(["A=1"])
+    assert command.cwd == request.cwd
+    let flags: Vec<str> = ["--effort", "high", "--reasoning-summary", "concise", "--verbosity", "low"]
+    assert command.args.slice(0, 1) == ["exec"]
+    assert command.args.slice(1, 7) == flags
+    assert command.args.slice(7, command.args.len()) == codex_command(request).args.slice(1, codex_command(request).args.len())
+
+    request.resume = .Some("s-1")
+    let resumed = configured(codex_command(request), request, .Codex)
+    assert resumed.args.slice(0, 2) == ["exec", "resume"]
+    assert resumed.args.slice(2, 8) == flags
+
+    let claude = configured(claude_command(request), request, .ClaudeAgent)
+    // Claude has no such options as a summary or verbosity.
+    assert claude.args.slice(0, 3) == ["--effort", "high", "-p"]
+    assert claude.args.len() == claude_command(request).args.len() + 2
+    assert configured(opencode_command(request), request, .OpenCode).args == opencode_command(request).args
+}
+
+test "a request without settings runs the CLI as before" {
+    let request = sample_request(.FullAccess)
+    assert configured(codex_command(request), request, .Codex) == codex_command(request)
+    assert configured_server(codex_server_command(request), request) == codex_server_command(request)
+    assert codex_turn_options(request) == ""
+    assert codex_thread_options(request) == ""
+}
+
+test "the codex server gets its options in the requests" {
+    let request = set_up(.ApprovalRequired, [chosen("effort", "high"), chosen("summary", "none"), chosen("verbosity", "low")])
+    let command = configured_server(codex_server_command(request), request)
+    assert command.program == "my-cli"
+    assert command.args == ["app-server"]
+    for line in codex_opening(request).lines() { std.json.Value.parse(line)? }
+    assert codex_opening(request).contains(r#""config":{"model_verbosity":"low"}"#)
+    let turn = codex_turn_start(request, "th-1")
+    std.json.Value.parse(turn)?
+    assert turn.contains(r#""effort":"high","summary":"none""#)
+}
+
+test "settings survive a round trip" {
+    let settings = CliSettings.default()
+    let codex = CliConfig.default()
+    codex.enabled = false
+    codex.binary_path = full("codex.exe")
+    codex.home_dir = full("codex \"home\"")
+    codex.custom_models = ["openai/gpt-oss-120b", "x"]
+    codex.set_option("x", "effort", .Some("ultra"))
+    codex.set_option("x", "verbosity", .Some("low"))
+    settings.set(.Codex, codex)
+    let decoded = decode_settings(settings.encode())
+    assert decoded.intact
+    assert decoded.settings == settings
+    assert decoded.settings.get(.Codex).option("x", "effort") == .Some("ultra")
+    assert decode_settings(CliSettings.default().encode()).intact
+}
+
+test "setting an option back to its default forgets it" {
+    let c = CliConfig.default()
+    c.set_option("m", "effort", .Some("low"))
+    c.set_option("m", "effort", .Some("high"))
+    assert c.option("m", "effort") == .Some("high")
+    assert c.option("other", "effort") == .None
+    c.set_option("m", "effort", .None)
+    assert c == CliConfig.default()
+}
+
+test "damaged settings keep what is usable and are not intact" {
+    let broken: Vec<str> = ["", "{", "[]", "null", "{}", r#"{"version":1}"#, r#"{"version":1,"providers":[]}"#,
+        r#"{"version":2,"providers":{}}"#, r#"{"version":1,"providers":{},"later":1}"#,
+        r#"{"version":1,"providers":{"gemini":{}}}"#, r#"{"version":1,"providers":{"codex":3}}"#]
+    for text in broken {
+        let decoded = decode_settings(text)
+        assert !decoded.intact
+        assert decoded.settings == CliSettings.default()
+    }
+    let decoded = decode_settings(r#"{"version":1,"providers":{"claudeAgent":{"enabled":"yes","binaryPath":"--evil","homePath":"relative",
+        "customModels":["good","--bad",7,"good"],"modelOptions":{"good":{"effort":"max","fast":"on"},"m":{"effort":"--evil"}}}}}"#)
+    assert !decoded.intact
+    let expected = CliConfig.default()
+    expected.custom_models = ["good"]
+    expected.set_option("good", "effort", .Some("max"))
+    assert decoded.settings.get(.ClaudeAgent) == expected
+}
+
+test "ids and paths are checked before they reach a command line" {
+    for id in ["claude-opus-5-6[1m]", "openai/gpt-oss-120b", "us.anthropic.claude-v1:0"] { assert is_custom_model_id(id) }
+    for id in ["", "-m", "--model", "two words", "a\nb", "é"] { assert !is_custom_model_id(id) }
+    assert is_binary_path("codex")
+    assert is_binary_path(full("my codex.exe"))
+    for path in ["", "-x", "./codex", "bin/codex", "..\\codex", "C:codex", "a\nb"] { assert !is_binary_path(path) }
+    assert is_home_dir(full("home"))
+    for path in ["", "home", "~/.codex"] { assert !is_home_dir(path) }
+}
+
+test "the environment changes one variable" {
+    let env: Vec<(str, str)> = [("PATH", "p"), ("CODEX_HOME", "old"), ("", "C:=x"), ("=C:", "x")]
+    assert env_with(env, "CODEX_HOME", "new") == ["PATH=p", "CODEX_HOME=new"]
+    if std.os.target() is .Windows { assert env_with([("Codex_Home", "old")], "CODEX_HOME", "new") == ["CODEX_HOME=new"] }
+}
+
+test "the registry applies the settings" {
+    provide { StatusProcess(.Subscribed) } {
+        let settings = CliSettings.default()
+        let codex = CliConfig.default()
+        codex.home_dir = full("home")
+        codex.set_option("m", "effort", .Some("low"))
+        settings.set(.Codex, codex)
+        let claude = CliConfig.default()
+        claude.enabled = false
+        settings.set(.ClaudeAgent, claude)
+        let opencode = CliConfig.default()
+        opencode.binary_path = "claude"
+        settings.set(.OpenCode, opencode)
+        let r = AdapterRegistry.configured(settings, [("PATH", "p")])
+        assert r.is_real(.Codex)
+        // Disabled providers are not started, and another path can make one available.
+        assert !r.is_real(.ClaudeAgent)
+        assert r.is_real(.OpenCode)
+        let setup = r.setup(.Codex, "m")
+        assert setup.binary == "codex"
+        assert setup.env == .Some(["PATH=p", "CODEX_HOME=${full("home")}"])
+        assert setup.options == [chosen("effort", "low")]
+        assert r.setup(.Codex, "other").options.is_empty()
+        assert r.setup(.OpenCode, "m").env == .None
+
+        let seen: Vec<str> = []
+        r.recheck { event =>
+            if event is .CliDetected { kind, available } { seen.push("${kind.id()} $available") }
+            if event is .LoginDetected { kind, status } { seen.push(status.describe(kind)) }
+        }
+        assert seen == ["codex true", "claudeAgent false", "opencode true", "Codex Free", "OpenCode installed"]
+    }
+}
+
+test "effort levels come from the account's model list" {
+    let reply = std.json.Value.parse(r#"{"result":{"data":[{"model":"m","supportedReasoningEfforts":[
+        {"reasoningEffort":"low","description":""},{"reasoningEffort":"--bad"},{"reasoningEffort":"xhigh"}]}]}}"#)?
+    let models = parse_codex_models(reply)
+    assert models[0].efforts == ["low", "xhigh"]
+    assert option_descriptors(.Codex, models[0].efforts)[0].choices == ["low", "xhigh"]
+}

@@ -1,0 +1,465 @@
+// The sidebar's rows and what can be done with them: menus for threads and projects, the delete
+// confirmation and the list of archived items. Ported from t1code `sidebarContextMenu.ts`, without
+// the entries that need a clipboard, an editor or a rename prompt. t1code cannot archive a project;
+// here a project can be archived like a thread.
+//
+// Every menu opens by right click (mouse.blood) and by key: M in the sidebar, or the command palette.
+namespace app
+
+/// Rows of the sidebar above the list: the title and a blank row.
+const SIDEBAR_HEADER_ROWS: u64 = 2
+const MENU_WIDTH: u64 = 28
+const CONFIRM_WIDTH: u64 = 62
+const ARCHIVED_WIDTH: u64 = 64
+
+/// What a menu or a confirmation is about.
+@derive(Eq, Show)
+pub enum SidebarItem { Project(str), Thread(str) }
+
+@derive(Copy, Eq, Show)
+pub enum SidebarAction { Open, NewThread, ToggleExpanded, Archive, Unarchive, Delete, ShowArchived }
+
+/// The popup the sidebar has open. It takes all keys and clicks.
+@derive(Eq, Show)
+pub enum SidebarPopup {
+    None,
+    /// `at` is the clicked cell; opened by key the menu goes to the item's row.
+    Menu { item: SidebarItem, index: u64, at: Option<(u64, u64)> },
+    Confirm { item: SidebarItem, yes: bool },
+    Archived { index: u64 },
+}
+
+@derive(Eq, Show)
+enum SidebarRow { Item(SidebarItem), NoThreads, Archived(u64) }
+
+pub struct SidebarState {
+    pub popup: SidebarPopup = .None,
+    /// The first list row shown.
+    pub scroll: u64 = 0,
+    /// The selection that was last scrolled into view.
+    shown_project: Option<str> = .None,
+    shown_thread: Option<str> = .None,
+}
+
+// --- Rows ---
+
+fn sidebar_rows(app: AppState) -> Vec<SidebarRow> {
+    let rows: Vec<SidebarRow> = []
+    let model = app.engine.model()
+    for project in model.projects {
+        if project.archived { continue }
+        rows.push(.Item(.Project(project.id.clone())))
+        if !app.expanded_projects.contains(project.id) { continue }
+        let threads = model.threads_for_project(project.id)
+        if threads.is_empty() { rows.push(.NoThreads) }
+        for thread in threads { rows.push(.Item(.Thread(thread.id.clone()))) }
+    }
+    let archived = archived_items(app).len()
+    if archived > 0 { rows.push(.Archived(archived)) }
+    rows
+}
+
+/// Archived projects, then archived threads of the other projects. The threads of an archived
+/// project come back with it.
+fn archived_items(app: AppState) -> Vec<SidebarItem> {
+    let items: Vec<SidebarItem> = []
+    let model = app.engine.model()
+    for project in model.projects {
+        if project.archived { items.push(.Project(project.id.clone())) }
+    }
+    for thread in model.threads {
+        if !thread.archived { continue }
+        if model.project(thread.project_id) is .Some(project) && !project.archived {
+            items.push(.Thread(thread.id.clone()))
+        }
+    }
+    items
+}
+
+/// Clamp the scroll offset to the list and bring a changed selection into view.
+fn AppState.scroll_sidebar(mut app: AppState, height: u64) {
+    let rows = sidebar_rows(app)
+    let room = sub_sat(height, SIDEBAR_HEADER_ROWS)
+    let target: Option<SidebarItem> = .None
+    if app.selected_project != app.sidebar.shown_project && app.selected_project is .Some(id) {
+        target = .Some(.Project(id.clone()))
+    }
+    if app.selected_thread != app.sidebar.shown_thread && app.selected_thread is .Some(id) {
+        target = .Some(.Thread(id.clone()))
+    }
+    app.sidebar.shown_project = app.selected_project.clone()
+    app.sidebar.shown_thread = app.selected_thread.clone()
+    if target is .Some(item) && rows.find_index({ row => row == SidebarRow.Item(item.clone()) }) is .Some(at) {
+        if at < app.sidebar.scroll { app.sidebar.scroll = at }
+        if room > 0 && at >= app.sidebar.scroll + room { app.sidebar.scroll = at + 1 - room }
+    }
+    app.sidebar.scroll = std.num.min(app.sidebar.scroll, sub_sat(rows.len(), room))
+}
+
+// --- Selection ---
+
+fn AppState.select_thread(mut app: AppState, thread_id: str) {
+    let .Some(thread) = app.engine.model().thread(thread_id) else { return }
+    let project_id = thread.project_id.clone()
+    app.expanded_projects.insert(project_id.clone())
+    app.selected_project = .Some(project_id)
+    app.selected_thread = .Some(thread_id.clone())
+    app.timeline_scroll = SCROLL_BOTTOM
+    app.focus = .Threads
+}
+
+/// Move the project selection; the list does not wrap.
+fn AppState.step_project(mut app: AppState, forward: bool) {
+    let ids: Vec<str> = []
+    for project in app.engine.model().projects {
+        if !project.archived { ids.push(project.id.clone()) }
+    }
+    if ids.is_empty() { return }
+    let selected = app.selected_project.clone() ?? ""
+    let next = match ids.find_index({ id => id == selected }) {
+        .Some(at) => if forward { std.num.min(at + 1, ids.len() - 1) } else { sub_sat(at, 1) }
+        .None => 0
+    }
+    app.selected_project = .Some(ids[next].clone())
+}
+
+/// The item the sidebar keys act on.
+fn AppState.current_sidebar_item(app: AppState, projects: bool) -> Option<SidebarItem> {
+    if projects {
+        if app.selected_project is .Some(id) { .Some(.Project(id.clone())) } else { .None }
+    } else {
+        if app.selected_thread is .Some(id) { .Some(.Thread(id.clone())) } else { .None }
+    }
+}
+
+// --- Menu ---
+
+/// The title of an item, or `.None` when it no longer exists.
+fn item_title(app: AppState, item: SidebarItem) -> Option<str> {
+    let model = app.engine.model()
+    match item {
+        .Project(id) => if model.project(id) is .Some(project) { .Some(one_row(project.title)) } else { .None }
+        .Thread(id) => if model.thread(id) is .Some(thread) { .Some(one_row(thread.title)) } else { .None }
+    }
+}
+
+fn one_row(text: str) -> str { plain(text).replace("\n", " ") }
+
+fn is_archived(app: AppState, item: SidebarItem) -> bool {
+    let model = app.engine.model()
+    match item {
+        .Project(id) => if model.project(id) is .Some(project) { project.archived } else { false }
+        .Thread(id) => if model.thread(id) is .Some(thread) { thread.archived } else { false }
+    }
+}
+
+fn menu_actions(app: AppState, item: SidebarItem) -> Vec<SidebarAction> {
+    if is_archived(app, item) { return [.Unarchive, .Delete] }
+    match item {
+        .Project(_) => [.NewThread, .ToggleExpanded, .Archive, .Delete, .ShowArchived]
+        .Thread(_) => [.Open, .Archive, .Delete, .ShowArchived]
+    }
+}
+
+fn action_label(app: AppState, item: SidebarItem, action: SidebarAction) -> str {
+    match action {
+        .Open => "Open thread"
+        .NewThread => "New thread"
+        .ToggleExpanded => {
+            let open = if item is .Project(id) { app.expanded_projects.contains(id) } else { false }
+            if open { "Collapse" } else { "Expand" }
+        }
+        .Archive => "Archive"
+        .Unarchive => "Unarchive"
+        .Delete => if item is .Project(_) { "Remove project…" } else { "Delete…" }
+        .ShowArchived => "Show archived…"
+    }
+}
+
+fn AppState.open_menu(mut app: AppState, item: SidebarItem, at: Option<(u64, u64)>) {
+    app.sidebar.popup = .Menu { item: item.clone(), index: 0, at }
+}
+
+/// Open the menu of the selected project or thread.
+fn AppState.open_current_menu(mut app: AppState, projects: bool) {
+    match app.current_sidebar_item(projects) {
+        .Some(item) => app.open_menu(item, .None)
+        .None => { app.status = .Some(if projects { "No project selected" } else { "No thread selected" }) }
+    }
+}
+
+fn AppState.open_archived(mut app: AppState) {
+    if archived_items(app).is_empty() {
+        app.sidebar.popup = .None
+        app.status = .Some("Nothing is archived")
+        return
+    }
+    app.sidebar.popup = .Archived { index: 0 }
+}
+
+fn AppState.run_sidebar_action(mut app: AppState, item: SidebarItem, action: SidebarAction) needs { std.sys.Clock } {
+    app.sidebar.popup = .None
+    match action {
+        .Open => if item is .Thread(id) {
+            app.select_thread(id)
+            app.focus = .Composer
+        }
+        .NewThread => if item is .Project(id) {
+            app.create_thread(id)
+            app.timeline_scroll = SCROLL_BOTTOM
+        }
+        .ToggleExpanded => if item is .Project(id) {
+            app.expanded_projects = present.resolve_project_expansion_on_row_press(app.expanded_projects, id, true)
+        }
+        .Archive => app.archive_item(item)
+        .Unarchive => app.unarchive_item(item)
+        .Delete => app.confirm_delete(item)
+        .ShowArchived => app.open_archived()
+    }
+}
+
+// --- Archive and delete ---
+
+/// Ask before deleting. The answer starts on Cancel, so a second Enter deletes nothing.
+fn AppState.confirm_delete(mut app: AppState, item: SidebarItem) {
+    app.sidebar.popup = .Confirm { item: item.clone(), yes: false }
+}
+
+fn AppState.archive_item(mut app: AppState, item: SidebarItem) needs { std.sys.Clock } {
+    let title = item_title(app, item) ?? ""
+    let events = match item {
+        .Project(id) => app.dispatch(.ProjectArchive { project_id: id.clone() })
+        .Thread(id) => app.dispatch(.ThreadArchive { thread_id: id.clone() })
+    }
+    // No event: dispatch failed and already set the status.
+    if events.is_empty() { return }
+    app.leave_hidden_items()
+    app.status = .Some("Archived \"$title\"")
+}
+
+fn AppState.unarchive_item(mut app: AppState, item: SidebarItem) needs { std.sys.Clock } {
+    let title = item_title(app, item) ?? ""
+    let events = match item {
+        .Project(id) => app.dispatch(.ProjectUnarchive { project_id: id.clone() })
+        .Thread(id) => app.dispatch(.ThreadUnarchive { thread_id: id.clone() })
+    }
+    if events.is_empty() { return }
+    match item {
+        .Project(id) => { app.selected_project = .Some(id.clone()) }
+        .Thread(id) => app.select_thread(id)
+    }
+    app.status = .Some("Unarchived \"$title\"")
+}
+
+/// Delete from the read model, by an event. The files of a project are never touched, and the log
+/// keeps the earlier events of what was deleted.
+fn AppState.delete_item(mut app: AppState, item: SidebarItem) needs { std.sys.Clock } {
+    let title = item_title(app, item) ?? ""
+    let events = match item {
+        .Project(id) => app.dispatch(.ProjectDelete { project_id: id.clone() })
+        .Thread(id) => app.dispatch(.ThreadDelete { thread_id: id.clone() })
+    }
+    if events.is_empty() { return }
+    if item is .Project(id) { app.expanded_projects.remove(id) }
+    app.leave_hidden_items()
+    app.status = .Some(if item is .Project(_) { "Removed project \"$title\"" } else { "Deleted \"$title\"" })
+}
+
+/// Drop a selection that was deleted or archived. No other item is selected in its place: the next
+/// prompt would run in a thread or a directory the user did not choose.
+fn AppState.leave_hidden_items(mut app: AppState) {
+    let model = app.engine.model()
+    let project_gone = if app.selected_project is .Some(id) {
+        if model.project(id) is .Some(project) { project.archived } else { true }
+    } else { false }
+    let thread_gone = if app.selected_thread is .Some(id) {
+        if model.thread(id) is .Some(thread) {
+            let project_shown = if model.project(thread.project_id) is .Some(project) { !project.archived } else { false }
+            thread.archived || !project_shown
+        } else { true }
+    } else { false }
+    if project_gone { app.selected_project = .None }
+    if thread_gone {
+        app.selected_thread = .None
+        app.timeline_scroll = SCROLL_BOTTOM
+    }
+}
+
+// --- Keys ---
+
+/// Handle a key while a sidebar popup is open. Returns false when there is none.
+fn handle_sidebar_popup(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    match app.sidebar.popup.clone() {
+        .None => return false
+        .Menu { item, index, at } => {
+            let actions = menu_actions(app, item)
+            match key.code {
+                .Esc => { app.sidebar.popup = .None }
+                .Up | .Down => {
+                    let next = if key.code == .Up { sub_sat(index, 1) } else { std.num.min(index + 1, actions.len() - 1) }
+                    app.sidebar.popup = .Menu { item: item.clone(), index: next, at }
+                }
+                .Enter => if index < actions.len() { app.run_sidebar_action(item, actions[index]) }
+                _ => ()
+            }
+        }
+        .Confirm { item, yes } => match key.code {
+            .Esc | .Char('n') | .Char('N') => { app.sidebar.popup = .None }
+            .Char('y') | .Char('Y') => app.answer_delete(item, true)
+            .Left | .Right | .Tab | .BackTab => { app.sidebar.popup = .Confirm { item: item.clone(), yes: !yes } }
+            .Enter => app.answer_delete(item, yes)
+            _ => ()
+        }
+        .Archived { index } => {
+            let items = archived_items(app)
+            match key.code {
+                .Esc => { app.sidebar.popup = .None }
+                .Up => { app.sidebar.popup = .Archived { index: sub_sat(index, 1) } }
+                .Down => { app.sidebar.popup = .Archived { index: std.num.min(index + 1, sub_sat(items.len(), 1)) } }
+                .Enter => if index < items.len() { app.open_menu(items[index], .None) }
+                .Delete => if index < items.len() { app.confirm_delete(items[index]) }
+                _ => ()
+            }
+        }
+    }
+    true
+}
+
+fn AppState.answer_delete(mut app: AppState, item: SidebarItem, yes: bool) needs { std.sys.Clock } {
+    app.sidebar.popup = .None
+    if yes { app.delete_item(item) }
+}
+
+/// The sidebar's own keys: M opens the menu, Delete asks to delete.
+fn handle_sidebar_item_key(mut app: AppState, key: Key) {
+    let projects = app.focus == .Projects
+    match key.code {
+        .Char('m') | .Char('M') => app.open_current_menu(projects)
+        .Delete => if app.current_sidebar_item(projects) is .Some(item) { app.confirm_delete(item) }
+        _ => ()
+    }
+}
+
+// --- Drawing ---
+
+fn popup_row(text: str, selected: bool, color: ui.tokens.PackedColor, palette: present.Palette, move hit: Hit) -> Line {
+    let only = if selected {
+        Span { text: text.clone(), fg: palette.selected_text, bg: palette.selection, bold: true }
+    } else {
+        span(text, color)
+    }
+    Line { spans: [move only], hit }
+}
+
+fn draw_sidebar_popup(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
+    match app.sidebar.popup.clone() {
+        .None => ()
+        .Menu { item, index, at } => draw_menu(mut app, mut v, item, index, at, screen_width, screen_height)
+        .Confirm { item, yes } => draw_confirm(mut app, mut v, item, yes, screen_width, screen_height)
+        .Archived { index } => draw_archived(mut app, mut v, index, screen_width, screen_height)
+    }
+}
+
+fn draw_menu(
+    mut app: AppState, mut v: tui.View<backend.ProviderEvent>, item: SidebarItem, index: u64, at: Option<(u64, u64)>,
+    screen_width: u64, screen_height: u64,
+) {
+    let palette = app.palette
+    let actions = menu_actions(app, item)
+    let width = std.num.min(MENU_WIDTH, screen_width)
+    let height = std.num.min(actions.len() + 2, screen_height)
+    let lines: Vec<Line> = []
+    for i in 0..actions.len() {
+        let text = fit_text(" ${action_label(app, item, actions[i])}", sub_sat(width, 2))
+        let color = if actions[i] == .Delete { palette.warning } else { palette.text }
+        lines.push(popup_row(text, i == index, color, palette, .MenuItem(i)))
+    }
+    let title = " ${item_title(app, item) ?? "Gone"} "
+    let popup = boxed(.Some(span(title, palette.accent)), lines, width, height, palette.accent, palette.popup)
+    let origin = at
+    if origin.is_none() && app.hits.find(.Item(item.clone())) is .Some(row) { origin = .Some((4, row + 1)) }
+    let (x, y) = origin ?? popup_origin(width, height, screen_width, screen_height)
+    // Keep the whole menu on screen.
+    let left = std.num.min(x, sub_sat(screen_width, width))
+    let top = std.num.min(y, sub_sat(screen_height, height))
+    app.hits.add_popup(popup, left, top)
+    draw_popup(mut v, "sidebar-menu", popup, left, top, width)
+}
+
+fn draw_confirm(
+    mut app: AppState, mut v: tui.View<backend.ProviderEvent>, item: SidebarItem, yes: bool,
+    screen_width: u64, screen_height: u64,
+) {
+    let palette = app.palette
+    let width = std.num.min(CONFIRM_WIDTH, screen_width)
+    let inner = sub_sat(width, 4)
+    let title = item_title(app, item) ?? ""
+    let (question, detail, verb) = match item {
+        .Project(id) => {
+            let count: u64 = 0
+            for thread in app.engine.model().threads {
+                if thread.project_id == id { count += 1 }
+            }
+            let threads = if count == 1 { "1 thread" } else { "$count threads" }
+            ("Remove project \"$title\" and $threads?", "This cannot be undone. The files in the project folder are not touched.", "Remove")
+        }
+        .Thread(_) => ("Delete thread \"$title\"?", "This cannot be undone. Files in the project folder are not touched.", "Delete")
+    }
+    let lines: Vec<Line> = []
+    for row in wrap_cells(question, inner) { lines.push(line_of(span(" $row", palette.text))) }
+    for row in wrap_cells(detail, inner) { lines.push(line_of(span(" $row", palette.muted))) }
+    lines.push(blank_line())
+    let cancel = popup_row(" Cancel ", !yes, palette.text, palette, .ConfirmButton(false))
+    let confirm = popup_row(" $verb ", yes, palette.warning, palette, .ConfirmButton(true))
+    let buttons: Vec<Span> = [span(" ", palette.text)]
+    for s in cancel.spans { buttons.push(Span { text: s.text.clone(), fg: s.fg, bg: s.bg, bold: s.bold, hit: .ConfirmButton(false) }) }
+    buttons.push(span("  ", palette.text))
+    for s in confirm.spans { buttons.push(Span { text: s.text.clone(), fg: s.fg, bg: s.bg, bold: s.bold, hit: .ConfirmButton(true) }) }
+    buttons.push(span("   ←/→ Enter · y/n", palette.subtle))
+    lines.push(Line { spans: buttons })
+    let height = std.num.min(lines.len() + 2, screen_height)
+    let popup = boxed(.Some(span(" $verb? ", palette.warning)), lines, width, height, palette.warning, palette.popup)
+    let (x, y) = popup_origin(width, height, screen_width, screen_height)
+    app.hits.add_popup(popup, x, y)
+    draw_popup(mut v, "sidebar-confirm", popup, x, y, width)
+}
+
+fn draw_archived(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, index: u64, screen_width: u64, screen_height: u64) {
+    let palette = app.palette
+    let items = archived_items(app)
+    let width = std.num.min(ARCHIVED_WIDTH, screen_width)
+    let height = std.num.min(items.len() + 4, std.num.min(20, screen_height))
+    // Border, a blank row and the key hint take four rows.
+    let room = sub_sat(height, 4)
+    let from = if index >= room { index + 1 - room } else { 0 }
+    let lines: Vec<Line> = []
+    for i in from..std.num.min(from + room, items.len()) {
+        let title = item_title(app, items[i]) ?? ""
+        let text = match items[i] {
+            .Project(_) => " $FOLDER_GLYPH $title"
+            .Thread(id) => " · $title  (${thread_project_title(app, id)})"
+        }
+        lines.push(popup_row(fit_text(text, sub_sat(width, 2)), i == index, palette.text, palette, .ArchivedItem(i)))
+    }
+    lines.push(blank_line())
+    lines.push(line_of(span(" Enter menu · Del delete · Esc close", palette.subtle)))
+    let popup = boxed(.Some(span(" Archived ", palette.accent)), lines, width, height, palette.accent, palette.popup)
+    let (x, y) = popup_origin(width, height, screen_width, screen_height)
+    app.hits.add_popup(popup, x, y)
+    draw_popup(mut v, "sidebar-archived", popup, x, y, width)
+}
+
+fn thread_project_title(app: AppState, thread_id: str) -> str {
+    let model = app.engine.model()
+    if model.thread(thread_id) is .Some(thread) && model.project(thread.project_id) is .Some(project) {
+        one_row(project.title)
+    } else {
+        ""
+    }
+}
+
+/// `text` cut or padded with spaces to `width` cells.
+fn fit_text(text: str, width: u64) -> str {
+    let kept = take_cells(text, width)
+    "$kept${std.text.repeat(" ", sub_sat(width, cells(kept)))}"
+}

@@ -1,0 +1,223 @@
+// The connections panel: `/connect`, or "Connect to a server" in the command palette. Lists local mode
+// and the saved servers, adds and removes servers, and asks before a token goes out in cleartext.
+// t1code's panel (`connectionsPanel.ts`) shows how to attach to its own server; b1code has none.
+namespace app
+
+enum ConnectionsStep {
+    List,
+    Address,
+    Token { url: str },
+    /// Connect to this server although its token can be read on the way?
+    Exposed { server: SavedServer },
+    Remove { server: SavedServer },
+}
+
+pub struct ConnectionsPanel {
+    /// 0 is local mode, then the saved servers, then "Add a server".
+    row: u64 = 0,
+    step: ConnectionsStep = .List,
+    typed: str = "",
+    error: Option<str> = .None,
+}
+
+fn AppState.open_connections(mut app: AppState) {
+    app.remote.panel = ConnectionsPanel {}
+    app.overlay = .Connections
+}
+
+fn AppState.to_connections_list(mut app: AppState) {
+    app.remote.panel.step = .List
+    app.remote.panel.typed = ""
+    app.remote.panel.error = .None
+}
+
+/// Connect, after asking if the token would be readable on the way.
+fn AppState.choose_server(mut app: AppState, server: SavedServer) {
+    if server.exposes_token() {
+        app.remote.panel.step = .Exposed { server: server.clone() }
+        return
+    }
+    app.overlay = .None
+    app.connect_server(server)
+}
+
+/// A key press while the panel is open.
+fn handle_connections(mut app: AppState, key: Key) {
+    let yes = !key.ctrl && !key.alt && (key.code == .Char('y') || key.code == .Char('Y'))
+    match app.remote.panel.step.clone() {
+        .List => handle_connections_list(mut app, key)
+        .Address | .Token { .. } => match key.code {
+            .Esc => app.to_connections_list()
+            .Enter => app.submit_connection_text()
+            .Backspace => { app.remote.panel.typed = without_last_char(app.remote.panel.typed) }
+            .Char(c) => {
+                // AltGr characters arrive with Ctrl and Alt both set.
+                if key.ctrl == key.alt {
+                    let text = ""
+                    push_scalar(mut text, c)
+                    app.type_connection(text)
+                }
+            }
+            _ => ()
+        }
+        .Exposed { server } => {
+            app.to_connections_list()
+            if yes {
+                app.overlay = .None
+                app.connect_server(server)
+            }
+        }
+        .Remove { server } => {
+            app.to_connections_list()
+            if yes {
+                app.change_server(server, true)
+                app.remote.panel.row = 0
+            }
+        }
+    }
+}
+
+fn handle_connections_list(mut app: AppState, key: Key) {
+    let count = app.remote.servers.len()
+    let row = std.num.min(app.remote.panel.row, count + 1)
+    match key.code {
+        .Esc => { app.overlay = .None }
+        .Up => { app.remote.panel.row = sub_sat(row, 1) }
+        .Down => { app.remote.panel.row = std.num.min(row + 1, count + 1) }
+        .Enter => {
+            if row == 0 {
+                app.overlay = .None
+                app.disconnect_server()
+            } else if row <= count {
+                app.choose_server(app.remote.servers[row - 1].clone())
+            } else {
+                app.remote.panel.step = .Address
+            }
+        }
+        .Delete | .Backspace => {
+            if row >= 1 && row <= count { app.remote.panel.step = .Remove { server: app.remote.servers[row - 1].clone() } }
+        }
+        _ => ()
+    }
+}
+
+/// Add typed or pasted text to the open field.
+fn AppState.type_connection(mut app: AppState, text: str) {
+    if app.remote.panel.step is .Address | .Token { .. } {
+        app.remote.panel.typed.push(text)
+        app.remote.panel.error = .None
+    }
+}
+
+fn AppState.submit_connection_text(mut app: AppState) {
+    let typed = app.remote.panel.typed.trim().clone()
+    let step = app.remote.panel.step.clone()
+    if step is .Token { url } {
+        app.add_server(SavedServer { url: url.clone(), token: typed })
+        return
+    }
+    let .Some(server) = parse_server(typed) else {
+        app.remote.panel.error = .Some("Type host:port, or a ws:// or wss:// address")
+        return
+    }
+    if server.token.is_empty() {
+        app.remote.panel.typed = ""
+        app.remote.panel.step = .Token { url: server.url.clone() }
+    } else {
+        app.add_server(server)
+    }
+}
+
+fn AppState.add_server(mut app: AppState, server: SavedServer) {
+    app.change_server(server, false)
+    app.to_connections_list()
+    app.remote.panel.row = 1 + (app.remote.servers.find_index({ s => s.url == server.url }) ?? 0)
+    app.choose_server(server)
+}
+
+/// What the field shows: all of a token, and in an address whatever follows `token=`, is hidden.
+fn hide_token(text: str, is_token: bool) -> str {
+    if !is_token && !text.contains("token=") { return plain(text) }
+    let from = if is_token { 0 } else { (text.find("token=") ?? 0) + 6 }
+    let shown = text[0..from].clone()
+    let hidden = text[from..text.len()].clone()
+    "${plain(shown)}${std.text.repeat("•", cells(plain(hidden)))}"
+}
+
+fn draw_connections(app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
+    let palette = app.palette
+    let width = std.num.min(76, screen_width)
+    let inner = sub_sat(width, 2)
+    let panel = app.remote.panel
+    let lines: Vec<Line> = []
+    let hint = ""
+    let note = ""
+    match panel.step {
+        .List => {
+            let rows: Vec<str> = ["Local mode"]
+            let current: u64 = 0
+            for i in 0..app.remote.servers.len() {
+                let server = app.remote.servers[i]
+                rows.push("${server.label()}${if server.is_secure() { " (wss)" } else { "" }}${if server.token.is_empty() { "" } else { " · token saved" }}")
+                if app.remote.is_on() && app.remote.link.label == server.label() { current = i + 1 }
+            }
+            rows.push("Add a server…")
+            let selected = std.num.min(panel.row, rows.len() - 1)
+            let room = std.num.max(sub_sat(screen_height, 6), 1)
+            let skip = sub_sat(selected + 1, room)
+            for i in 0..rows.len() {
+                if i < skip || i >= skip + room { continue }
+                let text = " ${if i == current { "●" } else { " " }} ${plain(rows[i])}"
+                lines.push(if i == selected {
+                    line_of(Span { text: take_cells(text, inner), fg: palette.selected_text, bg: palette.selection, bold: true })
+                } else {
+                    line_of(span(take_cells(text, inner), palette.text))
+                })
+            }
+            hint = " ↑/↓ select · Enter connect · Del remove · Esc close"
+        }
+        .Address => {
+            lines.push(line_of(span(" Address of the T3 Code server (host:port or ws:// URL)", palette.muted)))
+            lines.push(field_line(hide_token(panel.typed, false), inner, palette))
+            hint = " Enter next · Esc back"
+        }
+        .Token { url } => {
+            lines.push(line_of(span(" Token for $url (empty if it needs none)", palette.muted)))
+            lines.push(field_line(hide_token(panel.typed, true), inner, palette))
+            note = " Saved in connections.json in b1code's data directory, unencrypted."
+            hint = " Enter save and connect · Esc back"
+        }
+        .Exposed { server } => {
+            lines.push(line_of(Span { text: " ⚠ ${server.label()} is not on this computer and ws:// is not encrypted.", fg: palette.warning, bold: true }))
+            lines.push(line_of(span(" Anyone on the network path can read the token and then control the", palette.text)))
+            lines.push(line_of(span(" server and its agents. Use wss:// or an encrypted tunnel instead.", palette.text)))
+            hint = " y send the token anyway · any other key back"
+        }
+        .Remove { server } => {
+            lines.push(line_of(span(" Forget ${server.label()} and its token?", palette.text)))
+            hint = " y remove · any other key back"
+        }
+    }
+    lines.push(blank_line())
+    if panel.error is .Some(message) {
+        lines.push(line_of(span(" $message", palette.warning)))
+    } else if !note.is_empty() {
+        lines.push(line_of(span(note, palette.subtle)))
+    }
+    lines.push(line_of(span(hint, palette.muted)))
+
+    let height = std.num.min(lines.len() + 2, screen_height)
+    let popup = boxed(.Some(span(" Connections ", palette.accent)), lines, width, height, palette.accent, palette.popup)
+    let (x, y) = popup_origin(width, height, screen_width, screen_height)
+    draw_popup(mut v, "connections", popup, x, y, width)
+}
+
+/// An input field that keeps its end in view.
+fn field_line(text: str, width: u64, palette: present.Palette) -> Line {
+    let shown = ""
+    for c: u32 in text.chars() {
+        if cells(shown) >= sub_sat(width, 4) { shown = "" }
+        push_scalar(mut shown, c)
+    }
+    line_of(span(" > $shown▏", palette.text))
+}

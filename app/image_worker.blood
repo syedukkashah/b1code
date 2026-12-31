@@ -1,0 +1,246 @@
+// The worker behind images.blood: the only code that reads images from the disk and the clipboard.
+// Clipboard helpers run directly, not through a shell, and nothing from the user or the clipboard is
+// ever part of their arguments. Ported from t1code `clipboardImage.ts`, which has no Windows helper.
+namespace app
+
+const CLIPBOARD_TIMEOUT_NS: u64 = 15_000_000_000
+const NO_CLIPBOARD_IMAGE: str = "The clipboard has no image"
+
+/// Writes one letter and then its data to stdout: `P` a PNG, `F` the path of a copied file, `N` nothing.
+/// Browsers and screenshot tools offer `PNG`, which keeps transparency; older programs only a bitmap.
+const WINDOWS_CLIPBOARD_SCRIPT: str = r#"$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$out = [Console]::OpenStandardOutput()
+function Send($tag, $bytes) { $out.WriteByte([byte][char]$tag); $out.Write($bytes, 0, $bytes.Length); $out.Flush(); exit 0 }
+$data = [Windows.Forms.Clipboard]::GetDataObject()
+if ($data) {
+  $png = $data.GetData('PNG')
+  if ($png -is [IO.MemoryStream]) { Send 'P' $png.ToArray() }
+  if ($data.GetDataPresent('FileDrop')) {
+    $files = @($data.GetData('FileDrop'))
+    if ($files.Count -gt 0) { Send 'F' ([Text.Encoding]::UTF8.GetBytes($files[0])) }
+  }
+  $image = [Windows.Forms.Clipboard]::GetImage()
+  if ($image) {
+    $stream = New-Object IO.MemoryStream
+    $image.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+    Send 'P' $stream.ToArray()
+  }
+}
+Send 'N' ([byte[]]@())"#
+
+/// Where copies go, and what a pasted path is relative to.
+struct ImageSetup { dir: str, base: str, home: str, system_root: str, wayland: bool }
+
+@derive(Eq, Show)
+struct ImageError { message: str }
+
+fn image_error(message: str) -> ImageError { ImageError { message: message.clone() } }
+
+fn image_setup() -> ImageSetup needs { std.sys.Env, std.sys.Fs } {
+    let paths = input.resolve_tui_paths_from_process()
+    ImageSetup {
+        dir: paths.images_dir.clone(),
+        base: std.path.resolve(".") catch { _ => "." },
+        home: paths.user_home_dir.clone(),
+        system_root: env_or("SystemRoot", "C:\\Windows"),
+        wayland: !env_or("WAYLAND_DISPLAY", "").is_empty(),
+    }
+}
+
+/// Read images until `jobs` closes.
+fn run_image_jobs(
+    setup: ImageSetup,
+    jobs: std.sync.Channel<ImageJob>,
+    reports: std.sync.Channel<ImageReport>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        if job is .Discard { path } {
+            discard_image(path)
+            continue
+        }
+        let _ = reports.send(load_image(setup, job))
+    }
+}
+
+/// Delete the copy of an image that was never sent.
+fn discard_image(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { _ => () }
+}
+
+fn load_image(setup: ImageSetup, job: ImageJob) -> ImageReport needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    try {
+        match job {
+            .File { path, pasted } => {
+                let full = absolute_path(path, setup.base, setup.home)
+                let .Some(bytes) = read_image_file(full)? else { return .Missing { pasted: pasted.clone() } }
+                .Loaded(store_image(setup.dir, file_stem(full), bytes)?)
+            }
+            _ => {
+                let (stem, bytes) = read_clipboard(setup)?
+                .Loaded(store_image(setup.dir, stem, bytes)?)
+            }
+        }
+    } catch {
+        e => .Failed { message: e.message.clone() }
+    }
+}
+
+// --- Files ---
+
+/// The bytes of an image file; `.None` if there is no such file.
+fn read_image_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { ImageError } {
+    let name = image_name(path)
+    try {
+        let real = std.path.resolve(path)?
+        let stat = std.sys.Fs.stat(real)?
+        if stat.kind != .File { fail image_error("$name is not a file") }
+        // Look at the size first: the file could be huge.
+        if stat.len > MAX_IMAGE_BYTES { fail too_large(name) }
+        .Some(std.sys.Fs.read(real)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .None }
+            fail image_error("Cannot read $name: ${kind.message()}")
+        }
+        _ => ?
+    }
+}
+
+fn too_large(name: str) -> ImageError { image_error("$name is larger than ${image_size(MAX_IMAGE_BYTES)}") }
+
+/// The type of an image, from its first bytes: a file name proves nothing.
+fn media_type(bytes: [u8]) -> Option<(str, str)> {
+    if starts(bytes, 0, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return .Some(("image/png", "png")) }
+    if starts(bytes, 0, [0xFF, 0xD8, 0xFF]) { return .Some(("image/jpeg", "jpg")) }
+    // `GIF8`
+    if starts(bytes, 0, [0x47, 0x49, 0x46, 0x38]) { return .Some(("image/gif", "gif")) }
+    // `RIFF`, a size, `WEBP`
+    if starts(bytes, 0, [0x52, 0x49, 0x46, 0x46]) && starts(bytes, 8, [0x57, 0x45, 0x42, 0x50]) { return .Some(("image/webp", "webp")) }
+    .None
+}
+
+fn starts(bytes: [u8], at: u64, magic: Vec<u8>) -> bool {
+    if bytes.len() < at + magic.len() { return false }
+    for i in 0..magic.len() {
+        if bytes[at + i] != magic[i] { return false }
+    }
+    true
+}
+
+/// The name of a file without its extension, reduced to characters that are safe everywhere: Codex
+/// splits its `--image` list at commas.
+fn file_stem(path: str) -> str {
+    let name = path[leaf_start(path)..path.len()].clone()
+    let end = name.rfind(".") ?? name.len()
+    let stem = ""
+    for b in std.bytes.of_str(name[0..end]) {
+        if stem.len() == 40 { break }
+        let safe = is_letter(b) || (b >= 48 && b <= 57) || b == 45 || b == 95
+        if safe { push_scalar(mut stem, b.to_u32()) } else if !stem.ends_with("-") { stem.push("-") }
+    }
+    if stem.replace("-", "").is_empty() { "image" } else { stem }
+}
+
+/// Check an image and keep a copy, which the message goes on naming after the original is gone.
+fn store_image(dir: str, stem: str, bytes: Vec<u8>) -> Attachment needs { std.sys.Fs, std.sys.Random } fails { ImageError } {
+    if bytes.len() > MAX_IMAGE_BYTES { fail too_large("The image") }
+    let .Some((media_type, extension)) = media_type(bytes) else {
+        fail image_error("Not a PNG, JPEG, GIF or WebP image")
+    }
+    try {
+        let id = std.enc.hex_str(std.sys.Random.bytes(6)?)
+        let path = std.path.join_in(std.path.host_flavor(), dir, "$stem-$id.$extension")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(path, bytes)?
+        Attachment { path, media_type, bytes: bytes.len(), data: std.enc.base64_str(bytes, .Standard) }
+    } catch {
+        std.sys.IoError { kind, .. } => fail image_error("Cannot keep the image in $dir: ${kind.message()}")
+        _ => fail image_error("No random numbers to name the image")
+    }
+}
+
+// --- The clipboard ---
+
+/// The image on the clipboard, and what to call it.
+fn read_clipboard(setup: ImageSetup) -> (str, Vec<u8>) needs { std.sys.Process, std.sys.Fs } fails { ImageError } {
+    match std.os.target() {
+        .Windows => {
+            let program = "${setup.system_root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+            let args: Vec<str> = ["-NoProfile", "-NonInteractive", "-Sta", "-Command", WINDOWS_CLIPBOARD_SCRIPT.clone()]
+            windows_clipboard(run_helper(program, args, MAX_IMAGE_BYTES + 1)?)?
+        }
+        .MacOs => ("clipboard", macos_clipboard()?)
+        _ => ("clipboard", linux_clipboard(setup.wayland)?)
+    }
+}
+
+/// What a clipboard helper printed.
+fn run_helper(program: str, args: Vec<str>, limit: u64) -> Vec<u8> needs { std.sys.Process } fails { ImageError } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.timeout_ns = CLIPBOARD_TIMEOUT_NS
+    let output = std.sys.run_bytes(command, limit) catch {
+        e => {
+            if e.kind == .TimedOut { fail image_error("The clipboard did not answer in time") }
+            fail image_error("Cannot read the clipboard with $program: ${e.kind.message()}")
+        }
+    }
+    if output.truncated { fail too_large("The clipboard image") }
+    if output.status is .Code { code: 0 } { return output.stdout.clone() }
+    let reason = std.text.from_utf8_lossy(output.stderr).trim().split("\n")[0].trim()
+    fail image_error(if reason.is_empty() { "Cannot read the clipboard with $program" } else { "Cannot read the clipboard: $reason" })
+}
+
+/// Take apart what `WINDOWS_CLIPBOARD_SCRIPT` wrote.
+fn windows_clipboard(output: Vec<u8>) -> (str, Vec<u8>) needs { std.sys.Fs } fails { ImageError } {
+    if output.is_empty() { fail image_error(NO_CLIPBOARD_IMAGE) }
+    let rest: Vec<u8> = output[1..output.len()].to_vec()
+    match output[0] {
+        // 'P'
+        80 => ("clipboard", rest)
+        // 'F'
+        70 => {
+            let path = std.text.from_utf8_lossy(rest)
+            let .Some(bytes) = read_image_file(path)? else { fail image_error("The copied file is gone") }
+            (file_stem(path), bytes)
+        }
+        _ => fail image_error(NO_CLIPBOARD_IMAGE)
+    }
+}
+
+/// AppleScript prints image data as `«data PNGf89504E47…»`.
+fn macos_clipboard() -> Vec<u8> needs { std.sys.Process } fails { ImageError } {
+    let printed = run_helper("/usr/bin/osascript", ["-e", "the clipboard as «class PNGf»"], MAX_IMAGE_BYTES * 2 + 64) catch {
+        // The script fails when nothing on the clipboard can become a PNG.
+        e => fail if e.message.contains("-1700") { image_error(NO_CLIPBOARD_IMAGE) } else { e }
+    }
+    applescript_png(std.text.from_utf8_lossy(printed))?
+}
+
+fn applescript_png(printed: str) -> Vec<u8> fails { ImageError } {
+    let at = printed.find("PNGf") catch { _ => fail image_error(NO_CLIPBOARD_IMAGE) }
+    let end = printed.find("»") ?? printed.len()
+    if end < at + 4 { fail image_error(NO_CLIPBOARD_IMAGE) }
+    std.enc.hex_decode_vec(printed[at + 4..end].trim()) catch { _ => fail image_error("The clipboard image is damaged") }
+}
+
+fn linux_clipboard(wayland: bool) -> Vec<u8> needs { std.sys.Process } fails { ImageError } {
+    let program = if wayland { "wl-paste" } else { "xclip" }
+    let listing: Vec<str> = if wayland { ["--list-types"] } else { ["-selection", "clipboard", "-t", "TARGETS", "-o"] }
+    let listed = run_helper(program, listing, 65536)?
+    let .Some(kind) = offered_type(std.text.from_utf8_lossy(listed)) else { fail image_error(NO_CLIPBOARD_IMAGE) }
+    let reading: Vec<str> = if wayland { ["--no-newline", "--type", kind] } else { ["-selection", "clipboard", "-t", kind, "-o"] }
+    run_helper(program, reading, MAX_IMAGE_BYTES)?
+}
+
+/// The best image type among those the clipboard offers. The result is one of our own strings.
+fn offered_type(listed: str) -> Option<str> {
+    for kind in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        for line in listed.lines() {
+            if line.trim().lower() == kind { return .Some(kind.clone()) }
+        }
+    }
+    .None
+}

@@ -135,12 +135,15 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
         return
     }
     app.quit_armed = false
-    if handle_approval(mut app, key) { return }
+    if handle_approval(mut app, key) || handle_sidebar_popup(mut app, key) { return }
 
     // Overlays intercept input first.
     match app.overlay {
         .CommandPalette => return handle_command_palette(mut app, key)
         .ModelPicker => return handle_model_picker(mut app, key)
+        .Settings => return handle_settings(mut app, key)
+        .Connections => return handle_connections(mut app, key)
+        .ProjectEntry => return handle_project_entry(mut app, key)
         .None => ()
     }
 
@@ -156,8 +159,13 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
         return
     }
 
+    if app.focus != .Terminal && is_image_paste_key(key) { return app.paste_image() }
+    if app.focus == .Composer && app.file_menu_key(key) { return }
+
     // Esc: close/blur back to the composer.
     if key.code == .Esc {
+        // On a server, Escape in the composer interrupts the turn.
+        if app.focus == .Composer { app.interrupt_remote() }
         app.focus = .Composer
         return
     }
@@ -184,12 +192,20 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
 /// saw separate key presses, so newlines are kept instead of submitting the draft.
 pub fn handle_paste(mut app: AppState, text: str) {
     app.quit_armed = false
-    if app.approval.is_some() { return }
+    if app.approval.is_some() || app.sidebar.popup != SidebarPopup.None { return }
     let one_line = plain(text).replace("\n", " ")
     if app.overlay == .CommandPalette {
         app.command_palette_query.push(one_line)
         app.command_palette_index = 0
+        app.open_typed_path()
+    } else if app.overlay == .ProjectEntry {
+        app.insert_entry_text(one_line)
+    } else if app.overlay == .Settings {
+        app.paste_setting(one_line)
+    } else if app.overlay == .Connections {
+        app.type_connection(one_line)
     } else if app.overlay == .None && app.focus == .Composer {
+        if app.paste_image_paths(text) { return }
         app.composer.push(plain(text))
         app.slash_menu_index = 0
     } else if app.overlay == .None && app.focus == .Terminal {
@@ -198,7 +214,7 @@ pub fn handle_paste(mut app: AppState, text: str) {
 }
 
 fn handle_ctrl_c(mut app: AppState) {
-    if app.stop_terminal_command() { return }
+    if app.stop_terminal_command() || app.stop_clone() { return }
     if app.quit_armed {
         app.should_quit = true
         return
@@ -246,6 +262,7 @@ fn handle_command_palette(mut app: AppState, key: Key) needs { std.sys.Clock } {
         .Char(c) => {
             push_scalar(mut app.command_palette_query, c)
             app.command_palette_index = 0
+            app.open_typed_path()
         }
         _ => ()
     }
@@ -297,7 +314,11 @@ fn handle_composer(mut app: AppState, key: Key) needs { std.sys.Clock } {
             }
             .Tab | .Enter => {
                 if app.slash_menu_index < items.len() { app.composer = items[app.slash_menu_index].template.clone() }
-                if key.code == .Enter { app.slash_menu_index = 0 }
+                if key.code == .Enter {
+                    app.slash_menu_index = 0
+                    // These ask for their arguments themselves.
+                    if app.composer.trim() == "/clone" || app.composer == "/settings" || is_remote_command(app.composer) { app.submit_composer() }
+                }
                 return
             }
             _ => ()
@@ -313,7 +334,13 @@ fn handle_composer(mut app: AppState, key: Key) needs { std.sys.Clock } {
                 app.slash_menu_index = 0
             }
         }
-        .Backspace => { app.composer = without_last_char(app.composer) }
+        .Backspace => {
+            if app.composer.is_empty() && !app.images.list.is_empty() {
+                app.remove_image(app.images.list.len() - 1)
+            } else {
+                app.composer = without_last_char(app.composer)
+            }
+        }
         .Char(c) => {
             push_scalar(mut app.composer, c)
             app.slash_menu_index = 0
@@ -343,11 +370,10 @@ fn handle_terminal(mut app: AppState, key: Key) {
 
 fn handle_sidebar(mut app: AppState, key: Key) {
     match key.code {
-        .Up => app.step_thread(false)
-        .Down => app.step_thread(true)
+        .Up | .Down => if app.focus == .Projects { app.step_project(key.code == .Down) } else { app.step_thread(key.code == .Down) }
         .Left | .Right => app.toggle_selected_project()
         .Enter => { app.focus = .Composer }
-        _ => ()
+        _ => handle_sidebar_item_key(mut app, key)
     }
 }
 

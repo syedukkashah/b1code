@@ -1,0 +1,245 @@
+namespace app
+
+const COLS: u16 = 120
+const ROWS: u16 = 40
+
+/// The cell where `needle` starts in the current frame.
+fn cell_of(mut app: AppState, needle: str) -> (u64, u64) needs { std.sys.Clock } {
+    let row: u64 = 0
+    for line in render_text(mut app, COLS, ROWS).lines() {
+        let parts = line.split(needle)
+        if parts.len() > 1 { return (cells(parts[0]), row) }
+        row += 1
+    }
+    assert "not on screen: $needle" == ""
+    (0, 0)
+}
+
+/// Send a mouse report as the terminal does: button code `cb` at a 0-based cell.
+fn report(mut app: AppState, cb: u64, at: (u64, u64)) -> bool needs { std.sys.Clock } {
+    let screen = tui.TestApp.new<backend.ProviderEvent>(COLS, ROWS)
+    let changed = false
+    let text = "\u{1b}[<$cb;${at.0 + 1};${at.1 + 1}M"
+    for event in screen.feed_bytes(std.bytes.of_str(text)) {
+        if event is .Mouse { kind, button, col, row, .. } {
+            changed = handle_mouse(mut app, kind, button, col.to_u64(), row.to_u64())
+        }
+    }
+    changed
+}
+
+fn click(mut app: AppState, needle: str) needs { std.sys.Clock } {
+    let at = cell_of(mut app, needle)
+    assert report(mut app, 0, at)
+}
+
+fn right_click(mut app: AppState, needle: str) needs { std.sys.Clock } {
+    let at = cell_of(mut app, needle)
+    assert report(mut app, 2, at)
+}
+
+/// The demo app with a second thread, "Beta", next to "Alpha", which is selected.
+fn two_threads() -> AppState needs { std.sys.Clock } {
+    let app = demo()
+    let first = app.selected_thread.clone() ?? ""
+    app.dispatch(.ThreadMetaUpdate { thread_id: first.clone(), title: .Some("Alpha"), model: .None })
+    let second = app.create_thread(app.selected_project.clone() ?? "") ?? ""
+    app.dispatch(.ThreadMetaUpdate { thread_id: second, title: .Some("Beta"), model: .None })
+    app.select_thread(first)
+    app.focus = .Composer
+    app
+}
+
+fn active_title(app: AppState) -> str {
+    if app.active_thread() is .Some(thread) { thread.title.clone() } else { "" }
+}
+
+test "a click selects a thread, a project and the composer" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        click(mut app, "Beta")
+        assert active_title(app) == "Beta"
+        assert app.focus == .Threads
+
+        click(mut app, "playground")
+        assert app.focus == .Projects
+        let .Some(project) = app.engine.model().project(app.selected_project.clone() ?? "") else { assert false; return }
+        assert project.title == "playground"
+        // The selected thread stays open, as in t1code.
+        assert active_title(app) == "Beta"
+
+        click(mut app, "Ask anything or @tag")
+        assert app.focus == .Composer
+    }
+}
+
+test "a second click on a project collapses it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        assert render_text(mut app, COLS, ROWS).contains("Beta")
+        click(mut app, "demo")
+        assert !render_text(mut app, COLS, ROWS).contains("Beta")
+        click(mut app, "demo")
+        assert render_text(mut app, COLS, ROWS).contains("Beta")
+    }
+}
+
+test "the composer's labels and send button react to clicks" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        click(mut app, "│ Full access")
+        assert app.draft_runtime == .FullAccess // the separator is no button
+        let (col, row) = cell_of(mut app, "│ Full access")
+        report(mut app, 0, (col + 3, row))
+        assert app.draft_runtime == .ApprovalRequired
+
+        app.composer = "ship it"
+        click(mut app, " $SEND_GLYPH ")
+        assert app.is_streaming()
+        assert app.take_pending().is_some()
+
+        // A running turn cannot be stopped, and the click says so.
+        click(mut app, " $STOP_GLYPH ")
+        assert app.is_streaming()
+        assert app.status == Option.Some("A running turn cannot be stopped yet")
+    }
+}
+
+test "clicks drive the command palette and the model picker" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.run_command("commandPalette.toggle")
+        click(mut app, "Command Palette")
+        assert app.overlay == .CommandPalette
+        click(mut app, "Open model picker")
+        assert app.overlay == .ModelPicker
+
+        app.model_picker_model = 0
+        click(mut app, "Claude ")
+        assert app.model_picker_provider == 1
+        let name = app.catalog()[1].models[1].name.clone()
+        click(mut app, name)
+        assert app.overlay == .None
+        assert app.draft_model == app.catalog()[1].models[1].slug
+
+        // A click outside closes without a choice.
+        app.run_command("commandPalette.toggle")
+        click(mut app, "B1 Code")
+        assert app.overlay == .None
+    }
+}
+
+test "a click completes a slash command" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "/"
+        let items = slash_menu_items(app)
+        let .Some(i) = items.find_index({ item => item.command == "runtime" }) else { assert false; return }
+        assert i != app.slash_menu_index
+        click(mut app, "/runtime")
+        assert app.focus == .Composer
+        assert app.composer == items[i].template
+    }
+}
+
+test "the wheel scrolls what is under the pointer" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        let .Some(thread_id) = app.selected_thread.clone() else { assert false; return }
+        for i in 0..40 {
+            app.dispatch(.ThreadActivityAppend {
+                thread_id: thread_id.clone(), activity_id: "a$i", tone: "info", summary: "row $i", turn_id: .None,
+            })
+        }
+        app.timeline_scroll = SCROLL_BOTTOM
+        render_text(mut app, COLS, ROWS)
+        let bottom = app.timeline_scroll
+        assert bottom > 0
+        report(mut app, 64, (80, 10))
+        assert app.timeline_scroll == bottom - WHEEL_ROWS
+        report(mut app, 65, (80, 10))
+        render_text(mut app, COLS, ROWS)
+        assert app.timeline_scroll == bottom
+
+        for i in 0..60 { app.create_project("extra-$i", "/tmp/extra-$i") }
+        render_text(mut app, COLS, ROWS)
+        report(mut app, 65, (3, 10))
+        render_text(mut app, COLS, ROWS)
+        assert app.sidebar.scroll == WHEEL_ROWS
+        assert app.timeline_scroll == bottom
+        for _ in 0..80 { report(mut app, 65, (3, 10)) }
+        assert render_text(mut app, COLS, ROWS).contains("extra-59")
+        // A row that scrolled is still the row that is clicked.
+        click(mut app, "extra-59")
+        let .Some(project) = app.engine.model().project(app.selected_project.clone() ?? "") else { assert false; return }
+        assert project.title == "extra-59"
+    }
+}
+
+test "pointer movement, drags and releases change nothing" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        let at = cell_of(mut app, "Beta")
+        assert !report(mut app, 35, at)
+        assert !report(mut app, 32, at)
+        assert !report(mut app, 1, at) // middle button
+        assert active_title(app) == "Alpha"
+    }
+}
+
+test "a click never answers an approval request" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.composer = "go"
+        app.submit_composer()
+        app.apply_provider_event(.ApprovalRequested { id: "r", summary: "rm file" })
+        let at = cell_of(mut app, "y allow once")
+        assert !report(mut app, 0, at)
+        assert !report(mut app, 2, at)
+        assert app.approval.is_some()
+        assert app.approval_answer.is_none()
+    }
+}
+
+test "right click archives a thread and the archived list brings it back" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        right_click(mut app, "Beta")
+        assert active_title(app) == "Alpha"
+        click(mut app, " Archive ")
+        assert app.sidebar.popup == .None
+        let text = render_text(mut app, COLS, ROWS)
+        assert text.contains("▸ Archived (1)")
+        assert active_title(app) == "Alpha"
+
+        click(mut app, "▸ Archived (1)")
+        right_click(mut app, "· Beta  (demo)")
+        click(mut app, "Unarchive")
+        assert active_title(app) == "Beta"
+        assert !render_text(mut app, COLS, ROWS).contains("Archived (")
+    }
+}
+
+test "right click deletes a thread only after the confirmation" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        right_click(mut app, "Beta")
+        click(mut app, "Delete…")
+        assert app.engine.model().threads.len() == 2
+        click(mut app, " Cancel ")
+        assert app.engine.model().threads.len() == 2
+
+        right_click(mut app, "Beta")
+        click(mut app, "Delete…")
+        // Outside the box means no.
+        click(mut app, "B1 Code")
+        assert app.engine.model().threads.len() == 2
+
+        right_click(mut app, "Beta")
+        click(mut app, "Delete…")
+        let (col, row) = cell_of(mut app, "Cancel    Delete")
+        report(mut app, 0, (col + 11, row))
+        assert app.engine.model().threads.len() == 1
+        assert active_title(app) == "Alpha"
+    }
+}

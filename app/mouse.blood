@@ -1,0 +1,209 @@
+// Mouse routing. Drawing records what every cell stands for in a `HitMap`: a `Span` or `Line` names
+// its `Hit`, so the layout is written down only once. A click looks its cell up there and does
+// what the matching key does.
+namespace app
+
+/// How many rows one wheel step scrolls.
+const WHEEL_ROWS: u64 = 3
+
+const LEFT_BUTTON: u8 = 0
+const RIGHT_BUTTON: u8 = 2
+
+/// What a cell stands for.
+@derive(Eq, Show)
+pub enum Hit {
+    None,
+    // Panes
+    Sidebar, Timeline, Composer, Terminal,
+    /// A popup's border and inert rows: a click there does nothing.
+    Popup,
+    // Sidebar
+    Item(SidebarItem), ArchivedLink, MenuItem(u64), ConfirmButton(bool), ArchivedItem(u64),
+    // Composer
+    Model, Runtime, Send, SlashItem(u64), Image(u64),
+    // Overlays
+    PaletteItem(u64), PickerProvider(u64), PickerModel(u64),
+}
+
+struct HitArea { x: u64, y: u64, width: u64, height: u64, hit: Hit }
+
+/// What the last frame showed where. Later areas lie on top.
+pub struct HitMap { areas: Vec<HitArea> = [] }
+
+fn HitMap.add_area(mut m: HitMap, x: u64, y: u64, width: u64, height: u64, move hit: Hit) {
+    m.areas.push(HitArea { x, y, width, height, hit })
+}
+
+/// Add the spans of finished `lines` that were drawn from `x`, `y`.
+fn HitMap.add_lines(mut m: HitMap, lines: Vec<Line>, x: u64, y: u64) {
+    for i in 0..lines.len() {
+        let at = x
+        for s in lines[i].spans {
+            let width = cells(s.text)
+            if s.hit != Hit.None { m.add_area(at, y + i, width, 1, s.hit.clone()) }
+            at = at + width
+        }
+    }
+}
+
+/// Add a popup: it covers what lies below it.
+fn HitMap.add_popup(mut m: HitMap, lines: Vec<Line>, x: u64, y: u64) {
+    if lines.is_empty() { return }
+    let width: u64 = 0
+    for s in lines[0].spans { width = width + cells(s.text) }
+    m.add_area(x, y, width, lines.len(), .Popup)
+    m.add_lines(lines, x, y)
+}
+
+pub fn HitMap.at(m: HitMap, col: u64, row: u64) -> Hit {
+    let i = m.areas.len()
+    while i > 0 {
+        i = i - 1
+        let area = m.areas[i]
+        if col >= area.x && col - area.x < area.width && row >= area.y && row - area.y < area.height {
+            return area.hit.clone()
+        }
+    }
+    .None
+}
+
+/// The row where `hit` was drawn.
+fn HitMap.find(m: HitMap, hit: Hit) -> Option<u64> {
+    for area in m.areas {
+        if area.hit == hit { return .Some(area.y) }
+    }
+    .None
+}
+
+/// Handle a mouse event. Returns whether anything may have changed: the terminal also reports every
+/// movement of the pointer, which must not cause a redraw.
+pub fn handle_mouse(mut app: AppState, kind: u8, button: u8, col: u64, row: u64) -> bool needs { std.sys.Clock } {
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        handle_wheel(mut app, kind == terminal.MOUSE_SCROLL_UP, app.hits.at(col, row))
+        return true
+    }
+    if kind != terminal.MOUSE_PRESS || (button != LEFT_BUTTON && button != RIGHT_BUTTON) { return false }
+    app.quit_armed = false
+    // A request can open under the pointer, so a click never answers it.
+    if app.approval.is_some() { return false }
+    let hit = app.hits.at(col, row)
+    if button == RIGHT_BUTTON { handle_right_click(mut app, hit, col, row) } else { handle_click(mut app, hit) }
+    true
+}
+
+fn handle_wheel(mut app: AppState, up: bool, hit: Hit) needs { std.sys.Clock } {
+    let key = Key { code: if up { .Up } else { .Down } }
+    if handle_approval(mut app, key) || handle_sidebar_popup(mut app, key) { return }
+    if app.overlay != .None {
+        if app.overlay == .CommandPalette { handle_command_palette(mut app, key) }
+        if app.overlay == .ModelPicker { handle_model_picker(mut app, key) }
+        return
+    }
+    match hit {
+        .Sidebar | .Item(_) | .ArchivedLink => {
+            // Drawing clamps the position.
+            app.sidebar.scroll = if up { sub_sat(app.sidebar.scroll, WHEEL_ROWS) } else { app.sidebar.scroll + WHEEL_ROWS }
+        }
+        .Timeline => if up { app.timeline_scroll = sub_sat(app.timeline_scroll, WHEEL_ROWS) } else { scroll_down(mut app, WHEEL_ROWS) }
+        .Terminal => {
+            app.terminal.scroll = if up { app.terminal.scroll + WHEEL_ROWS } else { sub_sat(app.terminal.scroll, WHEEL_ROWS) }
+        }
+        _ => ()
+    }
+}
+
+fn handle_right_click(mut app: AppState, hit: Hit, col: u64, row: u64) {
+    if app.overlay != .None { return }
+    let archived = if app.sidebar.popup is .Archived { .. } { true } else { false }
+    if hit is .ArchivedItem(i) && archived {
+        let items = archived_items(app)
+        if i < items.len() { app.open_menu(items[i], .Some((col, row))) }
+        return
+    }
+    app.sidebar.popup = .None
+    if hit is .Item(item) { app.open_menu(item, .Some((col, row))) }
+}
+
+fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
+    if app.sidebar.popup != SidebarPopup.None {
+        click_sidebar_popup(mut app, hit)
+        return
+    }
+    if app.overlay != .None {
+        click_overlay(mut app, hit)
+        return
+    }
+    match hit {
+        .Item(item) => match item {
+            .Thread(id) => app.select_thread(id)
+            .Project(id) => {
+                let active = app.selected_project == Option.Some(id.clone())
+                app.expanded_projects = present.resolve_project_expansion_on_row_press(app.expanded_projects, id, active)
+                app.selected_project = .Some(id.clone())
+                app.focus = .Projects
+            }
+        }
+        .ArchivedLink => app.open_archived()
+        .Composer => { app.focus = .Composer }
+        .Terminal => { app.focus = .Terminal }
+        .Model => app.run_command("modelPicker.toggle")
+        .Runtime => app.run_command("runtime.toggle")
+        .Image(i) => app.remove_image(i)
+        .Send => {
+            app.focus = .Composer
+            if app.is_streaming() {
+                app.status = .Some("A running turn cannot be stopped yet")
+            } else {
+                app.submit_composer()
+            }
+        }
+        .SlashItem(i) => {
+            app.focus = .Composer
+            app.slash_menu_index = i
+            handle_composer(mut app, Key { code: .Enter })
+        }
+        // The timeline takes no focus: a click there, as to select text, must not divert typing.
+        _ => ()
+    }
+}
+
+/// A click outside the popup closes it.
+fn click_sidebar_popup(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
+    if hit == Hit.Popup { return }
+    let popup = app.sidebar.popup.clone()
+    app.sidebar.popup = .None
+    match hit {
+        .MenuItem(i) => if popup is .Menu { item, .. } {
+            let actions = menu_actions(app, item)
+            if i < actions.len() { app.run_sidebar_action(item, actions[i]) }
+        }
+        .ConfirmButton(yes) => if popup is .Confirm { item, .. } { app.answer_delete(item, yes) }
+        .ArchivedItem(i) => if popup is .Archived { .. } {
+            let items = archived_items(app)
+            if i < items.len() { app.open_menu(items[i], .None) }
+        }
+        _ => ()
+    }
+}
+
+fn click_overlay(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
+    if hit == Hit.Popup { return }
+    if app.overlay == .CommandPalette {
+        if hit is .PaletteItem(i) {
+            app.command_palette_index = i
+            handle_command_palette(mut app, Key { code: .Enter })
+        } else {
+            app.overlay = .None
+        }
+    } else if app.overlay == .ModelPicker {
+        if hit is .PickerProvider(i) {
+            app.model_picker_provider = i
+            app.model_picker_model = 0
+        } else if hit is .PickerModel(i) {
+            app.model_picker_model = i
+            app.commit_model_picker()
+        } else {
+            app.overlay = .None
+        }
+    }
+}

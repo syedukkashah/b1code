@@ -1,0 +1,331 @@
+namespace app
+
+fn entry_app() -> AppState needs { std.sys.Clock } {
+    let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), if std.os.target() == .Windows { "C:\\work\\one" } else { "/work/one" })
+    app.composer = ""
+    app
+}
+
+fn test_setup(base: str) -> ProjectSetup needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let setup = project_setup(shell_setup().env)
+    ProjectSetup { base: base.clone(), home: base.clone(), env: setup.env.clone() }
+}
+
+fn git(folder: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("git")
+    command.args = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    for arg in args { command.args.push(arg.clone()) }
+    command.cwd = folder.clone()
+    let _ = std.sys.Process.run(command)?
+}
+
+fn put(folder: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(folder, path)
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), full) catch { _ => folder.clone() })?
+    std.sys.Fs.write(full, std.bytes.of_str("x\n"))?
+}
+
+fn names(root: str, query: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    list_project(root, { => false }).find(query)
+}
+
+/// Run one clone job without a worker task.
+fn clone_now(base: str, url: str, folder: str, stop_at: u64) -> ProjectReport needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let reports = std.sync.Channel.new<ProjectReport>(0)
+    defer std.sync.Channel.release(move reports)
+    let stop = std.sync.Atomic.new<u64>(stop_at)
+    run_clone(test_setup(base), CloneJob { id: 1, url: url.clone(), folder: folder.clone() }, reports, stop)
+}
+
+fn failure(report: ProjectReport) -> str { if report is .CloneFailed { message, .. } { message.clone() } else { "no failure" } }
+
+test "typed paths are told from searches and made absolute" {
+    for text in ["~", "~/a", "/srv", "./x", "..\\x", "C:\\", "d:/x", "\\\\host\\share"] { assert is_path_query(text) }
+    for text in ["", "thread", "C:", "c:x", ".hidden", "a/b"] { assert !is_path_query(text) }
+    assert unquoted(" \"C:\\a b\" ") == "C:\\a b"
+    if std.os.target() == .Windows {
+        assert absolute_path("~/x", "C:\\base", "C:\\home") == "C:\\home\\x"
+        assert absolute_path("..\\x", "C:\\base", "C:\\home") == "C:\\x"
+        assert absolute_path("\"D:\\a b\"", "C:\\base", "C:\\home") == "D:\\a b"
+    } else {
+        assert absolute_path("~/x", "/base", "/home/u") == "/home/u/x"
+        assert absolute_path("../x", "/base", "/home/u") == "/x"
+    }
+}
+
+test "clone URLs that git would run or read as options are refused" {
+    for text in [
+        "", "--upload-pack=calc", "-u", "\"--upload-pack=calc\"", "ext::sh -c calc", "ssh://-oProxyCommand=calc/x", "ssh://u@-oProxyCommand=calc/x",
+        "https://a/b\nc", "nonsense",
+    ] {
+        let refused = try {
+            clone_url(text)?
+            false
+        } catch { _ => true }
+        assert refused
+    }
+    assert clone_url(" https://example.com/a/b.git ")? == "https://example.com/a/b.git"
+    assert clone_url("git@example.com:a/b.git")? == "git@example.com:a/b.git"
+    assert clone_url("ssh://git@[::1]:22/a")? == "ssh://git@[::1]:22/a"
+    assert clone_url("owner/repo")? == "https://github.com/owner/repo.git"
+    assert clone_url("C:\\src\\repo")? == "C:\\src\\repo"
+}
+
+test "a clone is named after its repository" {
+    assert repository_name("https://example.com/a/b.git") == "b"
+    assert repository_name("https://example.com/a/b/") == "b"
+    assert repository_name("git@example.com:b.git") == "b"
+    assert repository_name("C:\\src\\repo\\") == "repo"
+    assert repository_name("..") == "repository"
+    assert split_clone_args(" u  C:\\a b ") == ("u", "C:\\a b")
+}
+
+test "the palette opens the prompt and a typed path goes straight to it" {
+    provide { std.sys.Host } {
+        let app = entry_app()
+        app.run_command("commandPalette.toggle")
+        type_text(mut app, "add proj")
+        press(mut app, .Enter)
+        assert app.overlay == .ProjectEntry && app.project_entry.step == .Folder
+
+        press(mut app, .Esc)
+        app.run_command("commandPalette.toggle")
+        type_text(mut app, "~/pro")
+        assert app.overlay == .ProjectEntry
+        assert app.project_entry.text == "~/pro"
+        assert render(mut app, 100, 30).contains("Add project")
+    }
+}
+
+test "only the newest answers count and an added folder becomes the active project" {
+    provide { std.sys.Host } {
+        let app = entry_app()
+        app.open_project_entry(.Folder, "/a")
+        let old = app.project_entry.last_id
+        type_text(mut app, "b")
+        app.apply_project_report(.Folders { id: old, found: ["/a1/"] })
+        assert app.project_entry.suggestions.is_empty()
+        app.apply_project_report(.Folders { id: app.project_entry.last_id, found: ["/ab1/", "/ab2/"] })
+        press(mut app, .Down)
+        press(mut app, .Down)
+        press(mut app, .Tab)
+        assert app.project_entry.text == "/ab2/"
+
+        press(mut app, .Enter)
+        app.apply_project_report(.OpenFailed { id: app.project_entry.last_id, message: "no such folder" })
+        assert render(mut app, 100, 30).contains("no such folder")
+
+        press(mut app, .Enter)
+        let root = if std.os.target() == .Windows { "C:\\work\\two" } else { "/work/two" }
+        app.apply_project_report(.Opened { id: app.project_entry.last_id, path: root.clone() })
+        assert app.overlay == .None
+        // Turns, the drawer and the `@` menu all use it.
+        app.composer = "hello"
+        app.submit_composer()
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        assert turn.request.cwd == root
+        app.sync_terminal_dir()
+        assert app.terminal.cwd == root
+        assert app.active_root() == root
+
+        // The same folder is not added twice.
+        let count = app.engine.model().projects.len()
+        app.add_directory(root)
+        app.show_directory(root)
+        assert app.engine.model().projects.len() == count
+    }
+}
+
+test "slash clone asks for the URL, then the folder beside the project" {
+    provide { std.sys.Host } {
+        let app = entry_app()
+        type_text(mut app, "/clone")
+        press(mut app, .Enter)
+        assert app.overlay == .ProjectEntry && app.project_entry.step == .CloneUrl
+        assert app.composer.is_empty()
+        type_text(mut app, "--upload-pack=x")
+        press(mut app, .Enter)
+        assert app.project_entry.error.is_some() && app.project_entry.step == .CloneUrl
+        app.set_entry_text("https://example.com/a/b.git")
+        press(mut app, .Enter)
+        assert app.project_entry.step == .CloneFolder
+        assert app.project_entry.text == (if std.os.target() == .Windows { "C:\\work\\b" } else { "/work/b" })
+        press(mut app, .Enter)
+        let .Some(job) = std.mem.take(mut app.project_entry.clone_job) else { assert false; return }
+        assert job.url == "https://example.com/a/b.git"
+
+        // Git's message appears in the prompt, with the folder still there to change.
+        app.apply_project_report(.CloneFailed { id: job.id, message: "fatal: not found" })
+        assert app.project_entry.step == .CloneFolder
+        assert app.project_entry.text == job.folder
+        assert render(mut app, 100, 30).contains("fatal: not found")
+    }
+}
+
+test "a clone left in the background does not take over the draft" {
+    provide { std.sys.Host } {
+        let app = entry_app()
+        app.composer = "/clone https://example.com/a/b.git /elsewhere/c d"
+        app.submit_composer()
+        assert app.project_entry.text == "/elsewhere/c d"
+        press(mut app, .Enter)
+        let .Some(job) = app.project_entry.cloning.clone() else { assert false; return }
+        assert render(mut app, 100, 30).contains("Ctrl+C stop")
+        press(mut app, .Esc)
+        type_text(mut app, "my draft")
+        // Asking again shows the running clone.
+        app.run_command("project.clone")
+        assert app.project_entry.step == .Cloning
+        press_ctrl(mut app, 'c')
+        assert app.project_entry.stop_id == job.id && !app.quit_armed
+        press(mut app, .Esc)
+
+        let selected = app.selected_thread.clone()
+        let count = app.engine.model().projects.len()
+        app.apply_project_report(.Cloned { id: job.id, path: "/elsewhere/c d" })
+        assert app.selected_thread == selected && app.composer == "my draft"
+        assert app.engine.model().projects.len() == count + 1
+        assert app.project_entry.cloning.is_none()
+    }
+}
+
+test "an added project is saved" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("data")?
+        let first = launch(dir, "/work/one")
+        first.open_project_entry(.Folder, "/work/two")
+        first.submit_project_entry()
+        first.apply_project_report(.Opened { id: first.project_entry.last_id, path: "/work/two" })
+        first.save()
+        let second = launch(dir, "/work/two")
+        assert second.engine.model().projects.len() == 2
+        assert second.active_root() == "/work/two"
+    }
+}
+
+test "folders are suggested and checked on disk" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("w")?
+        put(root, "Alpha/a.txt")?
+        put(root, "alps b/a.txt")?
+        put(root, ".alt/a.txt")?
+        put(root, "alfile")?
+        let setup = test_setup(root)
+        let sep = if std.os.target() == .Windows { "\\" } else { "/" }
+        assert matching_folders(setup, "al") == ["Alpha$sep", "alps b$sep"]
+        assert matching_folders(setup, "~/AL") == ["~/Alpha/", "~/alps b/"]
+        assert matching_folders(setup, "./missing/x").is_empty()
+        let .Opened { path, .. } = check_folder(setup, 1, "Alpha/../alps b") else { assert false; return }
+        assert path.ends_with("alps b")
+        let .OpenFailed { message, .. } = check_folder(setup, 1, "alfile") else { assert false; return }
+        assert message.contains("not a folder")
+        assert check_folder(setup, 1, "missing") is .OpenFailed { .. }
+    }
+}
+
+test "clone copies a repository and never touches a folder with files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("w")?
+        let source = std.path.join(root, "source")
+        put(source, "src/a b.txt")?
+        git(source, ["init", "-q"])?
+        git(source, ["add", "."])?
+        git(source, ["commit", "-q", "-m", "one"])?
+
+        let .Cloned { path, .. } = clone_now(root, source, "copy to", 0) else { assert false; return }
+        assert std.sys.Fs.exists(std.path.join(path, "src/a b.txt"))?
+
+        put(root, "full/keep.txt")?
+        assert failure(clone_now(root, source, "full", 0)).contains("not empty")
+        assert failure(clone_now(root, source, "full/keep.txt", 0)).contains("Cannot clone")
+        assert std.sys.Fs.list(std.path.join(root, "full"))?.len() == 1
+
+        assert failure(clone_now(root, std.path.join(root, "missing"), "none", 0)).starts_with("fatal: ")
+        assert !std.sys.Fs.exists(std.path.join(root, "none"))?
+
+        // A stopped clone leaves nothing behind.
+        assert failure(clone_now(root, source, "stopped", 1)) == "Clone stopped"
+        assert !std.sys.Fs.exists(std.path.join(root, "stopped"))?
+    }
+}
+
+test "the file list leaves out git's folder and ignored files" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.join("w")?
+        put(root, "src/main.txt")?
+        put(root, "src/gone.txt")?
+        put(root, "secret/key.txt")?
+        put(root, "node_modules/m/index.js")?
+        // Without a repository only well-known folders are skipped.
+        assert names(root, "index.js").is_empty()
+        assert names(root, "key") == ["secret/key.txt"]
+
+        git(root, ["init", "-q"])?
+        std.sys.Fs.write(std.path.join(root, ".gitignore"), std.bytes.of_str("secret/\nnode_modules/\n"))?
+        git(root, ["add", "."])?
+        put(root, "src/new file.txt")?
+        std.sys.Fs.remove(std.path.join(root, "src/gone.txt"))?
+        assert names(root, "key").is_empty()
+        assert names(root, "HEAD").is_empty()
+        assert names(root, "gone").is_empty()
+        assert names(root, "new") == ["src/new file.txt"]
+        assert names(root, "src")[0] == "src/"
+    }
+}
+
+test "file matches are ranked by name, then path, then letters" {
+    let entries = entries_of(["lib/button_old.txt", "button/x.txt", "src/Button.txt", "b/u/t/ton.txt"])
+    let found: Vec<str> = []
+    for i in best_files(entries, "button", 8) { found.push(entries[i].path.clone()) }
+    assert found == ["button/", "src/Button.txt", "lib/button_old.txt", "button/x.txt", "b/u/t/ton.txt"]
+    assert best_files(entries, "zzz", 8).is_empty()
+    assert best_files(entries, "", 2).len() == 2
+    assert entries_of(["a\x1b[2J.txt"]).is_empty()
+}
+
+test "the at menu follows the last word and inserts the path" {
+    provide { std.sys.Host } {
+        assert file_trigger("mail a@b").is_none()
+        assert file_trigger("see @src ").is_none()
+        assert file_trigger("see\n@src") == Option.Some((4u64, "src"))
+
+        let app = entry_app()
+        type_text(mut app, "see @m")
+        app.sync_file_menu()
+        assert app.file_menu.open && app.file_menu.searching
+        let job = app.project_entry.lookups[app.project_entry.lookups.len() - 1].clone()
+        assert job is .Files { reopened, .. } && reopened
+        app.apply_project_report(.Files { id: app.file_menu.id, found: ["src/main.txt", "my notes.md"] })
+        assert render(mut app, 100, 30).contains("src/main.txt")
+
+        // Before the next answer, only paths that still match can be inserted.
+        type_text(mut app, "y")
+        press(mut app, .Tab)
+        assert app.composer == "see @\"my notes.md\" "
+        app.sync_file_menu()
+        assert !app.file_menu.open
+
+        type_text(mut app, "@ma")
+        app.sync_file_menu()
+        app.apply_project_report(.Files { id: app.file_menu.id, found: ["src/main.txt"] })
+        press(mut app, .Enter)
+        assert app.composer.ends_with(" @src/main.txt ")
+        assert !app.is_streaming()
+
+        // Escape keeps the text and the menu stays closed for this word.
+        type_text(mut app, "@ma")
+        app.sync_file_menu()
+        press(mut app, .Esc)
+        type_text(mut app, "i")
+        app.sync_file_menu()
+        assert !app.file_menu.open && app.focus == .Composer
+    }
+}

@@ -1,0 +1,337 @@
+// Adding a project: the "Add project" and "Clone repository" prompts, and what their workers
+// (project_worker.blood) report back.
+namespace app
+
+/// What the prompt asks for.
+@derive(Copy, Eq, Show)
+pub enum EntryStep { Folder, CloneUrl, CloneFolder, Cloning }
+
+/// A quick question for the lookup worker. Only the newest answer to each kind is used.
+@derive(Eq, Show)
+enum LookupJob {
+    /// Folders that complete the typed path.
+    Folders { id: u64, text: str },
+    /// Check the typed folder, to open it as a project.
+    Open { id: u64, text: str },
+    /// Files and folders under `root` that match. `reopened` asks for a fresh list.
+    Files { id: u64, root: str, query: str, reopened: bool },
+}
+
+@derive(Eq, Show)
+struct CloneJob { id: u64, url: str, folder: str }
+
+/// What the workers tell the UI.
+@derive(Eq, Show)
+enum ProjectReport {
+    Folders { id: u64, found: Vec<str> },
+    Opened { id: u64, path: str },
+    OpenFailed { id: u64, message: str },
+    Files { id: u64, found: Vec<str> },
+    CloneProgress { id: u64, line: str },
+    Cloned { id: u64, path: str },
+    CloneFailed { id: u64, message: str },
+}
+
+/// The prompt's state, and the clone that may outlive it.
+pub struct ProjectEntry {
+    pub step: EntryStep = .Folder,
+    pub text: str = "",
+    pub url: str = "",
+    pub suggestions: Vec<str> = [],
+    /// The highlighted suggestion; `.None` while the typed text itself is meant.
+    pub selected: Option<u64> = .None,
+    pub error: Option<str> = .None,
+    pub checking: bool = false,
+    /// The running clone, and git's latest progress line.
+    pub cloning: Option<CloneJob> = .None,
+    pub progress: str = "",
+    /// The newest clone the user asked to stop.
+    pub stop_id: u64 = 0,
+    /// The number of the last job. Answers to older lookups are dropped.
+    last_id: u64 = 0,
+    /// What the event loop must hand to the workers next.
+    lookups: Vec<LookupJob> = [],
+    clone_job: Option<CloneJob> = .None,
+}
+
+fn AppState.next_job_id(mut app: AppState) -> u64 {
+    app.project_entry.last_id += 1
+    app.project_entry.last_id
+}
+
+/// Open the prompt at `step` with `text` typed in. A clone that is still running is shown instead of
+/// asking for another one.
+fn AppState.open_project_entry(mut app: AppState, step: EntryStep, text: str) {
+    if app.remote.is_on() {
+        app.status = .Some("Projects of a server cannot be added here: /disconnect first")
+        return
+    }
+    app.overlay = .ProjectEntry
+    app.project_entry.step = if step == .CloneUrl && app.project_entry.cloning.is_some() { .Cloning } else { step }
+    app.project_entry.url = ""
+    app.set_entry_text(text)
+}
+
+/// Continue as "Add project" when the command palette's text turns out to be a path.
+fn AppState.open_typed_path(mut app: AppState) {
+    if is_path_query(app.command_palette_query) { app.open_project_entry(.Folder, app.command_palette_query.clone()) }
+}
+
+/// Replace the typed text, which makes earlier answers stale.
+fn AppState.set_entry_text(mut app: AppState, text: str) {
+    let id = app.next_job_id()
+    app.project_entry.text = text.clone()
+    app.project_entry.selected = .None
+    app.project_entry.error = .None
+    app.project_entry.checking = false
+    let folders = app.project_entry.step == .Folder || app.project_entry.step == .CloneFolder
+    if folders && !text.trim().is_empty() {
+        app.project_entry.lookups.push(.Folders { id, text: text.clone() })
+    } else {
+        app.project_entry.suggestions = []
+    }
+}
+
+/// Type or paste into the prompt.
+fn AppState.insert_entry_text(mut app: AppState, text: str) {
+    if app.project_entry.step == .Cloning { return }
+    app.set_entry_text("${app.project_entry.text}$text")
+}
+
+/// The folder a new clone goes to: beside the active project.
+fn AppState.default_clone_folder(app: AppState, url: str) -> str {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, app.active_root()) catch { _ => "" }
+    std.path.join_in(flavor, parent, repository_name(url))
+}
+
+/// The folder of the active thread's project, else of the selected project.
+fn AppState.active_root(app: AppState) -> str {
+    if app.active_thread() is .Some(thread) { return app.thread_cwd(thread.id) }
+    match app.engine.model().project(app.selected_project.clone() ?? "") {
+        .Some(project) => project.workspace_root.clone()
+        .None => "."
+    }
+}
+
+fn AppState.submit_project_entry(mut app: AppState) {
+    let text = app.project_entry.text.trim().clone()
+    let chosen: Option<str> = .None
+    if app.project_entry.selected is .Some(i) {
+        if i < app.project_entry.suggestions.len() { chosen = .Some(app.project_entry.suggestions[i].clone()) }
+    }
+    match app.project_entry.step {
+        .Folder => {
+            let folder = chosen ?? text
+            if folder.is_empty() { return }
+            if folder != app.project_entry.text { app.set_entry_text(folder) }
+            let id = app.next_job_id()
+            app.project_entry.checking = true
+            app.project_entry.lookups.push(.Open { id, text: folder })
+        }
+        .CloneUrl => {
+            let url = clone_url(text) catch { e => {
+                app.project_entry.error = .Some(e.message.clone())
+                return
+            } }
+            app.project_entry.url = url.clone()
+            app.project_entry.step = .CloneFolder
+            app.set_entry_text(app.default_clone_folder(url))
+        }
+        .CloneFolder => {
+            if chosen is .Some(parent) {
+                // A listed folder exists, so the clone goes inside it.
+                app.set_entry_text("$parent${repository_name(app.project_entry.url)}")
+                return
+            }
+            if text.is_empty() {
+                app.project_entry.error = .Some("Enter a folder")
+                return
+            }
+            if app.project_entry.cloning.is_some() {
+                app.project_entry.error = .Some("Another clone is still running")
+                return
+            }
+            let job = CloneJob { id: app.next_job_id(), url: app.project_entry.url.clone(), folder: text }
+            app.project_entry.clone_job = .Some(job.clone())
+            app.project_entry.cloning = .Some(job)
+            app.project_entry.progress = ""
+            app.project_entry.step = .Cloning
+            app.project_entry.error = .None
+            app.project_entry.suggestions = []
+        }
+        .Cloning => ()
+    }
+}
+
+/// Complete the typed path with the highlighted suggestion, or with the first one.
+fn AppState.complete_project_entry(mut app: AppState) {
+    let i = app.project_entry.selected ?? 0
+    if i < app.project_entry.suggestions.len() { app.set_entry_text(app.project_entry.suggestions[i].clone()) }
+}
+
+fn handle_project_entry(mut app: AppState, key: Key) {
+    let count = app.project_entry.suggestions.len()
+    match key.code {
+        // A running clone goes on, and reports in the status line.
+        .Esc => { app.overlay = .None }
+        .Enter => app.submit_project_entry()
+        .Tab => app.complete_project_entry()
+        .Up => {
+            app.project_entry.selected = match app.project_entry.selected {
+                .Some(i) => if i > 0 { .Some(i - 1) } else { .None }
+                .None => .None
+            }
+        }
+        .Down => {
+            if count > 0 {
+                app.project_entry.selected = match app.project_entry.selected {
+                    .Some(i) => .Some(std.num.min(i + 1, count - 1))
+                    .None => .Some(0)
+                }
+            }
+        }
+        .Backspace => {
+            if app.project_entry.step != .Cloning { app.set_entry_text(without_last_char(app.project_entry.text)) }
+        }
+        .Char(c) => {
+            let typed = ""
+            push_scalar(mut typed, c)
+            app.insert_entry_text(typed)
+        }
+        _ => ()
+    }
+}
+
+/// Stop the clone on screen. False when there is none, so Ctrl+C keeps its usual meaning.
+fn AppState.stop_clone(mut app: AppState) -> bool {
+    if app.overlay != .ProjectEntry || app.project_entry.step != .Cloning { return false }
+    let id = match app.project_entry.cloning {
+        .Some(job) => job.id
+        .None => return false
+    }
+    app.project_entry.stop_id = id
+    app.project_entry.progress = "Stopping"
+    true
+}
+
+/// Handle `/clone [url] [folder]` and `/project add [path]` or `/project cwd`.
+fn AppState.apply_project_command(mut app: AppState, text: str) -> bool {
+    if text == "/clone" || text.starts_with("/clone ") {
+        let (url, folder) = split_clone_args(text[6..text.len()])
+        app.open_project_entry(.CloneUrl, url)
+        if app.project_entry.step == .Cloning || url.is_empty() { return true }
+        app.submit_project_entry()
+        if !folder.is_empty() && app.project_entry.step == .CloneFolder { app.set_entry_text(folder) }
+        return true
+    }
+    if text == "/project cwd" {
+        app.open_project_entry(.Folder, ".")
+        app.submit_project_entry()
+        return true
+    }
+    if text == "/project" || text == "/project add" || text.starts_with("/project add ") {
+        app.open_project_entry(.Folder, if text.len() > 13 { text[13..text.len()].trim().clone() } else { "" })
+        app.submit_project_entry()
+        return true
+    }
+    false
+}
+
+/// Fold one worker report into the state.
+fn AppState.apply_project_report(mut app: AppState, report: ProjectReport) needs { std.sys.Clock } {
+    let shown = app.overlay == .ProjectEntry
+    match report {
+        .Folders { id, found } => {
+            // A check started after the text was typed does not make its suggestions stale.
+            let current = id == app.project_entry.last_id || (app.project_entry.checking && id + 1 == app.project_entry.last_id)
+            if shown && current { app.project_entry.suggestions = found.clone() }
+        }
+        .Opened { id, path } => {
+            if !shown || id != app.project_entry.last_id { return }
+            app.show_directory(path)
+            app.status = .Some("Project: ${plain(path)}")
+        }
+        .OpenFailed { id, message } => {
+            if !shown || id != app.project_entry.last_id { return }
+            app.project_entry.checking = false
+            app.project_entry.error = .Some(message.clone())
+        }
+        .Files { id, found } => app.apply_found_files(id, found)
+        .CloneProgress { id, line } => {
+            if app.is_cloning(id) && app.project_entry.stop_id < id { app.project_entry.progress = line.clone() }
+        }
+        .Cloned { id, path } => {
+            if !app.is_cloning(id) { return }
+            app.project_entry.cloning = .None
+            if shown && app.project_entry.step == .Cloning {
+                app.show_directory(path)
+            } else {
+                // The user went on with something else: do not move their draft to another project.
+                app.add_directory(path)
+            }
+            app.status = .Some("Cloned into ${plain(path)}")
+        }
+        .CloneFailed { id, message } => {
+            if !app.is_cloning(id) { return }
+            let Option.Some(job) = std.mem.take(mut app.project_entry.cloning) else { return }
+            if shown && app.project_entry.step == .Cloning {
+                app.project_entry.step = .CloneFolder
+                app.project_entry.url = job.url.clone()
+                app.set_entry_text(job.folder)
+                app.project_entry.error = .Some(message.clone())
+            } else {
+                app.status = .Some("⚠ ${std.text.join(message.lines(), " ")}")
+            }
+        }
+    }
+}
+
+fn AppState.is_cloning(app: AppState, id: u64) -> bool {
+    match app.project_entry.cloning {
+        .Some(job) => job.id == id
+        .None => false
+    }
+}
+
+/// Close the prompt and open a folder as the selected project.
+fn AppState.show_directory(mut app: AppState, path: str) needs { std.sys.Clock } {
+    app.overlay = .None
+    app.open_directory(path)
+    app.focus = .Composer
+    app.timeline_scroll = SCROLL_BOTTOM
+}
+
+/// Add a folder as a project without selecting it.
+fn AppState.add_directory(mut app: AppState, path: str) needs { std.sys.Clock } {
+    let flavor = std.path.host_flavor()
+    for project in app.engine.model().projects {
+        if same_directory(flavor, project.workspace_root, path) { return }
+    }
+    let _ = app.create_project(std.path.file_name_in(flavor, path) catch { _ => "workspace" }, path)
+}
+
+/// Apply every report that has arrived. Returns whether there was one.
+fn AppState.drain_projects(mut app: AppState, reports: std.sync.Channel<ProjectReport>) -> bool needs { std.sys.Clock } {
+    let any = false
+    loop {
+        let report = reports.try_recv() catch { _ => break }
+        app.apply_project_report(report)
+        any = true
+    }
+    any
+}
+
+/// Hand the prompt's and the file menu's requests to the workers.
+fn AppState.send_project_requests(
+    mut app: AppState,
+    lookups: std.sync.Channel<LookupJob>,
+    clones: std.sync.Channel<CloneJob>,
+    stop: std.sync.Atomic<u64>,
+) {
+    app.sync_file_menu()
+    // The channels are unbounded and close only after the loop ends.
+    for job in std.mem.take(mut app.project_entry.lookups) { let _ = lookups.try_send(job.clone()) }
+    if std.mem.take(mut app.project_entry.clone_job) is .Some(job) { let _ = clones.try_send(job.clone()) }
+    stop.store(app.project_entry.stop_id, .Release)
+}

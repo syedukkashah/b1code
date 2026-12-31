@@ -49,13 +49,15 @@ pub fn AdapterRegistry.detect_logins(
     if !r.uses_clis { return }
     let kinds: Vec<provider.ProviderKind> = [.ClaudeAgent, .Codex, .OpenCode]
     for kind in kinds {
+        if !r.settings.get(kind).enabled { continue }
+        let setup = r.setup(kind, "")
         let status = if !r.is_real(kind) {
             LoginStatus.NotInstalled
         } else {
             match kind {
-                .ClaudeAgent => claude_login()
+                .ClaudeAgent => claude_login(setup)
                 .Codex => {
-                    let (status, models) = codex_login()
+                    let (status, models) = codex_login(setup)
                     if !models.is_empty() { emit(.ModelsDetected { kind, models }) }
                     status
                 }
@@ -66,17 +68,17 @@ pub fn AdapterRegistry.detect_logins(
     }
 }
 
-fn status_command(bin: str, args: Vec<str>) -> std.sys.Command {
-    let command = std.sys.command(bin)
+fn status_command(setup: CliSetup, args: Vec<str>) -> std.sys.Command {
+    let command = setup.launch(std.sys.command(setup.binary))
     command.args = args.clone()
     command.timeout_ns = LOGIN_TIMEOUT_NS
     command
 }
 
-fn claude_login() -> LoginStatus needs { AgentProcess } {
+fn claude_login(setup: CliSetup) -> LoginStatus needs { AgentProcess } {
     // The JSON object spans several lines. The exit status is ignored: it is 1 when logged out.
     let text = ""
-    let _ = AgentProcess.query(status_command(CLAUDE_BIN, ["auth", "status"]), "") { line =>
+    let _ = AgentProcess.query(status_command(setup, ["auth", "status"]), "") { line =>
         text.push(line)
         text.push("\n")
         false
@@ -103,14 +105,14 @@ fn parse_claude_login(text: str) -> LoginStatus {
 /// The app-server requests, sent together: the server answers them in order.
 const CODEX_ACCOUNT_REQUESTS: str = "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"b1code\",\"version\":\"0\"}}}\n{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/read\",\"params\":{}}\n{\"id\":3,\"method\":\"model/list\",\"params\":{}}\n"
 
-fn codex_login() -> (LoginStatus, Vec<provider.ProviderModel>) needs { AgentProcess } {
+fn codex_login(setup: CliSetup) -> (LoginStatus, Vec<provider.ProviderModel>) needs { AgentProcess } {
     let answer: Option<LoginStatus> = .None
     let models: Vec<provider.ProviderModel> = []
     // The server runs until its input closes, so stop it once both replies are in. They can
     // arrive in either order.
     let account_replied = false
     let models_replied = false
-    let _ = AgentProcess.query(status_command(CODEX_BIN, ["app-server"]), CODEX_ACCOUNT_REQUESTS) { line =>
+    let _ = AgentProcess.query(status_command(setup, ["app-server"]), CODEX_ACCOUNT_REQUESTS) { line =>
         let parsed = try std.json.Value.parse(line.trim())
         if parsed is .Ok(value) && value.get_view("id") is .Some(id) {
             if id.as_u64() == .Some(2) {
@@ -128,7 +130,7 @@ fn codex_login() -> (LoginStatus, Vec<provider.ProviderModel>) needs { AgentProc
 
     // An older CLI without the app server. The sentence goes to stderr or stdout.
     let text = ""
-    let result = AgentProcess.query(status_command(CODEX_BIN, ["login", "status"]), "") { line =>
+    let result = AgentProcess.query(status_command(setup, ["login", "status"]), "") { line =>
         text.push(line)
         text.push("\n")
         false
@@ -150,7 +152,7 @@ fn parse_codex_models(reply: std.json.Value) -> Vec<provider.ProviderModel> {
         let slug = str_field(entry, "model") ?? ""
         if !is_model_id(slug) || bool_field(entry, "hidden") == .Some(true) { continue }
         let name = str_field(entry, "displayName") ?? ""
-        let found = provider.ProviderModel { slug: slug.clone(), name: if is_model_name(name) { name.clone() } else { slug.clone() } }
+        let found = provider.ProviderModel { slug: slug.clone(), name: if is_model_name(name) { name.clone() } else { slug.clone() }, efforts: parse_efforts(entry) }
         if bool_field(entry, "isDefault") == .Some(true) { models.push(found) } else { others.push(found) }
     }
     for other in others { models.push(other.clone()) }
@@ -173,6 +175,19 @@ fn is_model_name(name: str) -> bool {
         if c < ' ' || c > '~' { return false }
     }
     true
+}
+
+/// The reasoning effort levels a `model/list` entry supports. They become arguments too.
+fn parse_efforts(entry: std.json.Value) -> Vec<str> {
+    let efforts: Vec<str> = []
+    let .Some(list) = entry.get_view("supportedReasoningEfforts") else { return efforts }
+    let i: u64 = 0
+    while list.at_view(i) is .Some(option) {
+        i = i + 1
+        let level = str_field(option, "reasoningEffort") ?? ""
+        if is_model_id(level) { efforts.push(level) }
+    }
+    efforts
 }
 
 /// The login in an `account/read` reply, or `.None` when the reply is an error.

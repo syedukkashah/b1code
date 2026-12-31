@@ -1,0 +1,103 @@
+// Pure helpers for adding projects: typed paths, clone URLs and folder names.
+// Ported from t1code `commandPaletteProjects.ts` and `workspacePaths.ts`.
+namespace app
+
+fn is_letter(c: u8) -> bool { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+fn is_separator(c: u8) -> bool { std.path.is_sep_in(std.path.host_flavor(), c) }
+
+/// The byte after the last path separator, or 0.
+fn leaf_start(path: str) -> u64 {
+    let bytes: [u8] = path
+    let i = bytes.len()
+    while i > 0 && !is_separator(bytes[i - 1]) { i -= 1 }
+    i
+}
+
+/// Whether text typed in the command palette is a folder path rather than a search.
+fn is_path_query(query: str) -> bool {
+    let text = query.trim()
+    if text == "~" { return true }
+    for prefix in ["~/", "~\\", "/", "./", "../", ".\\", "..\\", "\\\\"] {
+        if text.starts_with(prefix) { return true }
+    }
+    let bytes: [u8] = text
+    bytes.len() >= 3 && is_letter(bytes[0]) && bytes[1] == 58 && (bytes[2] == 47 || bytes[2] == 92)
+}
+
+/// `text` without the quotes that Explorer's "Copy as path" adds.
+fn unquoted(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.len() >= 2 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        return trimmed[1..trimmed.len() - 1].clone()
+    }
+    trimmed.clone()
+}
+
+/// The absolute path a typed path means: `~` is `home`, and a relative path starts at `base`.
+fn absolute_path(typed: str, base: str, home: str) -> str {
+    let flavor = std.path.host_flavor()
+    let text = unquoted(typed)
+    if text == "~" { return home.clone() }
+    if text.starts_with("~/") || text.starts_with("~\\") {
+        return std.path.normalize_in(flavor, std.path.join_in(flavor, home, text[2..text.len()].clone()))
+    }
+    std.path.normalize_in(flavor, std.path.anchor_in(flavor, base, text))
+}
+
+/// `owner/repo`, which means a GitHub repository.
+fn is_github_shorthand(text: str) -> bool {
+    let parts = text.split("/")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.is_empty() || part.starts_with(".") || part.starts_with("-") { return false }
+        for c in std.bytes.of_str(part) {
+            let known = is_letter(c) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95
+            if !known { return false }
+        }
+    }
+    true
+}
+
+@derive(Eq, Show)
+struct BadUrl { message: str }
+
+/// The URL to hand to `git clone`. Refuses what git would read as an option or as a command to run
+/// (`ext::sh -c …`).
+fn clone_url(typed: str) -> str fails { BadUrl } {
+    let url = unquoted(typed)
+    if url.is_empty() { fail BadUrl { message: "Enter a repository URL" } }
+    if url.starts_with("-") || url.contains("://-") || url.contains("@-") {
+        fail BadUrl { message: "A repository URL cannot start with a dash" }
+    }
+    for c in std.bytes.of_str(url) {
+        if c < 32 || c == 127 { fail BadUrl { message: "The URL has control characters" } }
+    }
+    let colon = url.find(":") ?? url.len()
+    let slash = url.find("/") ?? url.len()
+    if colon < slash && url[colon..url.len()].starts_with("::") {
+        fail BadUrl { message: "Remote helper URLs are not supported" }
+    }
+    if is_path_query(url) || url.contains("://") || (colon > 0 && colon < slash) { return url }
+    if is_github_shorthand(url) { return "https://github.com/$url.git" }
+    fail BadUrl { message: "Enter a full URL, git@host:path, owner/repo or a folder path" }
+}
+
+/// The folder name `git clone` would pick for a URL.
+fn repository_name(url: str) -> str {
+    let text = url.trim().clone()
+    while text.ends_with("/") || text.ends_with("\\") { text = without_last_char(text) }
+    if text.ends_with(".git") { text = text[0..text.len() - 4].clone() }
+    let bytes: [u8] = text
+    let i = bytes.len()
+    while i > 0 && bytes[i - 1] != 47 && bytes[i - 1] != 92 && bytes[i - 1] != 58 { i -= 1 }
+    let name = text[i..text.len()].clone()
+    if name.is_empty() || name == "." || name == ".." { "repository" } else { name }
+}
+
+/// Splits `/clone` arguments into the URL and the folder, which may contain spaces.
+fn split_clone_args(args: str) -> (str, str) {
+    let text = args.trim()
+    let end = text.find(" ") ?? text.len()
+    (text[0..end].clone(), text[end..text.len()].trim().clone())
+}

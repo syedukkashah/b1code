@@ -2,6 +2,7 @@
 //
 // Run `b1code.exe` in a terminal for the interactive UI. Environment variables:
 // - `B1CODE_MOCK=1`: answer every turn from the offline mock, even when a CLI is installed.
+// - `B1CODE_MOUSE=0`: do not capture the mouse, so the terminal selects text as usual.
 // - `B1CODE_HEADLESS=1`: stream one turn without a terminal and print the conversation
 //   and the detected logins (`B1CODE_PROMPT`, `B1CODE_PROVIDER`, `B1CODE_MODEL` and
 //   `B1CODE_RUNTIME=approval-required` adjust it).
@@ -12,6 +13,8 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
         terminal.HostSys, terminal.TermWakeCtlSys, backend.SystemAgentProcess, MockProvider, HeldKeys, backend.DenyApprovals,
+        // `wss://` servers. Blood has no audited TLS.
+        http.DnsLookup, tls.Unaudited,
     } {
         if env_or("B1CODE_DUMP", "") == "1" {
             return print_out(dump_frame(env_or("B1CODE_PROMPT", "summarize the orchestration engine"), 120, 40))

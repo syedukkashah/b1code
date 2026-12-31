@@ -1,0 +1,93 @@
+namespace app
+
+fn type_into(mut app: AppState, text: str) needs { std.sys.Clock } {
+    for c: u32 in text.chars() { handle_key(mut app, Key { code: .Char(c) }) }
+}
+
+fn frame(mut app: AppState) -> str needs { std.sys.Clock } { render_text(mut app, 100, 30) }
+
+test "addresses: what is accepted and what the token becomes" {
+    let server = parse_server("ws://Host.local:3773/?token=a%26b") ?? a_server()
+    assert server.url == "ws://host.local:3773"
+    assert server.token == "a&b"
+    assert server.dial_url() == "ws://host.local:3773/?token=a%26b"
+    assert (parse_server("127.0.0.1:80") ?? server).dial_url() == "ws://127.0.0.1:80/"
+    assert (parse_server("https://t3.example.com") ?? server).url == "wss://t3.example.com:443"
+    for bad in ["", "ws://", "a b:1", "127.0.0.1@evil.com:80", "h:0", "h:70000", "ftp://h:1"] { assert parse_server(bad).is_none() }
+}
+
+test "only a token in cleartext to another computer is exposed" {
+    let cases: Vec<(str, bool)> = [
+        ("ws://127.0.0.1:1", false), ("ws://localhost:1", false), ("ws://127.9.9.9:1", false),
+        ("ws://192.168.1.5:1", true), ("ws://localhost.evil.com:1", true), ("ws://127.0.0.1.evil.com:1", true), ("wss://h:1", false),
+    ]
+    for case in cases { assert SavedServer { url: case.0.clone(), token: "t" }.exposes_token() == case.1 }
+    assert !SavedServer { url: "ws://192.168.1.5:1" }.exposes_token()
+}
+
+test "the panel adds a server without ever showing its token" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "/connect"
+        app.submit_composer()
+        assert app.overlay == .Connections
+        handle_key(mut app, Key { code: .Down })
+        handle_key(mut app, Key { code: .Enter })
+        type_into(mut app, "127.0.0.1:3773/?token=hunter2")
+        assert !frame(mut app).contains("hunter2")
+        assert frame(mut app).contains("token=•••••••")
+        for _ in 0..14 { handle_key(mut app, Key { code: .Backspace }) }
+        handle_key(mut app, Key { code: .Enter })
+        handle_paste(mut app, "hunter2")
+        assert !frame(mut app).contains("hunter2")
+        handle_key(mut app, Key { code: .Enter })
+        assert app.remote.is_on()
+        assert app.remote.servers[0].token == "hunter2"
+        assert !frame(mut app).contains("hunter2")
+    }
+}
+
+test "a token for another computer over ws needs a yes" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.remote.servers = [SavedServer { url: "ws://10.0.0.5:3773", token: "hunter2" }]
+        app.open_connections()
+        handle_key(mut app, Key { code: .Down })
+        handle_key(mut app, Key { code: .Enter })
+        assert frame(mut app).contains("not encrypted")
+        handle_key(mut app, Key { code: .Enter })
+        assert !app.remote.is_on()
+        assert app.remote.jobs.is_empty()
+        handle_key(mut app, Key { code: .Enter })
+        handle_key(mut app, Key { code: .Char('y') })
+        assert app.remote.is_on()
+    }
+}
+
+test "servers are saved, removed and kept apart from a damaged file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let app = demo()
+        app.attach_servers("/data", "c")
+        app.change_server(a_server(), false)
+        app.save_servers()
+        // Another instance adds one in the meantime.
+        let other = demo()
+        other.attach_servers("/data", "d")
+        assert other.remote.servers == app.remote.servers
+        other.change_server(SavedServer { url: "wss://b:1", token: "t" }, false)
+        other.save_servers()
+        app.change_server(a_server(), true)
+        app.save_servers()
+        assert app.remote.servers.len() == 1
+        assert app.remote.servers[0].url == "wss://b:1"
+
+        std.sys.Fs.write_atomic("/data/connections.json", std.bytes.of_str("{oops"))?
+        let damaged = demo()
+        damaged.attach_servers("/data", "e")
+        assert (damaged.status.clone() ?? "").contains("cannot be read")
+        damaged.change_server(a_server(), false)
+        damaged.save_servers()
+        assert damaged.remote.servers.len() == 1
+        assert std.sys.Fs.list("/data")?.find_index({ e => e.name.contains(".corrupt-") }).is_some()
+    }
+}

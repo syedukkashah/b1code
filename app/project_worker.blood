@@ -1,0 +1,228 @@
+// The workers behind project_entry.blood and file_menu.blood. Disk access and git run here, so a slow
+// disk or network never holds up a key press.
+namespace app
+
+const FOLDER_LIMIT: u64 = 8
+/// How old the file list may be before opening the `@` menu lists the files again.
+const INDEX_FRESH_NS: u64 = 5_000_000_000
+const PROGRESS_EVERY_NS: u64 = 250_000_000
+/// How much of git's output is kept for the error message.
+const CLONE_OUTPUT_BYTES: u64 = 8192
+
+/// What a typed path is relative to, and the environment for git.
+struct ProjectSetup { base: str, home: str, env: Vec<str> }
+
+fn project_setup(env: Vec<str>) -> ProjectSetup needs { std.sys.Env, std.sys.Fs } {
+    let base = std.path.resolve(".") catch { _ => "." }
+    let home = if std.os.target() == .Windows { env_or("USERPROFILE", base) } else { env_or("HOME", base) }
+    let env = env.clone()
+    // Nobody can answer a question: fail with git's message instead of waiting.
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("SSH_ASKPASS_REQUIRE=force")
+    ProjectSetup { base, home, env }
+}
+
+// --- Lookups ---
+
+/// Folders that complete `typed`, written the way the user started them.
+fn matching_folders(setup: ProjectSetup, typed: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = unquoted(typed)
+    if text == "~" { text = "~/" }
+    let flavor = std.path.host_flavor()
+    let at = leaf_start(text)
+    let parent = text[0..at].clone()
+    let leaf = text[at..text.len()].lower()
+    let folder = absolute_path(if parent.is_empty() { "." } else { parent }, setup.base, setup.home)
+    let separator = if flavor is .Windows && !parent.ends_with("/") { "\\" } else { "/" }
+    let names: Vec<str> = []
+    for item in std.sys.Fs.list(folder) catch { _ => [] } {
+        if !item.name.lower().starts_with(leaf) || plain(item.name) != item.name { continue }
+        if (item.hidden || item.name.starts_with(".")) && !leaf.starts_with(".") { continue }
+        let is_folder = item.kind == .Dir || (item.kind == .Symlink && is_directory(std.path.join_in(flavor, folder, item.name)))
+        if is_folder { names.push(item.name.clone()) }
+    }
+    std.sort.sort_by_key(mut names, { name => name.lower() })
+    let found: Vec<str> = []
+    for name in names {
+        if found.len() == FOLDER_LIMIT { break }
+        found.push("$parent$name$separator")
+    }
+    found
+}
+
+fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    // Listing follows links and also shows that the folder can be read.
+    let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(path)?) } catch { _ => .None }
+    listed.is_some()
+}
+
+fn check_folder(setup: ProjectSetup, id: u64, typed: str) -> ProjectReport needs { std.sys.Fs } {
+    let path = absolute_path(typed, setup.base, setup.home)
+    try {
+        let real = std.path.resolve(path)?
+        if std.sys.Fs.stat(real)?.kind != .Dir { return .OpenFailed { id, message: "${plain(path)} is not a folder" } }
+        let _ = std.sys.Fs.list(real)?
+        .Opened { id, path: real }
+    } catch {
+        e => .OpenFailed { id, message: "Cannot open ${plain(path)}: ${e.kind.message()}" }
+    }
+}
+
+/// Whether a job later in the queue replaces this one.
+fn is_replaced(jobs: Vec<LookupJob>, at: u64) -> bool {
+    for i in at + 1..jobs.len() {
+        let same = match jobs[at] {
+            .Folders { .. } => jobs[i] is .Folders { .. }
+            .Files { .. } => jobs[i] is .Files { .. }
+            .Open { .. } => jobs[i] is .Open { .. }
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// Answer lookups until `jobs` closes.
+fn run_lookups(
+    setup: ProjectSetup,
+    jobs: std.sync.Channel<LookupJob>,
+    reports: std.sync.Channel<ProjectReport>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let index: Option<FileIndex> = .None
+    loop {
+        // Fast typing queues more than one; only the newest of each kind matters.
+        let waiting: Vec<LookupJob> = [jobs.recv() catch { _ => break }]
+        loop { waiting.push(jobs.try_recv() catch { _ => break }) }
+        // The replaced `Files` job may be the one that asked for a fresh list.
+        let refresh = false
+        for job in waiting {
+            if job is .Files { reopened, .. } { refresh = refresh || reopened }
+        }
+        for i in 0..waiting.len() {
+            if is_replaced(waiting, i) { continue }
+            match waiting[i] {
+                .Folders { id, text } => {
+                    let _ = reports.send(.Folders { id, found: matching_folders(setup, text) })
+                }
+                .Open { id, text } => { let _ = reports.send(check_folder(setup, id, text)) }
+                .Files { id, root, query, .. } => {
+                    let full = absolute_path(root, setup.base, setup.home)
+                    let stale = true
+                    if index is .Some(known) && known.root == full {
+                        // Answer from the old list at once; a new list may take a while.
+                        let _ = reports.send(.Files { id, found: known.find(query) })
+                        stale = refresh && std.sys.Clock.now() - known.listed_at > INDEX_FRESH_NS
+                    }
+                    if !stale { continue }
+                    let listed = list_project(full, { => std.sync.Channel.is_closed(jobs) })
+                    let _ = reports.send(.Files { id, found: listed.find(query) })
+                    index = .Some(listed)
+                }
+            }
+        }
+    }
+}
+
+// --- Cloning ---
+
+/// Clone repositories one at a time until `jobs` closes.
+fn run_clones(
+    setup: ProjectSetup,
+    jobs: std.sync.Channel<CloneJob>,
+    reports: std.sync.Channel<ProjectReport>,
+    stop: std.sync.Atomic<u64>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let _ = reports.send(run_clone(setup, job, reports, stop))
+    }
+}
+
+/// The last line of git's output; progress rewrites its line with carriage returns.
+fn last_line(output: str) -> str {
+    let last = ""
+    for line in output.replace("\r", "\n").lines() {
+        if !line.trim().is_empty() { last = line.trim().clone() }
+    }
+    plain(last)
+}
+
+/// What git said went wrong, without its progress.
+fn clone_error(output: str) -> str {
+    let kept: Vec<str> = []
+    for line in output.replace("\r", "\n").lines() {
+        let text = plain(line.trim())
+        if text.starts_with("fatal: ") || text.starts_with("error: ") || text.starts_with("ssh: ") || text.starts_with("remote: ERROR") {
+            kept.push(text)
+        }
+    }
+    if kept.is_empty() { kept.push(last_line(output)) }
+    std.text.join(kept, "\n")
+}
+
+fn run_clone(
+    setup: ProjectSetup,
+    job: CloneJob,
+    reports: std.sync.Channel<ProjectReport>,
+    stop: std.sync.Atomic<u64>,
+) -> ProjectReport needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let id = job.id
+    let folder = absolute_path(job.folder, setup.base, setup.home)
+    let existed = true
+    try {
+        if !std.sys.Fs.list(folder)?.is_empty() {
+            return .CloneFailed { id, message: "${plain(folder)} already exists and is not empty" }
+        }
+    } catch {
+        e => {
+            if e.kind != .NotFound {
+                return .CloneFailed { id, message: "Cannot clone into ${plain(folder)}: ${e.kind.message()}" }
+            }
+            existed = false
+        }
+    }
+
+    let command = std.sys.command("git")
+    let url = if is_path_query(job.url) { absolute_path(job.url, setup.base, setup.home) } else { job.url.clone() }
+    command.args = ["clone", "--progress", "--", url, folder.clone()]
+    command.env = .Some(setup.env.clone())
+    command.cwd = setup.base.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        e => return .CloneFailed { id, message: "Could not start git: ${e.kind.message()}" }
+    }
+
+    let output = std.bytes.Bytes.new()
+    let ended = false
+    let reported_at = std.sys.Clock.now()
+    while !ended && stop.load(.Acquire) < id {
+        try {
+            if child.read_stdout_within(mut output, PROGRESS_EVERY_NS)? == 0 { ended = true }
+        } catch {
+            // Anything but a pause means that the read failed or the app is quitting.
+            e => if e.kind != .TimedOut { break }
+        }
+        output.consume(sub_sat(output.len(), CLONE_OUTPUT_BYTES))
+        let now = std.sys.Clock.now()
+        if now - reported_at >= PROGRESS_EVERY_NS {
+            let _ = reports.send(.CloneProgress { id, line: last_line(std.text.from_utf8_lossy(output.view_of())) })
+            reported_at = now
+        }
+    }
+    if !ended {
+        // Ends the whole process tree, so git cannot tidy up after itself.
+        std.sys.IoChild.abort(move child)
+        remove_partial_clone(folder, existed)
+        return .CloneFailed { id, message: "Clone stopped" }
+    }
+    let ok = try { std.sys.IoChild.close_exit(move child)? == .Code { code: 0 } } catch { _ => false }
+    if !ok { return .CloneFailed { id, message: clone_error(std.text.from_utf8_lossy(output.view_of())) } }
+    .Cloned { id, path: std.path.resolve(folder) catch { _ => folder } }
+}
+
+/// Remove what a stopped clone left. The folder was missing or empty before, so all of it is git's.
+fn remove_partial_clone(folder: str, existed: bool) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(folder) catch { _ => () }
+    if existed { std.sys.Fs.make_dir_all(folder) catch { _ => () } }
+}

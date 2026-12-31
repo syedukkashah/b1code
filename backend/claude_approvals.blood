@@ -41,8 +41,7 @@ pub fn claude_approval_command(request: TurnRequest) -> std.sys.Command {
 /// The handshake and the prompt. The CLI handles its input lines in order.
 fn claude_opening(request: TurnRequest) -> str {
     let hello = r#"{"type":"control_request","request_id":"b1code-init","request":{"subtype":"initialize","hooks":null}}"#
-    let prompt = json_str(request.prompt)
-    "$hello\n{\"type\":\"user\",\"session_id\":\"\",\"message\":{\"role\":\"user\",\"content\":$prompt},\"parent_tool_use_id\":null}\n"
+    "$hello\n${claude_user_message(request)}"
 }
 
 /// Run one Claude turn, asking through `Approvals` before each action.
@@ -52,7 +51,9 @@ fn run_claude_approvals(
 ) -> Option<StreamResult> needs { AgentProcess, Approvals } {
     let state = ClaudeState.new()
     let events: Vec<ProviderEvent> = []
-    run_conversation(claude_approval_command(request), claude_opening(request)) { value =>
+    // Full access comes here for images only. It has nothing to ask, but a request is still answered.
+    let command = if request.runtime_mode == .FullAccess { claude_command(request) } else { claude_approval_command(request) }
+    run_conversation(configured(command, request, .ClaudeAgent), claude_opening(request)) { value =>
         match str_field(value, "type") ?? "" {
             "control_request" => Step.Write(claude_answer(value, emit))
             "control_response" => {

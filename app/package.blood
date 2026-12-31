@@ -11,6 +11,9 @@ Package {
         Dep { name: "input" },
         Dep { name: "present" },
         Dep { name: "ui.tokens", source: .Blood },
+        // The connection to a T3 Code server.
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
         // The host services and key events that `tui.run` takes. No authority beyond `tui`'s own.
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },

@@ -18,6 +18,8 @@ pub enum Command {
         workspace_root: Option<str>,
     },
     ProjectDelete { project_id: str },
+    ProjectArchive { project_id: str },
+    ProjectUnarchive { project_id: str },
 
     // --- Thread commands ---
     ThreadCreate {
@@ -56,6 +58,8 @@ pub enum Command {
         model: str,
         runtime_mode: provider.RuntimeMode,
         interaction_mode: provider.InteractionMode,
+        /// Paths of the images that go with `text`, which may then be empty.
+        images: Vec<str> = [],
     },
     ThreadTurnInterrupt { thread_id: str },
 

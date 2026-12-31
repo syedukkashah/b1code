@@ -42,6 +42,10 @@ fn AppState.open_approval(mut app: AppState, id: str, summary: str) needs { std.
         app.approval_answer = .Some(ApprovalAnswer { id: id.clone(), allow: false })
         return
     }
+    app.show_approval(id, summary)
+}
+
+fn AppState.show_approval(mut app: AppState, id: str, summary: str) needs { std.sys.Clock } {
     app.approval = .Some(Approval {
         id: id.clone(),
         summary: summary.clone(),

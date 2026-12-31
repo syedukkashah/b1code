@@ -31,6 +31,8 @@ pub fn project(mut model: ReadModel, event: Event) {
             model.projects.retain { p => p.id != project_id }
             model.threads.retain { t => t.project_id != project_id }
         }
+        .ProjectArchived { project_id } => set_project_archived(mut model, project_id, true, at)
+        .ProjectUnarchived { project_id } => set_project_archived(mut model, project_id, false, at)
 
         .ThreadCreated { thread_id, project_id, title, provider, model: model_slug, runtime_mode, interaction_mode } => {
             model.threads.push(Thread {
@@ -77,12 +79,13 @@ pub fn project(mut model: ReadModel, event: Event) {
             }
         }
 
-        .ThreadMessageSent { thread_id, message_id, text } => {
+        .ThreadMessageSent { thread_id, message_id, text, images } => {
             with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
                 thread.messages.push(Message {
                     id: message_id.clone(),
                     role: .User,
                     text: text.clone(),
+                    images: images.clone(),
                     turn_id: .None,
                     streaming: false,
                     created_at: at,
@@ -177,6 +180,16 @@ pub fn project(mut model: ReadModel, event: Event) {
                     session.last_error = .Some(message.clone())
                 }
             }
+        }
+    }
+}
+
+fn set_project_archived(mut model: ReadModel, project_id: str, archived: bool, at: u64) {
+    for project in mut model.projects {
+        if project.id == project_id {
+            project.archived = archived
+            project.updated_at = at
+            break
         }
     }
 }

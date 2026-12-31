@@ -1,0 +1,54 @@
+namespace backend
+
+fn with_image(mode: provider.RuntimeMode, path: str) -> TurnRequest {
+    let request = sample_request(mode)
+    request.images = [TurnImage { path: path.clone(), media_type: "image/png", data: "AAEC" }]
+    request
+}
+
+fn failures(a: ProviderAdapter, request: TurnRequest) -> Vec<str> {
+    let out: Vec<str> = []
+    provide { ScriptedProcess(.SilentOk), ScriptedFallback, DenyApprovals } {
+        a.run(request) { event => if event is .Failed(reason) { out.push(reason.clone()) } }
+    }
+    out
+}
+
+const CLAUDE_IMAGE: str = r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAEC"}}"#
+
+test "codex gets each image as a flag, before a separator" {
+    let request = with_image(.FullAccess, "C:\\im g\\a.png")
+    let args = codex_command(request).args
+    assert std.text.join(args[args.len() - 3..args.len()].to_vec(), "|") == "--image=C:\\im g\\a.png|--|say \"hi\""
+    request.resume = .Some("th-1")
+    let resumed = codex_command(request).args
+    assert std.text.join(resumed[resumed.len() - 4..resumed.len()].to_vec(), "|") == "--image=C:\\im g\\a.png|--|th-1|say \"hi\""
+    assert codex_turn_start(request, "th-1").contains(r#""input":[{"type":"localImage","path":"C:\\im g\\a.png"},{"type":"text""#)
+}
+
+test "claude gets images over stdin in both runtime modes" {
+    let modes: Vec<provider.RuntimeMode> = [.FullAccess, .ApprovalRequired]
+    for mode in modes {
+        let done: Vec<str> = [r#"{"type":"result","subtype":"success","is_error":false}"#]
+        let ran = run_asked(.Claude { available: true }, with_image(mode, "a.png"), done, false, true)
+        assert ran.events == [ProviderEvent.Completed]
+        assert ran.sent.len() == 1
+        assert ran.sent[0].contains("\"content\":[$CLAUDE_IMAGE,{\"type\":\"text\",\"text\":\"say \\\"hi\\\"\"}]")
+    }
+    let args = claude_command(with_image(.FullAccess, "a.png")).args
+    assert std.text.join(args[0..5].to_vec(), " ") == "-p --input-format stream-json --output-format stream-json"
+    assert !args.contains("say \"hi\"")
+}
+
+test "an image alone sends no empty text" {
+    let request = with_image(.FullAccess, "a.png")
+    request.prompt = ""
+    assert claude_user_message(request).contains("\"content\":[$CLAUDE_IMAGE]")
+    assert codex_input(request) == r#"[{"type":"localImage","path":"a.png"}]"#
+}
+
+test "a turn that would lose its images fails instead" {
+    assert failures(.OpenCode { available: true }, with_image(.FullAccess, "a.png")) == ["OpenCode cannot take images here"]
+    assert failures(.Fallback { kind: .Cursor }, with_image(.FullAccess, "a.png")) == ["Cursor cannot take images here"]
+    assert failures(.Codex { available: true }, with_image(.FullAccess, "a,b.png")) == ["Codex cannot take an image whose path has a comma: a,b.png"]
+}

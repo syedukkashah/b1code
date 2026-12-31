@@ -1,0 +1,370 @@
+// Server mode: the app shows and drives a T3 Code server instead of its own engine.
+//
+// While connected, `app.engine` mirrors the server's state and the local engine and its log are
+// parked in `RemoteLink.local`, so nothing of the server is saved here and nothing local is sent.
+// Every command goes through `AppState.dispatch`, which applies it to the mirror at once and queues
+// it for the server; the next snapshot replaces the guess with the truth.
+namespace app
+
+@derive(Copy, Eq, Show)
+enum RemotePhase { Connecting, Online, Waiting, Refused }
+
+/// The local state to return to.
+struct ParkedLocal {
+    engine: orchestration.Engine,
+    store: Option<EventStore>,
+    selected_project: Option<str>,
+    selected_thread: Option<str>,
+    expanded_projects: std.BTreeSet<str>,
+    draft_provider: provider.ProviderKind,
+    draft_model: str,
+    draft_runtime: provider.RuntimeMode,
+    draft_interaction: provider.InteractionMode,
+}
+
+/// Commands on their way to the server, and the prompt among them.
+struct SentBatch { id: u64, prompt: str }
+
+/// The connection. Without `local` the app is in local mode and the rest means nothing.
+struct RemoteLink {
+    local: Option<ParkedLocal> = .None,
+    /// Host and port, for the screen.
+    label: str = "",
+    phase: RemotePhase = .Connecting,
+    /// Whether the server's state has arrived.
+    loaded: bool = false,
+    approvals: Vec<RemoteApproval> = [],
+    /// Requests answered here that the server still lists.
+    answered: Vec<str> = [],
+    sent: Vec<SentBatch> = [],
+    /// Commands of the current key press.
+    queued: Vec<str> = [],
+    prompt: str = "",
+}
+
+/// Saved servers, the open connection and what the event loop must pass on.
+pub struct RemoteState {
+    /// Unique to this run, for ids the server gets.
+    client_id: str = "local",
+    last_id: u64 = 0,
+    session: u64 = 0,
+    link: RemoteLink = RemoteLink {},
+    jobs: Vec<RemoteJob> = [],
+    panel: ConnectionsPanel = ConnectionsPanel {},
+    servers: Vec<SavedServer> = [],
+    changes: Vec<ServerChange> = [],
+    /// Where servers are saved; `.None` in tests.
+    path: Option<str> = .None,
+}
+
+/// Whether the app shows a server, connected or not.
+fn RemoteState.is_on(r: RemoteState) -> bool { r.link.local.is_some() }
+
+fn RemoteState.next_id(mut r: RemoteState) -> u64 {
+    r.last_id = r.last_id + 1
+    r.last_id
+}
+
+/// The connection for the status bar.
+fn RemoteState.describe(r: RemoteState) -> Option<str> {
+    if !r.is_on() { return .None }
+    let state = match r.link.phase {
+        .Connecting => "connecting"
+        .Online => "online"
+        .Waiting => "reconnecting"
+        .Refused => "refused"
+    }
+    .Some("${r.link.label} $state")
+}
+
+/// Show `server` and connect to it. The panel has already warned about a token in cleartext.
+fn AppState.connect_server(mut app: AppState, server: SavedServer) {
+    if app.active_turn.is_some() || app.pending_turn.is_some() {
+        app.status = .Some("Wait for the running turn before connecting to a server")
+        return
+    }
+    app.disconnect_server()
+    app.remote.session = app.remote.session + 1
+    let run = "${app.remote.client_id}-${app.remote.session}"
+    let local = ParkedLocal {
+        engine: std.mem.replace(mut app.engine, orchestration.Engine.mirror(orchestration.ReadModel {}, run)),
+        store: std.mem.take(mut app.store),
+        selected_project: std.mem.take(mut app.selected_project),
+        selected_thread: std.mem.take(mut app.selected_thread),
+        expanded_projects: std.mem.replace(mut app.expanded_projects, std.BTreeSet.new()),
+        draft_provider: app.draft_provider,
+        draft_model: app.draft_model.clone(),
+        draft_runtime: app.draft_runtime,
+        draft_interaction: app.draft_interaction,
+    }
+    let label = server.label()
+    app.status = .Some("Connecting to $label…")
+    app.remote.link = RemoteLink { label, local: .Some(local) }
+    app.remote.jobs.push(.Connect { session: app.remote.session, url: server.dial_url() })
+    app.timeline_scroll = SCROLL_BOTTOM
+}
+
+/// Return to local mode, exactly as it was. Does nothing there.
+fn AppState.disconnect_server(mut app: AppState) {
+    let link = std.mem.replace(mut app.remote.link, RemoteLink {})
+    let .Some(local) = link.local else { return }
+    app.remote.jobs.push(.Disconnect)
+    app.approval = .None
+    app.approval_answer = .None
+    let ParkedLocal {
+        engine, store, selected_project, selected_thread, expanded_projects,
+        draft_provider, draft_model, draft_runtime, draft_interaction,
+    } = local
+    app.engine = engine
+    app.store = store
+    app.selected_project = selected_project
+    app.selected_thread = selected_thread
+    app.expanded_projects = expanded_projects
+    app.draft_provider = draft_provider
+    app.draft_model = draft_model
+    app.draft_runtime = draft_runtime
+    app.draft_interaction = draft_interaction
+    app.timeline_scroll = SCROLL_BOTTOM
+    app.status = .Some("Local mode")
+}
+
+/// The providers a server accepts. Whether they are installed there is not known here.
+fn AppState.remote_catalog(app: AppState) -> Vec<provider.ProviderCatalogEntry> {
+    [app.entry(.Codex), app.entry(.ClaudeAgent)]
+}
+
+/// Whether the selected thread of a server has a running turn.
+fn AppState.remote_running(app: AppState) -> bool {
+    if !app.remote.is_on() { return false }
+    if app.active_thread() is .Some(thread) { thread.is_running() } else { false }
+}
+
+/// `AppState.dispatch` in server mode.
+fn AppState.dispatch_remote(mut app: AppState, command: orchestration.Command) -> Vec<orchestration.Event> needs { std.sys.Clock } {
+    if app.remote.link.phase != .Online || !app.remote.link.loaded {
+        app.status = .Some("⚠ Not connected to ${app.remote.link.label}")
+        return []
+    }
+    let now = now_ms()
+    let command_id = "b1-${app.remote.client_id}-${app.remote.next_id()}"
+    let .Some(wire) = wire_command(command, command_id, now) else {
+        app.status = .Some("⚠ The server cannot do that")
+        return []
+    }
+    let events = app.engine.dispatch(command, now) catch {
+        orchestration.InvariantError { message } => {
+            app.status = .Some("⚠ $message")
+            []
+        }
+    }
+    if !events.is_empty() { app.remote.link.queued.push(wire) }
+    events
+}
+
+/// Send the composer's text as a turn on the server.
+fn AppState.submit_remote(mut app: AppState, text: str) needs { std.sys.Clock } {
+    if !app.images.list.is_empty() || app.images.loading > 0 {
+        app.status = .Some("Images cannot be sent to a server yet")
+        return
+    }
+    if app.is_streaming() {
+        app.status = .Some("A turn is already running")
+        return
+    }
+    if app.active_thread().is_none() && app.engine.model().project(app.selected_project.clone() ?? "").is_none() {
+        app.status = .Some("Select a project of the server first")
+        return
+    }
+    let .Some(thread_id) = app.ensure_thread() else { return }
+    let .Some(found) = app.active_thread() else { return }
+    let thread = found.to_owned()
+
+    // A conversation cannot change its provider.
+    let kind = if thread.messages.is_empty() { app.draft_provider } else { thread.provider }
+    let model = if kind == app.draft_provider { app.draft_model.clone() } else { thread.model.clone() }
+    let runtime = app.draft_runtime
+    let title: Option<str> = if thread.messages.is_empty() && thread.title == present.DEFAULT_THREAD_TITLE {
+        .Some(present.truncate_title(text, 50))
+    } else {
+        .None
+    }
+    let steps: Vec<orchestration.Command> = []
+    if title.is_some() || model != thread.model {
+        steps.push(.ThreadMetaUpdate { thread_id: thread_id.clone(), title, model: .Some(model.clone()) })
+    }
+    // The server runs the turn in the thread's modes, not the turn's. Always set the runtime mode:
+    // if another client changed it, an outdated mirror here must not lead to full access.
+    steps.push(.ThreadRuntimeModeSet { thread_id: thread_id.clone(), runtime_mode: runtime })
+    if app.draft_interaction != thread.interaction_mode {
+        steps.push(.ThreadInteractionModeSet { thread_id: thread_id.clone(), interaction_mode: app.draft_interaction })
+    }
+    steps.push(.ThreadTurnStart {
+        thread_id,
+        message_id: app.engine.mint_id("msg"),
+        text: text.clone(),
+        provider: kind,
+        model,
+        runtime_mode: runtime,
+        interaction_mode: app.draft_interaction,
+    })
+    for step in steps {
+        if app.dispatch(step).is_empty() {
+            // The status says why. Without all of the steps the turn must not start.
+            app.remote.link.queued = []
+            return
+        }
+    }
+    app.remote.link.prompt = text.clone()
+    app.composer = ""
+    app.timeline_scroll = SCROLL_BOTTOM
+    app.status = .Some("${kind.display_name()} is working on the server… Esc interrupts")
+}
+
+/// Stop the selected thread's turn. Returns false when no turn runs on a server.
+fn AppState.interrupt_remote(mut app: AppState) -> bool needs { std.sys.Clock } {
+    if !app.remote_running() { return false }
+    let thread_id = app.selected_thread.clone() ?? ""
+    if !app.dispatch(.ThreadTurnInterrupt { thread_id }).is_empty() { app.status = .Some("Interrupting…") }
+    true
+}
+
+/// The slash commands of this file, which are complete without arguments.
+fn is_remote_command(text: str) -> bool { text == "/connect" || text == "/disconnect" || text == "/stop" }
+
+/// Run one of them. Returns false for anything else.
+fn AppState.apply_remote_command(mut app: AppState, text: str) -> bool needs { std.sys.Clock } {
+    match text.trim() {
+        "/connect" => app.open_connections()
+        "/disconnect" => {
+            if app.remote.is_on() { app.disconnect_server() } else { app.status = .Some("Already in local mode") }
+        }
+        "/stop" => {
+            if !app.interrupt_remote() { app.status = .Some("No turn is running on a server") }
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Pass the user's answer on to the server.
+fn AppState.answer_remote_approval(mut app: AppState) needs { std.sys.Clock } {
+    let .Some(answer) = app.take_approval_answer() else { return }
+    let .Some(i) = app.remote.link.approvals.find_index({ a => a.request_id == answer.id }) else { return }
+    if app.remote.link.phase != .Online {
+        // The question stays open and comes back with the connection.
+        app.status = .Some("⚠ Not connected: the answer was not sent")
+        return
+    }
+    let command_id = "b1-${app.remote.client_id}-${app.remote.next_id()}"
+    let wire = wire_approval(app.remote.link.approvals[i], answer.allow, command_id, now_ms())
+    app.remote.link.queued.push(wire)
+    app.remote.link.answered.push(answer.id.clone())
+}
+
+/// Close a prompt whose question is settled and open the next one, the selected thread's first.
+fn AppState.sync_remote_approval(mut app: AppState) needs { std.sys.Clock } {
+    if !app.remote.is_on() { return }
+    let approvals = app.remote.link.approvals.clone()
+    app.remote.link.answered.retain { id => approvals.find_index({ a => a.request_id == id }).is_some() }
+    let shown: Option<str> = if app.approval is .Some(approval) { .Some(approval.id.clone()) } else { .None }
+    let next: Option<RemoteApproval> = .None
+    let still_open = false
+    if app.remote.link.phase == .Online {
+        for approval in approvals {
+            if app.remote.link.answered.contains(approval.request_id) { continue }
+            if shown == Option.Some(approval.request_id.clone()) { still_open = true }
+            let selected = app.selected_thread == Option.Some(approval.thread_id.clone())
+            if next.is_none() || selected { next = .Some(approval.clone()) }
+            if selected { break }
+        }
+    }
+    if still_open { return }
+    app.approval = .None
+    if next is .Some(approval) { app.show_approval(approval.request_id, plain(approval.summary)) }
+}
+
+/// Select something that exists: on the first snapshot the thread used last.
+fn AppState.settle_remote_selection(mut app: AppState) {
+    if app.active_thread().is_some() { return }
+    let latest: Option<orchestration.Thread> = .None
+    for thread in app.engine.model().threads {
+        if thread.archived { continue }
+        let newer = if latest is .Some(best) { thread.updated_at >= best.updated_at } else { true }
+        if newer { latest = .Some(thread.clone()) }
+    }
+    if latest is .Some(thread) {
+        app.selected_thread = .Some(thread.id.clone())
+        app.selected_project = .Some(thread.project_id.clone())
+        app.expanded_projects.insert(thread.project_id.clone())
+        app.continue_draft(thread)
+        return
+    }
+    app.selected_thread = .None
+    let projects = app.engine.model().projects
+    app.selected_project = if projects.is_empty() { .None } else { .Some(projects[0].id.clone()) }
+    if app.draft_provider != .Codex && app.draft_provider != .ClaudeAgent { app.select_provider(.Codex) }
+}
+
+/// Fold one report into the state.
+fn AppState.apply_remote_report(mut app: AppState, move report: RemoteReport) needs { std.sys.Clock } {
+    if report.session != app.remote.session { return }
+    if !app.remote.is_on() { return }
+    let settle = false
+    match move report.news {
+        .Online => {
+            app.remote.link.phase = .Online
+        }
+        .Waiting { reason } => {
+            app.remote.link.phase = .Waiting
+            app.status = .Some("⚠ ${app.remote.link.label}: $reason. Trying again; /disconnect returns to local mode")
+        }
+        .Refused { reason } => {
+            app.remote.link.phase = .Refused
+            app.status = .Some("⚠ ${app.remote.link.label}: $reason. /disconnect returns to local mode")
+        }
+        .Snapshot { snapshot, done } => {
+            let first = !app.remote.link.loaded
+            let RemoteSnapshot { model, approvals } = snapshot
+            app.remote.link.loaded = true
+            app.remote.link.approvals = approvals
+            app.remote.link.sent.retain { batch => !done.contains(batch.id) }
+            app.engine.replace_model(move model)
+            // A thread just created here is not in the server's state until its batch is done.
+            settle = first || (app.remote.link.sent.is_empty() && app.remote.link.queued.is_empty())
+            if first || app.status_is_waiting() { app.status = .Some("Connected to ${app.remote.link.label}") }
+        }
+        .Message { thread_id, message } => app.engine.mirror_message(thread_id, message)
+        .BatchFailed { batch, reason } => {
+            app.status = .Some("⚠ ${app.remote.link.label}: $reason")
+            // Ask again if the failed command was an answer.
+            app.remote.link.answered = []
+            if app.remote.link.sent.find_index({ b => b.id == batch }) is .Some(i) {
+                if app.composer.is_empty() { app.composer = app.remote.link.sent[i].prompt.clone() }
+                app.remote.link.sent.retain { b => b.id != batch }
+            }
+        }
+    }
+    if settle { app.settle_remote_selection() }
+    app.sync_remote_approval()
+}
+
+/// Whether the status line still tells of a lost connection or a turn that has ended.
+fn AppState.status_is_waiting(app: AppState) -> bool {
+    let .Some(status) = app.status else { return false }
+    if status.contains("Trying again; /disconnect") { return true }
+    (status.contains("is working on the server…") || status == "Interrupting…") && !app.remote_running()
+}
+
+fn AppState.drain_remote(mut app: AppState, reports: std.sync.Channel<RemoteReport>) needs { std.sys.Clock } {
+    while reports.try_recv() is .Ok(report) { app.apply_remote_report(report) }
+}
+
+/// Hand the worker what the last event led to. The channel is unbounded and closes only after the
+/// loop ends.
+fn AppState.send_remote_requests(mut app: AppState, jobs: std.sync.Channel<RemoteJob>) {
+    for job in move std.mem.take(mut app.remote.jobs) { let _ = jobs.try_send(job) }
+    if app.remote.link.queued.is_empty() { return }
+    let batch = app.remote.next_id()
+    app.remote.link.sent.push(SentBatch { id: batch, prompt: std.mem.take(mut app.remote.link.prompt) })
+    let _ = jobs.try_send(.Send { batch, commands: std.mem.take(mut app.remote.link.queued) })
+}

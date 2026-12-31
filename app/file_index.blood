@@ -1,0 +1,177 @@
+// The files and folders of a project, for the `@` menu.
+// Ported from t1code `apps/server/src/workspaceEntries.ts`. In a git repository git lists the files,
+// so its ignore rules apply; elsewhere the folders are walked.
+namespace app
+
+const FILE_MENU_LIMIT: u64 = 8
+/// More entries than this are left out.
+const INDEX_MAX: u64 = 200_000
+const LIST_TIMEOUT_NS: u64 = 20_000_000_000
+
+/// Folders that are never offered outside a git repository.
+fn skipped_folders() -> Vec<str> { [
+    ".git", ".hg", ".svn", ".convex", "node_modules", ".next", ".turbo", "dist", "build", "out", ".cache",
+] }
+
+/// A path relative to the project, with `/` separators. A folder ends with `/`.
+struct FileEntry {
+    path: str,
+    lower: str,
+    /// Where the last name starts, and how many folders it is in.
+    name_at: u64,
+    depth: u64,
+}
+
+struct FileIndex { root: str, entries: Vec<FileEntry>, listed_at: u64 }
+
+fn file_entry(path: str) -> FileEntry {
+    let bytes: [u8] = path
+    let end = if path.ends_with("/") { bytes.len() - 1 } else { bytes.len() }
+    let name_at: u64 = 0
+    let depth: u64 = 0
+    for i in 0..end {
+        if bytes[i] == 47 {
+            name_at = i + 1
+            depth += 1
+        }
+    }
+    let lower = path.lower()
+    // A few characters change length in lower case; then the whole path counts as the name.
+    if lower.len() != path.len() { name_at = 0 }
+    FileEntry { path: path.clone(), lower, name_at, depth }
+}
+
+/// The typed text as `file_rank` compares it.
+fn file_needle(query: str) -> str {
+    let needle = query.lower().replace("\\", "/")
+    if needle.starts_with("./") { needle[2..needle.len()].clone() } else { needle }
+}
+
+/// How well an entry matches, lower is better; `.None` when it does not.
+fn file_rank(entry: FileEntry, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .Some(entry.depth) }
+    let name = entry.lower[entry.name_at..entry.lower.len()]
+    if name.starts_with(needle) { return .Some(if name.len() <= needle.len() + 1 { 0 } else { 1 }) }
+    if entry.lower.starts_with(needle) { return .Some(2) }
+    if name.contains(needle) { return .Some(3) }
+    if entry.lower.contains(needle) { return .Some(4) }
+    // Last, the letters in order, as in `cmpbtn` for `components/Button.tsx`.
+    let wanted: [u8] = needle
+    let at: u64 = 0
+    let path: [u8] = entry.lower
+    for c in path {
+        if at < wanted.len() && c == wanted[at] { at += 1 }
+    }
+    if at == wanted.len() { .Some(5) } else { .None }
+}
+
+/// The positions of the `limit` best matches, best first.
+fn best_files(entries: Vec<FileEntry>, query: str, limit: u64) -> Vec<u64> {
+    let needle = file_needle(query)
+    let best: Vec<(u64, u64)> = []
+    for i in 0..entries.len() {
+        let .Some(rank) = file_rank(entries[i], needle) else { continue }
+        let at = best.len()
+        while at > 0 && comes_before(entries, rank, i, best[at - 1]) { at -= 1 }
+        if at >= limit { continue }
+        best.insert(at, (rank, i)) catch { _ => () }
+        if best.len() > limit { best.pop() catch { _ => return [] } }
+    }
+    let found: Vec<u64> = []
+    for item in best { found.push(item.1) }
+    found
+}
+
+/// Better rank first, then the shorter path, then the listed order.
+fn comes_before(entries: Vec<FileEntry>, rank: u64, i: u64, other: (u64, u64)) -> bool {
+    if rank != other.0 { return rank < other.0 }
+    entries[i].path.len() < entries[other.1].path.len()
+}
+
+/// Entries for `files` and all the folders they are in.
+fn entries_of(files: Vec<str>) -> Vec<FileEntry> {
+    let entries: Vec<FileEntry> = []
+    let folders: std.BTreeSet<str> = std.BTreeSet.new()
+    for file in files {
+        if entries.len() >= INDEX_MAX { break }
+        // Names that could write to the terminal are left out.
+        if file.is_empty() || plain(file) != file || file.contains("\n") || file.contains("\t") { continue }
+        let end = file.len()
+        if file.ends_with("/") { end = end - 1 }
+        let bytes: [u8] = file
+        // From the innermost folder out, until one that is known.
+        while end > 0 {
+            if bytes[end - 1] == 47 {
+                let folder = file[0..end].clone()
+                if folders.contains(folder) { break }
+                folders.insert(folder.clone())
+                entries.push(file_entry(folder))
+            }
+            end -= 1
+        }
+        if file.ends_with("/") {
+            if folders.contains(file) { continue }
+            folders.insert(file.clone())
+        }
+        entries.push(file_entry(file))
+    }
+    entries
+}
+
+/// What git tracks or would add under `root`; `.None` when git cannot tell.
+fn git_files(root: str) -> Option<Vec<str>> needs { std.sys.Process } {
+    let command = std.sys.command("git")
+    // A repository's own settings may name a program to run as its file monitor.
+    command.args = ["-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+    command.cwd = root.clone()
+    command.timeout_ns = LIST_TIMEOUT_NS
+    let output = std.sys.Process.run(command) catch { _ => return .None }
+    let files: Vec<str> = []
+    for path in output.stdout.split("\0") {
+        // An unmerged file is listed once per side.
+        let repeated = files.len() > 0 && files[files.len() - 1] == path
+        if !path.is_empty() && !repeated { files.push(path.clone()) }
+    }
+    // Empty also when `root` itself is ignored by a repository around it.
+    if files.is_empty() { .None } else { .Some(files) }
+}
+
+/// Every file and folder under `root`, nearest first. Links are listed but not followed.
+fn walked_files(root: str, quitting: || -> bool) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let folders: Vec<str> = [""]
+    let skipped = skipped_folders()
+    let next: u64 = 0
+    while next < folders.len() && files.len() < INDEX_MAX && !quitting() {
+        let folder = folders[next].clone()
+        next += 1
+        let listed = std.sys.Fs.list(std.path.join_in(std.path.host_flavor(), root, folder)) catch { _ => continue }
+        for item in listed {
+            if item.kind != .Dir {
+                files.push("$folder${item.name}")
+            } else if !skipped.contains(item.name) {
+                files.push("$folder${item.name}/")
+                folders.push("$folder${item.name}/")
+            }
+        }
+    }
+    files
+}
+
+fn list_project(root: str, quitting: || -> bool) -> FileIndex needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let files = git_files(root) ?? walked_files(root, quitting)
+    FileIndex { root: root.clone(), entries: entries_of(files), listed_at: std.sys.Clock.now() }
+}
+
+/// The best matches that still exist: git also lists files deleted since the last commit.
+fn FileIndex.find(index: FileIndex, query: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for i in best_files(index.entries, query, FILE_MENU_LIMIT * 4) {
+        let path = index.entries[i].path
+        let full = std.path.join_in(std.path.host_flavor(), index.root, path)
+        if !(std.sys.Fs.exists(full) catch { _ => false }) { continue }
+        found.push(path.clone())
+        if found.len() == FILE_MENU_LIMIT { break }
+    }
+    found
+}

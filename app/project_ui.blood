@@ -1,0 +1,94 @@
+// Drawing the project prompt and the composer's `@` menu.
+namespace app
+
+/// The end of `text` that fits in `width` cells: the caret is there.
+fn tail_cells(text: str, width: u64) -> str {
+    let kept = text.clone()
+    while cells(kept) > width && !kept.is_empty() {
+        let next: u64 = 1
+        while next < kept.len() && !std.text.is_char_boundary(kept, next) { next += 1 }
+        kept = kept[next..kept.len()].clone()
+    }
+    kept
+}
+
+fn choice_line(app: AppState, text: str, selected: bool) -> Line {
+    let palette = app.palette
+    line_of(if selected {
+        Span { text: text.clone(), fg: palette.selected_text, bg: palette.selection, bold: true }
+    } else {
+        span(text, palette.muted)
+    })
+}
+
+fn draw_project_entry(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
+    let palette = app.palette
+    let entry = app.project_entry
+    let width = std.num.min(76, screen_width)
+    let inner = sub_sat(width, 4)
+    let title = if entry.step == .Folder { " Add project " } else { " Clone repository " }
+    let label = match entry.step {
+        .Folder => "Folder"
+        .CloneUrl => "Repository URL"
+        .CloneFolder => "Clone into"
+        .Cloning => "Cloning"
+    }
+    let lines: Vec<Line> = [line_of(span(" $label", palette.subtle))]
+    if entry.step == .Cloning {
+        let folder = match entry.cloning {
+            .Some(job) => job.folder.clone()
+            .None => ""
+        }
+        lines.push(line_of(span(" ${tail_cells(plain(folder), inner)}", palette.text)))
+        lines.push(line_of(span(" ${if entry.progress.is_empty() { "Starting git" } else { entry.progress.clone() }}", palette.muted)))
+    } else {
+        lines.push(Line {
+            spans: [
+                span(" ❯ ", palette.accent),
+                span(tail_cells(plain(entry.text), sub_sat(inner, 2)), palette.text),
+                span(CARET, palette.cursor),
+            ],
+        })
+    }
+    lines.push(blank_line())
+    for i in 0..entry.suggestions.len() {
+        lines.push(choice_line(app, "   ${tail_cells(entry.suggestions[i], sub_sat(inner, 2))}", entry.selected == Option.Some(i)))
+    }
+    if entry.error is .Some(message) {
+        for text in message.lines() {
+            for row in wrap_cells(text, std.num.max(inner, 1)) { lines.push(line_of(span(" $row", palette.work_entry_error_accent))) }
+        }
+    }
+    let hint = match entry.step {
+        .Folder => if entry.checking { "Checking the folder" } else { "Enter add · Tab complete · Esc close" }
+        .CloneUrl => "Enter next · Esc close"
+        .CloneFolder => "Enter clone · Tab complete · Esc close"
+        .Cloning => "Esc keep cloning in the background · Ctrl+C stop"
+    }
+    lines.push(line_of(span(" $hint", palette.subtle)))
+
+    let height = std.num.min(lines.len() + 2, screen_height)
+    let popup = boxed(.Some(span(title, palette.accent)), lines, width, height, palette.accent, palette.popup)
+    let (x, y) = popup_origin(width, height, screen_width, screen_height)
+    app.hits.add_popup(popup, x, y)
+    draw_popup(mut v, "project-entry", popup, x, y, width)
+}
+
+fn draw_file_menu(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, main_x: u64, composer_y: u64, main_width: u64) {
+    if !app.file_menu.open || app.focus != .Composer || app.overlay != .None { return }
+    let items = app.file_menu_items()
+    let width = std.num.min(sub_sat(main_width, 4), 76)
+    let height = std.num.min(std.num.max(items.len(), 1) + 2, composer_y)
+    if height < 3 || width < 8 { return }
+    let lines: Vec<Line> = []
+    for i in 0..items.len() {
+        lines.push(choice_line(app, " ${tail_cells(items[i], width - 4)} ", i == app.file_menu.index))
+    }
+    if items.is_empty() {
+        let text = if app.file_menu.searching { " Searching files" } else { " No matching files" }
+        lines.push(line_of(span(text, app.palette.subtle)))
+    }
+    let popup = boxed(.None, lines, width, height, app.palette.border, app.palette.popup)
+    app.hits.add_popup(popup, main_x + 2, composer_y - height)
+    draw_popup(mut v, "file-menu", popup, main_x + 2, composer_y - height, width)
+}

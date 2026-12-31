@@ -1,0 +1,219 @@
+namespace app
+
+const TINY_PNG: [u8; 12] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3]
+
+fn image_app() -> AppState needs { std.sys.Clock } {
+    AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), "/work/demo")
+}
+
+fn attachment(name: str, bytes: u64) -> Attachment {
+    Attachment { path: "/images/$name", media_type: "image/png", bytes, data: "AAEC" }
+}
+
+fn attach(mut app: AppState, name: str) { app.apply_image_report(.Loaded(attachment(name, 2048))) }
+
+fn setup_in(dir: str) -> ImageSetup {
+    ImageSetup { dir: dir.clone(), base: dir.clone(), home: dir.clone(), system_root: "C:\\Windows", wayland: false }
+}
+
+fn status_of(app: AppState) -> str { app.status.clone() ?? "" }
+
+test "pasted text that names image files" {
+    let windows = std.path.host_flavor() is .Windows
+    assert pasted_image_paths("/a/b.PNG\n/c.jpeg\r\n") == ["/a/b.PNG", "/c.jpeg"]
+    assert pasted_image_paths("\"/a b/c.webp\"") == ["/a b/c.webp"]
+    assert pasted_image_paths("'/a b/c.gif'") == ["/a b/c.gif"]
+    if windows {
+        assert pasted_image_paths("file:///C:/a%20b.png") == ["C:/a b.png"]
+        assert pasted_image_paths("C:\\x\\a.png") == ["C:\\x\\a.png"]
+    } else {
+        assert pasted_image_paths("file:///a%20b.png") == ["/a b.png"]
+        assert pasted_image_paths("/a\\ b.png") == ["/a b.png"]
+    }
+    // Prose, other files, a mix, and network paths stay text.
+    for text in ["see /a/b.png", "b.png", "/a/b.txt", "/a.png\nhello", "\\\\host\\share\\a.png", "//host/a.png", "file:////host/a.png"] {
+        assert pasted_image_paths(text).is_empty()
+    }
+}
+
+test "attached images go out with the prompt and leave the composer" {
+    provide { std.sys.Host } {
+        let app = image_app()
+        handle_paste(mut app, "/pics/a.png")
+        assert app.images.loading == 1 && app.composer.is_empty()
+        app.composer = "look"
+        app.submit_composer()
+        assert status_of(app) == "An image is still loading" && app.composer == "look"
+
+        attach(mut app, "a.png")
+        assert render_text(mut app, 120, 40).contains("▣ a.png (2 KB) ×")
+        app.submit_composer()
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        assert turn.request.prompt == "look"
+        assert turn.request.images == [backend.TurnImage { path: "/images/a.png", media_type: "image/png", data: "AAEC" }]
+        assert app.images.list.is_empty()
+        let screen = render_text(mut app, 120, 40)
+        assert screen.contains("▣ a.png") && !screen.contains("×")
+    }
+}
+
+test "an image needs no text, and names the thread" {
+    provide { std.sys.Host } {
+        let app = image_app()
+        app.run_command("chat.new")
+        attach(mut app, "shot.png")
+        app.submit_composer()
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        assert turn.request.prompt.is_empty() && turn.request.images.len() == 1
+        let .Some(thread) = app.active_thread() else { assert false; return }
+        assert thread.title == "Image: shot.png"
+    }
+}
+
+test "images are removed with backspace or a click" {
+    provide { std.sys.Host } {
+        let app = image_app()
+        attach(mut app, "a.png")
+        attach(mut app, "b.png")
+        app.composer = "x"
+        handle_key(mut app, Key { code: .Backspace })
+        assert app.composer.is_empty() && app.images.list.len() == 2
+        handle_key(mut app, Key { code: .Backspace })
+        assert app.images.list.len() == 1 && app.images.list[0].path == "/images/a.png"
+
+        let _ = render_text(mut app, 120, 40)
+        let .Some(row) = app.hits.find(.Image(0)) else { assert false; return }
+        let col: u64 = 0
+        while col < 120 && app.hits.at(col, row) != Hit.Image(0) { col += 1 }
+        let _ = handle_mouse(mut app, terminal.MOUSE_PRESS, LEFT_BUTTON, col, row)
+        assert app.images.list.is_empty()
+        // Both copies are deleted.
+        assert app.images.jobs == [ImageJob.Discard { path: "/images/b.png" }, ImageJob.Discard { path: "/images/a.png" }]
+    }
+}
+
+test "the clipboard keys ask for an image, except in the terminal drawer" {
+    provide { std.sys.Host } {
+        let app = image_app()
+        handle_key(mut app, Key { code: .Char(118), ctrl: true })
+        handle_key(mut app, Key { code: .Char(118), alt: true })
+        handle_paste(mut app, "")
+        assert app.images.jobs == [ImageJob.Clipboard, ImageJob.Clipboard, ImageJob.Clipboard]
+        assert app.composer.is_empty()
+        app.focus = .Terminal
+        handle_key(mut app, Key { code: .Char(118), alt: true })
+        assert app.images.jobs.len() == 3
+    }
+}
+
+test "limits on the images of a message" {
+    provide { std.sys.Host } {
+        let app = image_app()
+        for i in 0..MAX_IMAGES { attach(mut app, "$i.png") }
+        app.paste_image()
+        assert status_of(app) == "A message can have 8 images" && app.images.loading == 0
+
+        let app = image_app()
+        app.apply_image_report(.Loaded(attachment("a.png", MAX_IMAGE_BYTES)))
+        app.apply_image_report(.Loaded(attachment("b.png", MAX_IMAGE_BYTES)))
+        app.apply_image_report(.Loaded(attachment("c.png", 1)))
+        assert app.images.list.len() == 2
+        assert status_of(app) == "The images of a message can have 20.0 MB in total"
+        assert app.images.jobs == [ImageJob.Discard { path: "/images/c.png" }]
+    }
+}
+
+test "providers that take no images say so and keep the draft" {
+    provide { std.sys.Host } {
+        let app = image_app()
+        attach(mut app, "a.png")
+        app.draft_provider = .OpenCode
+        app.composer = "look"
+        app.submit_composer()
+        assert status_of(app) == "OpenCode cannot take images; remove them or pick Codex or Claude"
+        assert app.composer == "look" && app.images.list.len() == 1 && app.pending_turn.is_none()
+        app.paste_image()
+        assert status_of(app) == "OpenCode cannot take images; pick Codex or Claude"
+        // A path is still useful as text.
+        handle_paste(mut app, " /a.png")
+        assert app.composer == "look /a.png"
+    }
+}
+
+test "image files are checked and copied" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = setup_in(temp.join("images")?)
+        let load = temp.join("My shot, é.png")?
+        std.sys.Fs.write(load, TINY_PNG.to_vec())?
+        let report = load_image(setup, .File { path: load.clone(), pasted: "p" })
+        let .Loaded(image) = report else { let _ = dbg("$report"); assert false; return }
+        assert image.media_type == "image/png" && image.bytes == 12 && image.data == "iVBORw0KGgoAAQID"
+        assert image_name(image.path).starts_with("My-shot-") && image.path.ends_with(".png") && !image.path.contains(",")
+        // The message does not depend on the original.
+        std.sys.Fs.remove(load)?
+        assert std.sys.Fs.read(image.path)? == TINY_PNG.to_vec()
+        discard_image(image.path)
+        assert !std.sys.Fs.exists(image.path)?
+
+        assert load_image(setup, .File { path: load, pasted: "p" }) == ImageReport.Missing { pasted: "p" }
+        let text = temp.join("text.png")?
+        std.sys.Fs.write(text, std.bytes.of_str("<svg>"))?
+        assert load_image(setup, .File { path: text, pasted: "" }) == ImageReport.Failed { message: "Not a PNG, JPEG, GIF or WebP image" }
+        let folder = temp.join("folder.png")?
+        std.sys.Fs.make_dir_all(folder)?
+        assert load_image(setup, .File { path: folder, pasted: "" }) == ImageReport.Failed { message: "folder.png is not a file" }
+        let huge = temp.join("huge.png")?
+        std.sys.Fs.write(huge, std.bytes.of_str(std.text.repeat("x", MAX_IMAGE_BYTES + 1)))?
+        assert load_image(setup, .File { path: huge, pasted: "" }) == ImageReport.Failed { message: "huge.png is larger than 10.0 MB" }
+    }
+}
+
+test "a missing file is pasted as text" {
+    provide { std.sys.Host } {
+        let app = image_app()
+        app.composer = "see "
+        app.apply_image_report(.Missing { pasted: "/a.png" })
+        assert app.composer == "see /a.png"
+    }
+}
+
+test "image types come from the content" {
+    assert media_type(TINY_PNG) == Option.Some(("image/png", "png"))
+    assert media_type([0xFF, 0xD8, 0xFF, 0xE0]) == Option.Some(("image/jpeg", "jpg"))
+    assert media_type(std.bytes.of_str("GIF89a")) == Option.Some(("image/gif", "gif"))
+    assert media_type(std.bytes.of_str("RIFF1234WEBPVP8 ")) == Option.Some(("image/webp", "webp"))
+    assert media_type(std.bytes.of_str("RIFF1234WAVE")).is_none()
+    assert media_type([]).is_none()
+}
+
+test "what the clipboard helpers print" {
+    provide { std.sys.Host } {
+        let png: Vec<u8> = [80]
+        for b in TINY_PNG { png.push(b) }
+        assert windows_clipboard(png)? == ("clipboard", TINY_PNG.to_vec())
+        let none = try { let _ = windows_clipboard([78])?; "" } catch { e => e.message.clone() }
+        assert none == NO_CLIPBOARD_IMAGE
+        assert applescript_png("«data PNGf89504E47»\n")? == [0x89, 0x50, 0x4E, 0x47]
+        assert offered_type("TARGETS\nimage/webp\nimage/png\n") == Option.Some("image/png")
+        assert offered_type("text/plain\nimage/svg+xml").is_none()
+    }
+}
+
+test "the images of a message survive a restart" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("data")?
+        let first = launch(dir, "/work/demo")
+        attach(mut first, "kept.png")
+        send(mut first, "look at this")
+        stream(mut first, .Completed)
+
+        let second = launch(dir, "/work/demo")
+        let .Some(thread) = second.active_thread() else { assert false; return }
+        assert thread.messages[0].images == ["/images/kept.png"]
+        assert render_text(mut second, 120, 40).contains("▣ kept.png")
+    }
+}

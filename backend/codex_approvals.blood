@@ -20,7 +20,7 @@ pub fn codex_server_command(request: TurnRequest) -> std.sys.Command {
 
 /// The handshake, then the thread to start or resume. The turn follows once the thread is up.
 fn codex_opening(request: TurnRequest) -> str {
-    let settings = "\"model\":${json_str(request.model)},\"cwd\":${json_str(request.cwd)},\"sandbox\":\"workspace-write\",$CODEX_POLICY"
+    let settings = "\"model\":${json_str(request.model)},\"cwd\":${json_str(request.cwd)},\"sandbox\":\"workspace-write\",$CODEX_POLICY${codex_thread_options(request)}"
     let open = if request.resume_id() is .Some(thread_id) {
         "\"method\":\"thread/resume\",\"params\":{\"threadId\":${json_str(thread_id)},\"excludeTurns\":true,$settings}"
     } else {
@@ -31,9 +31,9 @@ fn codex_opening(request: TurnRequest) -> str {
 }
 
 fn codex_turn_start(request: TurnRequest, thread_id: str) -> str {
-    let input = "[{\"type\":\"text\",\"text\":${json_str(request.prompt)},\"text_elements\":[]}]"
+    let input = codex_input(request)
     let sandbox = r#""sandboxPolicy":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}"#
-    "{\"id\":$CODEX_TURN_REQUEST,\"method\":\"turn/start\",\"params\":{\"threadId\":${json_str(thread_id)},\"input\":$input,$sandbox,$CODEX_POLICY}}\n"
+    "{\"id\":$CODEX_TURN_REQUEST,\"method\":\"turn/start\",\"params\":{\"threadId\":${json_str(thread_id)},\"input\":$input,$sandbox,$CODEX_POLICY${codex_turn_options(request)}}}\n"
 }
 
 /// The files of one announced file change; its approval request names only the item.
@@ -48,7 +48,7 @@ fn run_codex_approvals(
     emit: |ProviderEvent| -> (),
 ) -> Option<StreamResult> needs { AgentProcess, Approvals } {
     let state = CodexServerState { thread_id: "", text: CodexState.new(), changes: [] }
-    run_conversation(codex_server_command(request), codex_opening(request)) { value =>
+    run_conversation(configured_server(codex_server_command(request), request), codex_opening(request)) { value =>
         let method = str_field(value, "method") ?? ""
         if method.is_empty() {
             codex_response(value, request, mut state, emit)

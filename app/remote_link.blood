@@ -1,0 +1,304 @@
+// The worker that owns the WebSocket to a T3 Code server: dials, reconnects, sends commands one at a
+// time and reports snapshots and streamed text. After t1code `apps/web/src/wsTransport.ts` and
+// `apps/tui/src/snapshotRefresh.ts`.
+//
+// The address given to it contains the token. Neither may ever get into a report, so failures are
+// described here and never shown as they come from the `http` package, whose errors quote the URL.
+namespace app
+
+const POLL_NS: u64 = 40_000_000
+const SEND_NS: u64 = 10_000_000_000
+/// The shortest time between two snapshots.
+const SNAPSHOT_GAP_NS: u64 = 150_000_000
+const ANSWER_NS: u64 = 60_000_000_000
+const PING_NS: u64 = 15_000_000_000
+/// Silence after which the connection counts as lost. The server answers pings.
+const SILENCE_NS: u64 = 45_000_000_000
+const MAX_MESSAGE_BYTES: u64 = 134_217_728
+const FOREIGN: str = "the server speaks a protocol b1code does not know"
+const RETRY_NS: [u64; 5] = [500_000_000, 1_000_000_000, 2_000_000_000, 4_000_000_000, 8_000_000_000]
+
+enum RemoteJob {
+    Connect { session: u64, url: str },
+    /// Commands to send in order. After one fails the others are not sent.
+    Send { batch: u64, commands: Vec<str> },
+    Disconnect,
+}
+
+/// News from the worker about one `Connect`.
+struct RemoteReport { session: u64, news: RemoteNews }
+
+enum RemoteNews {
+    Online,
+    /// Not connected; the worker tries again.
+    Waiting { reason: str },
+    /// Not connected, and trying again would not help.
+    Refused { reason: str },
+    /// The server's state, which includes the effects of the batches in `done`.
+    Snapshot { snapshot: RemoteSnapshot, done: Vec<u64> },
+    Message { thread_id: str, message: orchestration.Message },
+    BatchFailed { batch: u64, reason: str },
+}
+
+/// Why a connection or an attempt at one is over.
+enum LinkEnd { Lost { reason: str }, Refused { reason: str }, Job(RemoteJob), Quit }
+
+struct LinkBatch { id: u64, commands: Vec<str>, next: u64 = 0 }
+
+struct EarlyMessage { sequence: u64, thread_id: str, message: orchestration.Message }
+
+/// The state of the requests on one open connection.
+struct Traffic {
+    last_id: u64 = 0,
+    batches: Vec<LinkBatch> = [],
+    /// The command being answered, and when it was sent.
+    command: Option<(str, u64)> = .None,
+    /// The snapshot being answered, and when it was asked for.
+    snapshot: Option<(str, u64)> = .None,
+    /// Something happened that the last snapshot does not have.
+    stale: bool = true,
+    last_snapshot: u64 = 0,
+    /// Batches the server has carried out, and those of them the snapshot on its way includes.
+    carried_out: Vec<u64> = [],
+    included: Vec<u64> = [],
+    /// Text that arrived while a snapshot was on its way, which may not have it.
+    early: Vec<EarlyMessage> = [],
+}
+
+/// What went wrong while dialing or talking, and whether trying again can help.
+fn link_failure(error: http.WsConnError) -> LinkEnd {
+    match error {
+        .Protocol(http.WsError.BadUrl { .. }) => .Refused { reason: "that is not a server address" }
+        .Protocol(http.WsError.BadUpgrade { status, .. }) => {
+            if status == 401 || status == 403 {
+                .Refused { reason: "the server refused the token" }
+            } else if status >= 500 {
+                .Lost { reason: "the server answered with status $status" }
+            } else {
+                .Refused { reason: "no T3 Code server answers there (status $status)" }
+            }
+        }
+        .Protocol(http.WsError.TooLarge { .. }) => .Refused { reason: "the server's state is too large for b1code" }
+        .Protocol(_) => .Lost { reason: "the server's answer was not understood" }
+        .Transport(http.FetchError.NoAddress { .. }) => .Lost { reason: "the host name was not found" }
+        .Transport(http.FetchError.Timeout {}) => .Lost { reason: "the server did not answer in time" }
+        // t1code's server answers a wrong token with status 401, but under Bun that answer is lost and
+        // only the end of the connection arrives. A restarting server looks the same, so try again.
+        .Transport(http.FetchError.Short {}) => .Lost { reason: "the server hung up; the token may be wrong" }
+        .Transport(http.FetchError.Tls { .. }) => .Refused { reason: "no secure connection: the certificate or TLS setup was not accepted" }
+        .Transport(http.FetchError.UnsupportedAddress { .. }) => .Refused { reason: "the server has no IPv4 address" }
+        .Transport(_) => .Lost { reason: "the server cannot be reached" }
+    }
+}
+
+fn tell(reports: std.sync.Channel<RemoteReport>, session: u64, move news: RemoteNews) {
+    // The channel is unbounded and closes only when b1code quits.
+    let _ = reports.try_send(RemoteReport { session, news })
+}
+
+/// Serve jobs until the channel closes.
+fn run_remote(jobs: std.sync.Channel<RemoteJob>, reports: std.sync.Channel<RemoteReport>) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls,
+} {
+    loop {
+        let job = jobs.recv() catch { _ => return }
+        while job is .Connect { session, url } {
+            match keep_connected(session, url, jobs, reports) {
+                .Job(next) => job = next
+                .Quit => return
+                _ => break
+            }
+        }
+    }
+}
+
+/// Stay connected to `url` until another job ends that, or the server refuses.
+fn keep_connected(session: u64, url: str, jobs: std.sync.Channel<RemoteJob>, reports: std.sync.Channel<RemoteReport>) -> LinkEnd needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls,
+} {
+    let config = http.WsDialConfig {
+        // The user was asked before a token goes out in cleartext (connections_panel.blood).
+        allow_insecure: true,
+        allow_private_ips: true,
+        client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES },
+    }
+    let failures: u64 = 0
+    let carried_out: Vec<u64> = []
+    loop {
+        let end = LinkEnd.Quit
+        let dialed: Result<http.WsConn, http.WsConnError> = try { .Ok(http.WsConn.connect(url, [], .None, config)?) } catch { e => .Err(e) }
+        match move dialed {
+            .Ok(conn) => {
+                failures = 0
+                tell(reports, session, .Online)
+                end = talk(mut conn, session, jobs, reports, mut carried_out)
+                http.WsConn.close(move conn, http.WsClose.normal(), 500)
+            }
+            .Err(error) => end = link_failure(error)
+        }
+        match end {
+            .Lost { reason } => tell(reports, session, .Waiting { reason: reason.clone() })
+            .Refused { reason } => {
+                tell(reports, session, .Refused { reason: reason.clone() })
+                return end
+            }
+            _ => return end
+        }
+        let until = std.sys.Clock.now() + RETRY_NS[std.num.min(failures, RETRY_NS.len() - 1)]
+        failures = failures + 1
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= until { break }
+            match jobs.recv_timeout(until - now) {
+                .Ok(.Send { batch, .. }) => tell(reports, session, .BatchFailed { batch, reason: "not connected" })
+                .Ok(job) => return .Job(job)
+                .Err(.Timeout) => break
+                .Err(_) => return .Quit
+            }
+        }
+    }
+}
+
+/// Exchange messages on an open connection until it ends.
+fn talk(
+    mut conn: http.WsConn,
+    session: u64,
+    jobs: std.sync.Channel<RemoteJob>,
+    reports: std.sync.Channel<RemoteReport>,
+    mut carried_out: Vec<u64>,
+) -> LinkEnd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let traffic = Traffic { carried_out: std.mem.take(mut carried_out) }
+    let end = exchange(mut conn, session, jobs, reports, mut traffic)
+    for batch in traffic.batches {
+        tell(reports, session, .BatchFailed { batch: batch.id, reason: "the connection ended before the server confirmed it" })
+    }
+    // Reported with the first snapshot after reconnecting.
+    for id in traffic.included { carried_out.push(id) }
+    for id in traffic.carried_out { carried_out.push(id) }
+    end
+}
+
+fn exchange(
+    mut conn: http.WsConn,
+    session: u64,
+    jobs: std.sync.Channel<RemoteJob>,
+    reports: std.sync.Channel<RemoteReport>,
+    mut traffic: Traffic,
+) -> LinkEnd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let heard = std.sys.Clock.now()
+    let pinged = heard
+    loop {
+        loop {
+            match jobs.try_recv() {
+                .Ok(.Send { batch, commands }) => traffic.batches.push(LinkBatch { id: batch, commands: commands.clone() })
+                .Ok(job) => return .Job(job)
+                .Err(.Empty) => break
+                .Err(_) => return .Quit
+            }
+        }
+        let now = std.sys.Clock.now()
+        if sub_sat(now, heard) > SILENCE_NS || traffic.overdue(now) { return .Lost { reason: "the server stopped answering" } }
+        try {
+            while traffic.next_request(now) is .Some(text) { conn.send_text(text, now + SEND_NS)? }
+            if sub_sat(now, pinged) > PING_NS {
+                conn.send_ping([], now + SEND_NS)?
+                pinged = now
+            }
+        } catch { e => return link_failure(e) }
+
+        let event: Option<http.WsEvent> = conn.next_event(std.sys.Clock.now() + POLL_NS) catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => continue
+            e => return link_failure(e)
+        }
+        let .Some(arrived) = event else { return .Lost { reason: "the server closed the connection" } }
+        heard = std.sys.Clock.now()
+        match arrived {
+            .Message(.Text(text)) => {
+                if traffic.receive(text, heard, session, reports) is .Some(reason) { return .Refused { reason: reason.clone() } }
+            }
+            .Closed(_) => return .Lost { reason: "the server closed the connection" }
+            _ => ()
+        }
+    }
+}
+
+/// Whether the server owes an answer for too long.
+fn Traffic.overdue(t: Traffic, now: u64) -> bool {
+    if t.command is .Some(sent) && sub_sat(now, sent.1) > ANSWER_NS { return true }
+    if t.snapshot is .Some(sent) && sub_sat(now, sent.1) > ANSWER_NS { return true }
+    false
+}
+
+/// The next request to send, if one is due.
+fn Traffic.next_request(mut t: Traffic, now: u64) -> Option<str> {
+    if t.command.is_none() && !t.batches.is_empty() {
+        t.last_id = t.last_id + 1
+        t.command = .Some(("${t.last_id}", now))
+        return .Some(wire_command_request(t.last_id, t.batches[0].commands[t.batches[0].next]))
+    }
+    if t.stale && t.snapshot.is_none() && (t.last_snapshot == 0 || sub_sat(now, t.last_snapshot) >= SNAPSHOT_GAP_NS) {
+        t.last_id = t.last_id + 1
+        t.snapshot = .Some(("${t.last_id}", now))
+        t.stale = false
+        t.early = []
+        t.included.append_move(std.mem.take(mut t.carried_out))
+        return .Some(wire_request(t.last_id, REQUEST_SNAPSHOT))
+    }
+    .None
+}
+
+/// Take in one message. Returns why the server cannot be used, if that is so.
+fn Traffic.receive(mut t: Traffic, text: str, now: u64, session: u64, reports: std.sync.Channel<RemoteReport>) -> Option<str> {
+    let envelope: WireEnvelope = std.json.decode(text) catch { _ => return .Some(FOREIGN.clone()) }
+    if envelope.id is .Some(id) {
+        let error: Option<str> = if envelope.error is .Some(e) { .Some(read_error(e.message)) } else { .None }
+        if t.command is .Some(sent) && sent.0 == id {
+            t.command = .None
+            t.command_answered(error, session, reports)
+        } else if t.snapshot is .Some(sent) && sent.0 == id {
+            t.snapshot = .None
+            t.last_snapshot = now
+            if error is .Some(reason) { return .Some("the server did not send its state: $reason") }
+            let snapshot = read_snapshot(text) catch { _ => return .Some(FOREIGN.clone()) }
+            let sequence = snapshot.model.snapshot_sequence
+            tell(reports, session, .Snapshot { snapshot, done: std.mem.take(mut t.included) })
+            for late in t.early {
+                if late.sequence > sequence { tell(reports, session, .Message { thread_id: late.thread_id.clone(), message: late.message.clone() }) }
+            }
+            t.early = []
+        }
+        return .None
+    }
+    if envelope.channel != Option.Some(DOMAIN_EVENT_CHANNEL.clone()) { return .None }
+    let push: EventPush = std.json.decode(text) catch { _ => return .Some(FOREIGN.clone()) }
+    if push.data.kind == "thread.message-sent" {
+        let sent: MessagePush = std.json.decode(text) catch { _ => return .Some(FOREIGN.clone()) }
+        let message = read_message(sent.data.payload)
+        let thread_id = sent.data.payload.threadId.clone()
+        if !message.streaming { t.stale = true }
+        if t.snapshot.is_some() {
+            t.early.push(EarlyMessage { sequence: push.data.sequence, thread_id: thread_id.clone(), message: message.clone() })
+        }
+        // Before the first snapshot there is nothing to add it to.
+        if t.last_snapshot != 0 { tell(reports, session, .Message { thread_id, message }) }
+    } else {
+        t.stale = true
+    }
+    .None
+}
+
+/// The server carried out a command, or refused it with `error`.
+fn Traffic.command_answered(mut t: Traffic, error: Option<str>, session: u64, reports: std.sync.Channel<RemoteReport>) {
+    t.stale = true
+    let id = t.batches[0].id
+    if error is .Some(reason) {
+        tell(reports, session, .BatchFailed { batch: id, reason: reason.clone() })
+        t.batches.retain { b => b.id != id }
+        return
+    }
+    t.batches[0].next = t.batches[0].next + 1
+    if t.batches[0].next == t.batches[0].commands.len() {
+        t.carried_out.push(id)
+        t.batches.retain { b => b.id != id }
+    }
+}

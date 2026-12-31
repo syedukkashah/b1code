@@ -1,0 +1,178 @@
+namespace app
+
+test "keys open the menus and cancel is the default answer" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.focus = .Threads
+        press(mut app, .Char('m'))
+        let text = render_text(mut app, 120, 40)
+        assert text.contains("Open thread")
+        assert text.contains("Delete…")
+        press(mut app, .Down)
+        press(mut app, .Down)
+        press(mut app, .Enter)
+        assert app.sidebar.popup is .Confirm { .. }
+        press(mut app, .Enter)
+        assert app.engine.model().threads.len() == 2
+
+        press(mut app, .Delete)
+        press(mut app, .Char('y'))
+        assert app.engine.model().threads.len() == 1
+        assert app.selected_thread.is_none()
+    }
+}
+
+test "the palette reaches both menus and the archived list" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.run_command("project.menu")
+        press(mut app, .Down)
+        press(mut app, .Down)
+        press(mut app, .Enter)
+        assert app.engine.model().projects[0].archived
+        assert app.selected_project.is_none()
+        assert app.selected_thread.is_none()
+        assert !render_text(mut app, 120, 40).contains("Alpha")
+
+        app.run_command("archived.show")
+        press(mut app, .Enter)
+        press(mut app, .Enter)
+        assert !app.engine.model().projects[0].archived
+        assert app.selected_project.is_some()
+
+        app.run_command("thread.menu")
+        assert app.status == Option.Some("No thread selected")
+        app.run_command("archived.show")
+        assert app.status == Option.Some("Nothing is archived")
+    }
+}
+
+test "arrows step through projects without archived ones" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.focus = .Projects
+        let first = app.selected_project.clone()
+        press(mut app, .Down)
+        assert app.selected_project != first
+        press(mut app, .Down)
+        assert app.selected_project != first
+        press(mut app, .Up)
+        assert app.selected_project == first
+        app.archive_item(.Project(first.clone() ?? ""))
+        press(mut app, .Down)
+        press(mut app, .Up)
+        assert app.selected_project.is_some()
+        assert app.selected_project != first
+    }
+}
+
+test "typing and pasting do not reach the composer behind a menu" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.open_current_menu(false)
+        press(mut app, .Char('x'))
+        handle_paste(mut app, "y\n")
+        assert app.composer.is_empty()
+        assert app.sidebar.popup is .Menu { .. }
+        press(mut app, .Esc)
+        assert app.sidebar.popup == .None
+    }
+}
+
+test "a running turn keeps its thread and project" {
+    provide { std.sys.Clock.Fixed, NoProcess, MockProvider, backend.DenyApprovals } {
+        let app = two_threads()
+        app.composer = "go"
+        app.submit_composer()
+        let thread = SidebarItem.Thread(app.selected_thread.clone() ?? "")
+        let project = SidebarItem.Project(app.selected_project.clone() ?? "")
+        app.delete_item(thread)
+        app.archive_item(thread)
+        app.delete_item(project)
+        app.archive_item(project)
+        assert app.status == Option.Some("⚠ wait for the running turn to finish first")
+        assert app.is_streaming()
+        assert app.engine.model().threads.len() == 2
+        assert app.selected_thread.is_some()
+
+        // The other thread is free to go, and the turn still ends normally.
+        let other = app.engine.model().threads[1].id.clone()
+        app.delete_item(.Thread(other))
+        app.drain_turn()
+        assert !app.is_streaming()
+        app.delete_item(thread)
+        assert app.engine.model().threads.is_empty()
+    }
+}
+
+test "after a delete the next prompt starts a new thread" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.delete_item(.Thread(app.selected_thread.clone() ?? ""))
+        app.composer = "fresh"
+        app.submit_composer()
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        assert turn.request.cwd == "/work/demo"
+        assert active_title(app) == "fresh"
+    }
+}
+
+test "popups render at tiny sizes" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.archive_item(.Thread(app.engine.model().threads[1].id.clone()))
+        let item = SidebarItem.Project(app.selected_project.clone() ?? "")
+        let sizes: Vec<(u16, u16)> = [(1, 1), (2, 2), (5, 3), (10, 6), (40, 15)]
+        for size in sizes {
+            app.open_menu(item, .Some((500, 500)))
+            render(mut app, size.0, size.1)
+            app.confirm_delete(item)
+            render(mut app, size.0, size.1)
+            app.open_archived()
+            render(mut app, size.0, size.1)
+        }
+    }
+}
+
+test "archive and delete survive a restart and leave project files alone" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("data")?
+        let work = temp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let file = std.path.join(work, "keep.txt")
+        std.sys.Fs.write(file, b"keep")?
+
+        let first = launch(dir, work)
+        let work_id = first.selected_project.clone() ?? ""
+        let kept = first.selected_thread.clone() ?? ""
+        let gone = first.create_thread(work_id) ?? ""
+        let other = first.create_project("other", temp.path()) ?? ""
+        first.archive_item(.Thread(kept.clone()))
+        first.delete_item(.Thread(gone.clone()))
+        first.archive_item(.Project(other.clone()))
+        first.save()
+
+        let second = launch(dir, temp.join("elsewhere")?)
+        assert second.status.is_none()
+        let model = second.engine.model()
+        let .Some(thread) = model.thread(kept) else { assert false; return }
+        assert thread.archived
+        assert model.thread(gone).is_none()
+        let .Some(project) = model.project(other) else { assert false; return }
+        assert project.archived
+        second.delete_item(.Project(work_id.clone()))
+        second.save()
+        assert std.sys.Fs.read_text(file)? == "keep"
+
+        // Starting in the directory of an archived project brings it back; a deleted one is new.
+        let third = launch(dir, temp.path())
+        assert third.engine.model().project(work_id).is_none()
+        assert third.selected_project == Option.Some(other.clone())
+        assert !is_archived(third, .Project(other))
+        let fourth = launch(dir, work)
+        assert fourth.selected_project != Option.Some(work_id)
+        assert std.sys.Fs.read_text(file)? == "keep"
+    }
+}
