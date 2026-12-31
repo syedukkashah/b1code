@@ -1,0 +1,201 @@
+// Saved projects and threads: the engine's event log in `events.jsonl` under the data directory
+// (`input.TuiPaths.home_dir`), one line per event (see orchestration/event_log.blood).
+//
+// Several instances may share the file. Each load and append holds a lock (on `.events.jsonl.lock`
+// beside it), which the system drops when a process dies. The log is opened anew for every append, so
+// it can be replaced while others run. Instances do not see each other's changes until they restart.
+namespace app
+
+const LOG_FILE: str = "events.jsonl"
+/// How long to wait for another instance: at startup, and for an append, which blocks the UI.
+const LOAD_WAIT_NS: i64 = 5_000_000_000
+const SAVE_WAIT_NS: i64 = 250_000_000
+
+/// Where the log is saved and how many of the engine's events are in it.
+struct EventStore { log_path: str, saved: u64 }
+
+/// What a log file held.
+struct LoadedLog {
+    events: Vec<orchestration.Event>,
+    /// Where a copy went, if some lines could not be read.
+    damage: Option<str>,
+}
+
+/// The app with the user's saved projects, opened at the current directory. If the saved data cannot
+/// be used the app starts empty, leaves the file alone and says that nothing is saved.
+fn saved_app(move registry: backend.AdapterRegistry) -> AppState needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random,
+} {
+    let cwd = std.path.resolve(".") catch { _ => "." }
+    AppState.with_saved_data(move registry, cwd, input.resolve_tui_paths_from_process().home_dir)
+}
+
+/// Like `saved_app`, for a given directory and data directory.
+fn AppState.with_saved_data(move registry: backend.AdapterRegistry, cwd: str, data_dir: str) -> AppState needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random,
+} {
+    let app = AppState.new(move registry)
+    let first = app.catalog()[0].kind
+    app.select_provider(first)
+    app.load(cwd, data_dir) catch { e => {
+        app.engine = orchestration.Engine.new()
+        app.store = .None
+        app.open_directory(cwd)
+        app.status = .Some("⚠ This session is not saved: cannot use $data_dir ($e)")
+    } }
+    app.focus = .Composer
+    app
+}
+
+/// Load the log and open `cwd`. The lock covers both, so two instances starting in the same new
+/// directory do not both add it.
+fn AppState.load(mut app: AppState, cwd: str, data_dir: str) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random,
+} fails { std.sys.IoError } {
+    let run = ""
+    let seed = std.sys.Random.bytes(6) catch { _ => fail std.sys.IoError { kind: .Other { code: 0 }, path: "random source" } }
+    std.enc.push_hex(mut run, seed, seed.len())
+    std.sys.Fs.make_dir_all(data_dir)?
+    let log_path = std.path.join(data_dir, LOG_FILE)
+    let lock = std.sys.Fs.lock_path_within(log_path, std.time.Duration { ns: LOAD_WAIT_NS })?
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let loaded = read_log(log_path)?
+    app.engine = orchestration.Engine.restore(loaded.events.clone(), run)
+    // Not saved: the turn may be running in another instance, which will save how it ended.
+    app.engine.interrupt_running()
+    let saved = app.engine.events().len()
+    app.open_directory(cwd)
+    let events = app.engine.events()
+    append_log(log_path, events[saved..events.len()])?
+    app.store = .Some(EventStore { log_path, saved: events.len() })
+    if loaded.damage is .Some(message) { app.status = .Some(message.clone()) }
+}
+
+/// Append the events that are not saved yet. On failure they stay unsaved, so the next call retries.
+fn AppState.save(mut app: AppState) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(store) = std.mem.take(mut app.store) else { return }
+    let next = store
+    let events = app.engine.events()
+    if events.len() > next.saved {
+        let failure: Option<str> = .None
+        try {
+            let lock = std.sys.Fs.lock_path_within(next.log_path, std.time.Duration { ns: SAVE_WAIT_NS })?
+            defer std.sys.Fs.Lock.release(move lock)
+            append_log(next.log_path, events[next.saved..events.len()])?
+            next.saved = events.len()
+        } catch { e => failure = .Some("⚠ Could not save the conversation ($e)") }
+        if failure.is_some() { app.status = failure }
+    }
+    app.store = .Some(next)
+}
+
+/// Select the project at `cwd`, adding it if it is new, and its most recently used thread.
+fn AppState.open_directory(mut app: AppState, cwd: str) needs { std.sys.Clock } {
+    let flavor = std.path.host_flavor()
+    let found: Option<str> = .None
+    for project in app.engine.model().projects {
+        if same_directory(flavor, project.workspace_root, cwd) {
+            found = .Some(project.id.clone())
+            break
+        }
+    }
+    if found.is_none() {
+        let title = std.path.file_name_in(flavor, cwd) catch { _ => "workspace" }
+        found = app.create_project(title, cwd)
+    }
+    let .Some(project_id) = found else { return }
+    app.selected_project = .Some(project_id.clone())
+    app.expanded_projects.insert(project_id.clone())
+
+    let latest: Option<orchestration.Thread> = .None
+    for thread in app.engine.model().threads_for_project(project_id) {
+        let newer = if latest is .Some(best) { thread.updated_at >= best.updated_at } else { true }
+        if newer { latest = .Some(thread.to_owned()) }
+    }
+    let .Some(thread) = latest else {
+        app.create_thread(project_id)
+        return
+    }
+    app.selected_thread = .Some(thread.id.clone())
+    app.timeline_scroll = SCROLL_BOTTOM
+    app.continue_draft(thread)
+}
+
+/// Point the draft at how the thread last ran. Another provider could not resume its session, and the
+/// default runtime would give full access to a thread that asked for approval.
+fn AppState.continue_draft(mut app: AppState, thread: orchestration.Thread) {
+    app.draft_runtime = if thread.session is .Some(session) { session.runtime_mode } else { thread.runtime_mode }
+    app.draft_interaction = thread.interaction_mode
+    if app.catalog().find_index({ entry => entry.kind == thread.provider }) is .Some(_) {
+        app.draft_provider = thread.provider
+        app.draft_model = thread.model.clone()
+    }
+}
+
+/// Whether two absolute paths name the same directory. Windows ignores case.
+fn same_directory(flavor: std.path.PathFlavor, a: str, b: str) -> bool {
+    let left = std.path.normalize_in(flavor, a)
+    let right = std.path.normalize_in(flavor, b)
+    if flavor is .Windows { std.text.replace(left, "\\", "/").lower() == std.text.replace(right, "\\", "/").lower() } else { left == right }
+}
+
+/// Read the log; call with the lock held. A missing file is an empty log. If some lines cannot be read,
+/// the file is copied and then reduced to the others. Without a copy it is left as it is.
+fn read_log(path: str) -> LoadedLog needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let events: Vec<orchestration.Event> = []
+    if !std.sys.Fs.exists(path)? { return LoadedLog { events, damage: .None } }
+    let bytes = std.sys.Fs.read(path)?
+    let good: Vec<u8> = []
+    let bad: u64 = 0
+    let from: u64 = 0
+    while from < bytes.len() {
+        let to = from
+        while to < bytes.len() && bytes[to] != 10 { to = to + 1 }
+        if to > from {
+            let text = std.text.from_utf8_slice(bytes[from..to]) catch { _ => "" }
+            if orchestration.decode_event(text, events.len() + 1) is .Some(event) {
+                events.push(event.clone())
+                good.push_bytes(bytes[from..to])
+                good.push(10)
+            } else {
+                bad = bad + 1
+            }
+        }
+        from = to + 1
+    }
+    if bad == 0 { return LoadedLog { events, damage: .None } }
+
+    let copy = "$path.corrupt-${now_ms()}"
+    try {
+        std.sys.Fs.copy_file_with(path, copy, std.sys.CopyOptions { overwrite: .FailIfExists })?
+        std.sys.Fs.write_atomic(path, good)?
+    } catch { e =>
+        return LoadedLog { events, damage: .Some("⚠ $bad saved lines are unreadable and were skipped; the file could not be repaired ($e)") }
+    }
+    LoadedLog { events, damage: .Some("⚠ $bad saved lines were unreadable; the original file is $copy") }
+}
+
+/// Append events in one write; call with the lock held. A failed write is undone, so that a retry does
+/// not repeat events. A line cut off by a killed process is ended first, to not spoil the next one.
+fn append_log(path: str, events: [orchestration.Event]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if events.len() == 0 { return }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let text = ""
+    if size > 0 && std.sys.Fs.read_exact_at(fd, size - 1, 1)?[0] != 10 { text.push("\n") }
+    for event in events {
+        text.push(orchestration.encode_event(event))
+        text.push("\n")
+    }
+    let bytes = std.bytes.of_str(text)
+    let done: u64 = 0
+    while done < bytes.len() {
+        let written = std.sys.Fs.write_at(fd, size + done, bytes[done..bytes.len()]) catch { e => {
+            std.sys.Fs.truncate(fd, size) catch { _ => () }
+            fail e
+        } }
+        done = done + written
+    }
+}

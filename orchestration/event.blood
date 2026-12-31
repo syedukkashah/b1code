@@ -18,8 +18,9 @@ pub struct Event {
     pub payload: EventPayload,
 }
 
-/// The typed payload of an orchestration event.
-@derive(Eq, Show)
+/// The typed payload of an orchestration event. Its variant and field names, and those of the types
+/// inside it, are the saved file format (see event_log.blood): renaming one makes old lines unreadable.
+@derive(Eq, Show, std.Json)
 pub enum EventPayload {
     ProjectCreated {
         project_id: str,

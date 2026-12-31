@@ -1,29 +1,29 @@
 namespace input
 
-test "macos defaults use dot r1" {
+test "macos defaults use dot b1" {
     let env: Map<str, str> = Map.new()
     let paths = resolve_tui_paths(env, "/Users/me", false)
-    assert slashes(paths.home_dir) == "/Users/me/.r1"
-    assert slashes(paths.config_home_dir) == "/Users/me/.config/r1code"
+    assert slashes(paths.home_dir) == "/Users/me/.b1"
+    assert slashes(paths.config_home_dir) == "/Users/me/.config/b1code"
     // On non-linux, state defaults to config home.
     assert paths.state_home_dir == paths.config_home_dir
-    assert slashes(paths.prefs_path) == "/Users/me/.config/r1code/prefs.json"
-    assert slashes(paths.log_path) == "/Users/me/.config/r1code/tui.log"
+    assert slashes(paths.prefs_path) == "/Users/me/.config/b1code/prefs.json"
+    assert slashes(paths.log_path) == "/Users/me/.config/b1code/tui.log"
 }
 
 test "linux defaults use xdg dirs" {
     let env: Map<str, str> = Map.new()
     let paths = resolve_tui_paths(env, "/home/me", true)
-    assert slashes(paths.home_dir) == "/home/me/.local/share/r1code"
-    assert slashes(paths.state_home_dir) == "/home/me/.local/state/r1code"
-    assert slashes(paths.images_dir) == "/home/me/.local/state/r1code/images"
+    assert slashes(paths.home_dir) == "/home/me/.local/share/b1code"
+    assert slashes(paths.state_home_dir) == "/home/me/.local/state/b1code"
+    assert slashes(paths.images_dir) == "/home/me/.local/state/b1code/images"
 }
 
 test "explicit overrides win" {
     let env: Map<str, str> = Map.new()
-    env.insert("R1CODE_HOME", "/data/t1")
+    env.insert("B1CODE_HOME", "/data/t1")
     env.insert("XDG_CONFIG_HOME", "/cfg")
     let paths = resolve_tui_paths(env, "/home/me", true)
     assert slashes(paths.home_dir) == "/data/t1"
-    assert slashes(paths.config_home_dir) == "/cfg/r1code"
+    assert slashes(paths.config_home_dir) == "/cfg/b1code"
 }

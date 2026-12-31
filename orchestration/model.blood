@@ -33,11 +33,11 @@ pub struct LatestTurn {
 }
 
 /// The runtime status of a provider session bound to a thread.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum SessionStatus { Idle, Starting, Running, Ready, Interrupted, Stopped, Error }
 
 /// A provider session bound to a thread.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Session {
     pub status: SessionStatus,
     pub provider: provider.ProviderKind,

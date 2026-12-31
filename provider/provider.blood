@@ -3,7 +3,7 @@
 namespace provider
 
 /// A coding-agent provider kind.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum ProviderKind { Codex, ClaudeAgent, Cursor, OpenCode }
 
 /// The stable string id used in config and on the wire.
@@ -37,7 +37,7 @@ pub fn ProviderKind.from_id(value: str) -> Option<ProviderKind> {
 }
 
 /// The runtime/sandbox mode for a turn.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum RuntimeMode { ApprovalRequired, FullAccess }
 
 pub fn RuntimeMode.label(m: RuntimeMode) -> str {
@@ -56,7 +56,7 @@ pub fn RuntimeMode.from_label(value: str) -> Option<RuntimeMode> {
 }
 
 /// The interaction mode (chat vs. plan).
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum InteractionMode { Default, Plan }
 
 pub fn InteractionMode.label(m: InteractionMode) -> str {

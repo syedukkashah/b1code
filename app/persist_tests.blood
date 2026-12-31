@@ -1,0 +1,211 @@
+namespace app
+
+/// A fresh start of the app in `cwd` with its data in `dir`, as after a restart.
+fn launch(dir: str, cwd: str) -> AppState needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    AppState.with_saved_data(backend.AdapterRegistry.all_fallback(), cwd, dir)
+}
+
+fn send(mut app: AppState, prompt: str) needs { std.sys.Clock, std.sys.Fs } {
+    app.composer = prompt.clone()
+    app.submit_composer()
+    app.save()
+}
+
+fn stream(mut app: AppState, event: backend.ProviderEvent) needs { std.sys.Clock, std.sys.Fs } {
+    app.apply_provider_event(event)
+    app.save()
+}
+
+fn log_text(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(std.path.join(dir, LOG_FILE))?
+}
+
+fn put_log(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(std.path.join(dir, LOG_FILE), std.bytes.of_str(text))?
+}
+
+/// The contents of the copies kept of damaged logs.
+fn copies(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.contains(".corrupt-") { found.push(std.sys.Fs.read_text(std.path.join(dir, entry.name))?) }
+    }
+    found
+}
+
+test "a finished conversation and its session survive a restart" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("data")?
+        let first = launch(dir, "/work/demo")
+        first.draft_runtime = .ApprovalRequired
+        send(mut first, "hello \"there\"\nsecond line ünïcode")
+        stream(mut first, .SessionReady { session_id: .Some("sess-1") })
+        stream(mut first, .AssistantDelta("Hi "))
+        stream(mut first, .AssistantDelta("you"))
+        stream(mut first, .Completed)
+
+        let second = launch(dir, "/work/demo")
+        assert second.status.is_none()
+        assert second.engine.model().projects == first.engine.model().projects
+        assert second.engine.model().threads == first.engine.model().threads
+        assert second.selected_thread == first.selected_thread
+        assert second.draft_runtime == .ApprovalRequired
+
+        // The next prompt continues the session, with ids that are not in the log yet.
+        send(mut second, "again")
+        let .Some(turn) = second.take_pending() else { assert false; return }
+        assert turn.request.resume == Option.Some("sess-1")
+        let .Some(thread) = second.active_thread() else { assert false; return }
+        assert thread.messages.len() == 3
+        assert thread.messages[2].id != thread.messages[0].id
+    }
+}
+
+test "a turn that was running restores as interrupted" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let first = launch(temp.path(), "/work/demo")
+        send(mut first, "go")
+        stream(mut first, .SessionReady { session_id: .Some("sess-1") })
+        stream(mut first, .AssistantDelta("partial"))
+
+        let second = launch(temp.path(), "/work/demo")
+        let .Some(thread) = second.active_thread() else { assert false; return }
+        assert !thread.is_running()
+        let .Some(turn) = thread.latest_turn else { assert false; return }
+        assert turn.state == .Interrupted
+        assert thread.messages[1].text == "partial"
+        assert !thread.messages[1].streaming
+        assert !second.is_streaming()
+
+        // The first instance was still alive after all: its end of the turn wins.
+        stream(mut first, .Completed)
+        let third = launch(temp.path(), "/work/demo")
+        let .Some(ended) = third.active_thread() else { assert false; return }
+        let .Some(last) = ended.latest_turn else { assert false; return }
+        assert last.state == .Completed
+    }
+}
+
+test "a new directory adds a project and a known one is reused" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        launch(temp.path(), "/work/one")
+        launch(temp.path(), "/work/two")
+        let again = launch(temp.path(), "/work/one")
+        let model = again.engine.model()
+        assert model.projects.len() == 2
+        assert model.threads.len() == 2
+        assert again.selected_project == Option.Some(model.projects[0].id.clone())
+    }
+    assert same_directory(.Windows, "C:\\Work\\One", "c:/work/one/")
+    assert !same_directory(.Posix, "/Work", "/work")
+}
+
+test "a cut-off last line is copied and the rest is kept" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        send(mut launch(temp.path(), "/work/demo"), "keep me")
+        let whole = log_text(temp.path())?
+        let damaged = "$whole{\"v\":1,\"at\":5,\"ev"
+        put_log(temp.path(), damaged)?
+
+        let next = launch(temp.path(), "/work/demo")
+        assert (next.status ?? "").contains("1 saved lines were unreadable")
+        let .Some(thread) = next.active_thread() else { assert false; return }
+        assert thread.messages[0].text == "keep me"
+        assert log_text(temp.path())? == whole
+        let kept = copies(temp.path())?
+        assert kept.len() == 1
+        assert kept[0] == damaged
+        assert launch(temp.path(), "/work/demo").status.is_none()
+    }
+}
+
+test "a file that is no log at all is copied, not lost" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let garbage = "not json\n[1,2]\n{\"v\":9,\"at\":1,\"event\":{\"ProjectDeleted\":{\"project_id\":\"p\"}}}\n"
+        put_log(temp.path(), garbage)?
+        let app = launch(temp.path(), "/work/demo")
+        assert app.engine.model().projects.len() == 1
+        let kept = copies(temp.path())?
+        assert kept.len() == 1
+        assert kept[0] == garbage
+
+        // Bytes that are not UTF-8.
+        std.sys.Fs.write(std.path.join(temp.path(), LOG_FILE), [0xff, 0x00, 0x0a, 0xc3])?
+        assert launch(temp.path(), "/work/demo").engine.model().projects.len() == 1
+    }
+}
+
+test "an unusable data directory still starts the app" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = temp.join("file")?
+        std.sys.Fs.write(file, std.bytes.of_str("mine"))?
+        let app = launch(file, "/work/demo")
+        assert (app.status ?? "").contains("not saved")
+        assert app.active_thread().is_some()
+        send(mut app, "hello")
+        assert std.sys.Fs.read_text(file)? == "mine"
+    }
+}
+
+test "two instances share a log without mixing threads or lines" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let a = launch(temp.path(), "/work/demo")
+        let b = launch(temp.path(), "/work/demo")
+        let project_id = a.selected_project.clone() ?? ""
+        a.create_thread(project_id)
+        b.create_thread(project_id)
+        send(mut a, "from a")
+        send(mut b, "from b")
+        // A killed instance left half a line; the next append must not be glued to it.
+        put_log(temp.path(), "${log_text(temp.path())?}{\"v\":1")?
+        for i in 0..20 {
+            stream(mut a, .AssistantDelta("a"))
+            stream(mut b, .AssistantDelta("b"))
+        }
+        stream(mut a, .Completed)
+        stream(mut b, .Completed)
+
+        let model = launch(temp.path(), "/work/demo").engine.model().to_owned()
+        assert model.projects.len() == 1
+        assert model.threads.len() == 3
+        for instance in [a.selected_thread.clone() ?? "", b.selected_thread.clone() ?? ""] {
+            let .Some(thread) = model.thread(instance) else { assert false; return }
+            assert thread.messages.len() == 2
+            assert thread.messages[1].text.len() == 20
+            assert !thread.is_running()
+        }
+        assert a.selected_thread != b.selected_thread
+    }
+}
+
+test "an append that could not get the lock is saved by the next one" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = launch(temp.path(), "/work/demo")
+        let before = log_text(temp.path())?
+        let lock = std.sys.Fs.lock_path(temp.join(LOG_FILE)?)?
+        send(mut app, "wait for it")
+        std.sys.Fs.Lock.release(move lock)
+        assert (app.status ?? "").contains("Could not save")
+        assert log_text(temp.path())? == before
+        stream(mut app, .Completed)
+        let next = launch(temp.path(), "/work/demo")
+        let .Some(thread) = next.active_thread() else { assert false; return }
+        assert thread.messages[0].text == "wait for it"
+    }
+}

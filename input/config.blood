@@ -1,9 +1,9 @@
 // The per-user data/config/state paths the TUI reads and writes, honoring the
-// `R1CODE_*` and XDG environment overrides.
+// `B1CODE_*` and XDG environment overrides.
 // Ported from r1code `src/config.rs`.
 namespace input
 
-const APP_DIR_NAME: str = "r1code"
+const APP_DIR_NAME: str = "b1code"
 
 /// The resolved on-disk paths the TUI uses.
 @derive(Eq, Show)
@@ -23,7 +23,7 @@ fn trimmed_env(env: Map<str, str>, key: str) -> Option<str> {
     if value.is_empty() { .None } else { .Some(value) }
 }
 
-/// An explicit `R1CODE_*` directory, else the app folder in an XDG directory, else `fallback`.
+/// An explicit `B1CODE_*` directory, else the app folder in an XDG directory, else `fallback`.
 fn resolve_dir(env: Map<str, str>, own_key: str, xdg_key: str, fallback: str) -> str {
     if trimmed_env(env, own_key) is .Some(dir) { return dir.clone() }
     if trimmed_env(env, xdg_key) is .Some(dir) { return join_path(dir, APP_DIR_NAME) }
@@ -33,20 +33,20 @@ fn resolve_dir(env: Map<str, str>, own_key: str, xdg_key: str, fallback: str) ->
 /// Resolve the TUI paths from an environment map, home directory, and platform.
 pub fn resolve_tui_paths(env: Map<str, str>, home: str, is_linux: bool) -> TuiPaths {
     let config_fallback = join_path(join_path(home, ".config"), APP_DIR_NAME)
-    let config_home_dir = resolve_dir(env, "R1CODE_CONFIG_HOME", "XDG_CONFIG_HOME", config_fallback)
+    let config_home_dir = resolve_dir(env, "B1CODE_CONFIG_HOME", "XDG_CONFIG_HOME", config_fallback)
 
     // The XDG data and state directories only apply on Linux.
     let home_dir = if is_linux {
         let fallback = join_path(join_path(join_path(home, ".local"), "share"), APP_DIR_NAME)
-        resolve_dir(env, "R1CODE_HOME", "XDG_DATA_HOME", fallback)
+        resolve_dir(env, "B1CODE_HOME", "XDG_DATA_HOME", fallback)
     } else {
-        trimmed_env(env, "R1CODE_HOME") ?? join_path(home, ".r1")
+        trimmed_env(env, "B1CODE_HOME") ?? join_path(home, ".b1")
     }
     let state_home_dir = if is_linux {
         let fallback = join_path(join_path(join_path(home, ".local"), "state"), APP_DIR_NAME)
-        resolve_dir(env, "R1CODE_STATE_HOME", "XDG_STATE_HOME", fallback)
+        resolve_dir(env, "B1CODE_STATE_HOME", "XDG_STATE_HOME", fallback)
     } else {
-        trimmed_env(env, "R1CODE_STATE_HOME") ?? config_home_dir.clone()
+        trimmed_env(env, "B1CODE_STATE_HOME") ?? config_home_dir.clone()
     }
 
     TuiPaths {
@@ -66,6 +66,11 @@ pub fn resolve_tui_paths(env: Map<str, str>, home: str, is_linux: bool) -> TuiPa
 pub fn resolve_tui_paths_from_process() -> TuiPaths needs { std.sys.Env } {
     let env: Map<str, str> = Map.new()
     for entry in std.sys.Env.vars() { env.insert(entry.0.clone(), entry.1.clone()) }
-    let home = std.os.env("HOME") ?? "."
+    // Windows shells do not all set HOME, and Git Bash can set it to another folder.
+    let home = if std.os.target() is .Windows {
+        trimmed_env(env, "USERPROFILE") ?? trimmed_env(env, "HOME") ?? "."
+    } else {
+        trimmed_env(env, "HOME") ?? "."
+    }
     resolve_tui_paths(env, home, std.os.target() is .Linux)
 }

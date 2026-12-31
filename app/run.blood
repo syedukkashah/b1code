@@ -51,11 +51,11 @@ fn report_logins(
 /// drains, so the UI keeps drawing and taking keys during a turn. Logins are detected on another
 /// task the same way. Quitting cancels both.
 pub fn run_interactive() -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
     terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.Approvals, backend.FallbackProvider, HeldKeys,
 } {
     let registry = registry_from_env()
-    let app = demo_app(registry.clone())
+    let app = if env_or("B1CODE_MOCK", "") == "1" { demo_app(registry.clone()) } else { saved_app(registry.clone()) }
     // r1code did not capture the mouse, which leaves text selection to the terminal.
     let config = tui.RunConfig { title: "b1code", mouse: false, tick_ms: TICK_MS }
     let rt = tui.Runtime.new<backend.ProviderEvent>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
@@ -74,9 +74,14 @@ pub fn run_interactive() -> u8 needs {
             { mut app, mut v => draw(mut app, mut v) },
             { mut app, move event =>
                 app.apply_provider_event(event)
+                app.save()
                 .Redraw
             },
-            { mut app, event, bytes => on_terminal_event(mut app, event, bytes, turns) },
+            { mut app, event, bytes =>
+                let action = on_terminal_event(mut app, event, bytes, turns)
+                app.save()
+                action
+            },
         )
         std.sync.Channel.close(turns)
         std.sync.Channel.close(events)
