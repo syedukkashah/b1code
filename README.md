@@ -51,9 +51,18 @@ Projects and threads are saved in `events.jsonl` in `~/.b1` (on Linux `~/.local/
 copy named `events.jsonl.corrupt-<time>` and loads what it can read. `B1CODE_MOCK`, `B1CODE_DUMP` and
 `B1CODE_HEADLESS` runs neither read nor write it.
 
+## Terminal drawer
+
+Ctrl+J opens a drawer that runs one command line at a time in `cmd.exe` (Windows only), starting in
+the thread's project directory. `cd` lasts between commands; `set` does not. Up, Down, PageUp,
+PageDown, Home and End scroll. Ctrl+C stops the running command and its child processes.
+
+It is not a full terminal: interactive programs (editors, REPLs, password prompts, pagers) are not
+supported. They get no input.
+
 ## Not done yet
 
-- Real `codex`, `claude` and `opencode` turns have not been tested
+- OpenCode has not been run against a real CLI
 - Over SSH, without kitty keyboard protocol support, chords can lose modifiers: Shift+Enter and
   Ctrl+Shift+M act as Enter and submit the draft
 

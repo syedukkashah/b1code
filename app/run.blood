@@ -58,9 +58,10 @@ fn report_logins(
 ///
 /// The turns run on a worker task and their events come back through a channel that `tui.run`
 /// drains, so the UI keeps drawing and taking keys during a turn. Logins are detected on another
-/// task the same way. Quitting cancels both.
+/// task the same way. The terminal drawer's
+/// commands run on a third. Quitting cancels all of them.
 pub fn run_interactive() -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
     terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.Approvals, backend.FallbackProvider, HeldKeys,
 } {
     let registry = registry_from_env()
@@ -76,13 +77,24 @@ pub fn run_interactive() -> u8 needs {
     defer std.sync.Channel.release(move turns)
     let answers = std.sync.Channel.new<ApprovalAnswer>(0)
     defer std.sync.Channel.release(move answers)
+    let commands = std.sync.Channel.new<ShellCommand>(0)
+    defer std.sync.Channel.release(move commands)
+    let reports = std.sync.Channel.new<ShellReport>(REPORT_QUEUE)
+    defer std.sync.Channel.release(move reports)
+    let stop = std.sync.Atomic.new<u64>(0)
+    let setup = shell_setup()
 
     let status = scope {
         let worker = fork { run_asking_turns(turns, events, answers) }
         let logins = fork { report_logins(registry, events) }
+        let shell = fork { run_shell_commands(setup, commands, reports, stop) }
         let status = tui.run(
             mut rt, mut app, config, wake, events,
-            { mut app, mut v => draw(mut app, mut v) },
+            { mut app, mut v =>
+                // Every tick draws, so command output shows within one tick.
+                app.drain_terminal(reports)
+                draw(mut app, mut v)
+            },
             { mut app, move event =>
                 app.apply_provider_event(event)
                 app.save()
@@ -92,6 +104,7 @@ pub fn run_interactive() -> u8 needs {
             { mut app, event, bytes =>
                 let action = on_terminal_event(mut app, event, bytes, turns, answers)
                 app.save()
+                app.send_terminal_requests(commands, stop)
                 action
             },
         )
@@ -99,8 +112,11 @@ pub fn run_interactive() -> u8 needs {
         std.sync.Channel.close(answers)
         std.sync.Channel.close(turns)
         std.sync.Channel.close(events)
+        std.sync.Channel.close(commands)
+        std.sync.Channel.close(reports)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move logins)
+        std.tasks.Task.cancel(move shell)
         status
     }
     if status == 0 { return 0 }
