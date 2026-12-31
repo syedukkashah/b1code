@@ -164,6 +164,7 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
 
     // Esc: close/blur back to the composer.
     if key.code == .Esc {
+        if app.focus == .Threads && app.clear_thread_selection() { return }
         // On a server, Escape in the composer interrupts the turn.
         if app.focus == .Composer { app.interrupt_remote() }
         app.focus = .Composer
@@ -185,6 +186,7 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
         .Terminal => handle_terminal(mut app, key)
         .Projects | .Threads => handle_sidebar(mut app, key)
         .Timeline => handle_timeline(mut app, key)
+        .Diff => handle_diff(mut app, key)
     }
 }
 
@@ -192,8 +194,9 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
 /// saw separate key presses, so newlines are kept instead of submitting the draft.
 pub fn handle_paste(mut app: AppState, text: str) {
     app.quit_armed = false
-    if app.approval.is_some() || app.sidebar.popup != SidebarPopup.None { return }
+    if app.approval.is_some() { return }
     let one_line = plain(text).replace("\n", " ")
+    if app.paste_rename(one_line) || app.sidebar.popup != SidebarPopup.None { return }
     if app.overlay == .CommandPalette {
         app.command_palette_query.push(one_line)
         app.command_palette_index = 0
@@ -232,7 +235,7 @@ fn handle_ctrl_c(mut app: AppState) {
 }
 
 fn cycle_focus(mut app: AppState, backward: bool) {
-    let order: Vec<FocusArea> = [.Projects, .Threads, .Timeline, .Composer]
+    let order: Vec<FocusArea> = [.Projects, .Threads, app.main_pane(), .Composer]
     if app.terminal_open { order.push(.Terminal) }
     let count = order.len()
     let focus = app.focus
@@ -317,7 +320,7 @@ fn handle_composer(mut app: AppState, key: Key) needs { std.sys.Clock } {
                 if key.code == .Enter {
                     app.slash_menu_index = 0
                     // These ask for their arguments themselves.
-                    if app.composer.trim() == "/clone" || app.composer == "/settings" || is_remote_command(app.composer) { app.submit_composer() }
+                    if app.composer.trim() == "/clone" || app.composer == "/settings" || app.composer == "/diff" || is_remote_command(app.composer) { app.submit_composer() }
                 }
                 return
             }
@@ -345,7 +348,7 @@ fn handle_composer(mut app: AppState, key: Key) needs { std.sys.Clock } {
             push_scalar(mut app.composer, c)
             app.slash_menu_index = 0
         }
-        .Up => { app.focus = .Timeline }
+        .Up => { app.focus = app.main_pane() }
         _ => ()
     }
 }
@@ -369,6 +372,7 @@ fn handle_terminal(mut app: AppState, key: Key) {
 }
 
 fn handle_sidebar(mut app: AppState, key: Key) {
+    if app.select_with_key(key) { return }
     match key.code {
         .Up | .Down => if app.focus == .Projects { app.step_project(key.code == .Down) } else { app.step_thread(key.code == .Down) }
         .Left | .Right => app.toggle_selected_project()

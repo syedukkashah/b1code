@@ -1,0 +1,104 @@
+// The prompt for a thread's new title. t1code renames threads only, not projects. A title is saved by
+// the `ThreadMetaUpdated` event, which logs have always had for the automatic titles.
+namespace app
+
+const RENAME_WIDTH: u64 = 56
+
+fn AppState.open_rename(mut app: AppState, thread_id: str) {
+    let title = item_title(app, .Thread(thread_id.clone())) ?? ""
+    app.sidebar.popup = .Rename { thread_id: thread_id.clone(), before: title, after: "" }
+}
+
+/// Edit the title. The cursor is between `before` and `after`.
+fn handle_rename_key(mut app: AppState, thread_id: str, before: str, after: str, key: Key) needs { std.sys.Clock } {
+    let left = before.clone()
+    let right = after.clone()
+    match key.code {
+        .Esc => {
+            app.sidebar.popup = .None
+            return
+        }
+        .Enter => return app.submit_rename(thread_id, "$before$after")
+        .Backspace => { left = without_last_char(before) }
+        .Delete => { right = after[first_char_len(after)..after.len()].clone() }
+        .Left => {
+            left = without_last_char(before)
+            right = "${before[left.len()..before.len()]}$after"
+        }
+        .Right => {
+            let step = first_char_len(after)
+            left = "$before${after[0..step]}"
+            right = after[step..after.len()].clone()
+        }
+        .Home => {
+            left = ""
+            right = "$before$after"
+        }
+        .End => {
+            left = "$before$after"
+            right = ""
+        }
+        // AltGr arrives as Ctrl+Alt and types characters; a Ctrl chord does not.
+        .Char(c) => if !key.super_key && (!key.ctrl || key.alt) { push_scalar(mut left, c) }
+        _ => return
+    }
+    app.sidebar.popup = .Rename { thread_id: thread_id.clone(), before: left, after: right }
+}
+
+fn first_char_len(text: str) -> u64 { text.len() - without_first_char(text).len() }
+
+fn without_first_char(text: str) -> str {
+    let end: u64 = 0
+    while end < text.len() {
+        end += 1
+        if text.is_char_boundary(end) { break }
+    }
+    text[end..text.len()].clone()
+}
+
+/// Paste into the prompt. Returns false when it is not open.
+fn AppState.paste_rename(mut app: AppState, one_line: str) -> bool {
+    let .Rename { thread_id, before, after } = app.sidebar.popup.clone() else { return false }
+    app.sidebar.popup = .Rename { thread_id, before: "$before$one_line", after }
+    true
+}
+
+fn AppState.submit_rename(mut app: AppState, thread_id: str, typed: str) needs { std.sys.Clock } {
+    let title = typed.trim().clone()
+    if title.is_empty() {
+        app.status = .Some("Thread title required")
+        return
+    }
+    app.sidebar.popup = .None
+    let old = if app.engine.model().thread(thread_id) is .Some(thread) { thread.title.clone() } else { "" }
+    if title == old { return }
+    // No event: dispatch failed, or the thread is gone, and the status says so.
+    if app.dispatch(.ThreadMetaUpdate { thread_id: thread_id.clone(), title: .Some(title), model: .None }).is_empty() { return }
+    app.status = .Some("Thread renamed")
+}
+
+fn draw_rename(
+    mut app: AppState, mut v: tui.View<backend.ProviderEvent>, before: str, after: str, screen_width: u64, screen_height: u64,
+) {
+    let palette = app.palette
+    let width = std.num.min(RENAME_WIDTH, screen_width)
+    // Border, a space on each side and the cursor.
+    let room = sub_sat(width, 5)
+    // The end of the text before the cursor always shows.
+    let shown = before.clone()
+    while cells(shown) > room { shown = without_first_char(shown) }
+    let lines: Vec<Line> = [
+        Line { spans: [
+            span(" $shown", palette.text),
+            span(CARET, palette.cursor),
+            span(take_cells(after, sub_sat(room, cells(shown))), palette.text),
+        ] },
+        blank_line(),
+        hint_line([("Enter rename", .Enter), ("Esc cancel", .Esc)], palette.subtle),
+    ]
+    let height = std.num.min(lines.len() + 2, screen_height)
+    let popup = boxed(.Some(span(" Rename thread ", palette.accent)), lines, width, height, palette.accent, palette.popup)
+    let (x, y) = popup_origin(width, height, screen_width, screen_height)
+    app.hits.add_popup(popup, x, y)
+    draw_popup(mut v, "sidebar-rename", popup, x, y, width)
+}

@@ -65,11 +65,11 @@ test "settings survive a round trip" {
     codex.custom_models = ["openai/gpt-oss-120b", "x"]
     codex.set_option("x", "effort", .Some("ultra"))
     codex.set_option("x", "verbosity", .Some("low"))
-    settings.set(.Codex, codex)
+    settings.set("codex", codex)
     let decoded = decode_settings(settings.encode())
     assert decoded.intact
     assert decoded.settings == settings
-    assert decoded.settings.get(.Codex).option("x", "effort") == .Some("ultra")
+    assert decoded.settings.get("codex").option("x", "effort") == .Some("ultra")
     assert decode_settings(CliSettings.default().encode()).intact
 }
 
@@ -98,7 +98,7 @@ test "damaged settings keep what is usable and are not intact" {
     let expected = CliConfig.default()
     expected.custom_models = ["good"]
     expected.set_option("good", "effort", .Some("max"))
-    assert decoded.settings.get(.ClaudeAgent) == expected
+    assert decoded.settings.get("claudeAgent") == expected
 }
 
 test "ids and paths are checked before they reach a command line" {
@@ -123,29 +123,30 @@ test "the registry applies the settings" {
         let codex = CliConfig.default()
         codex.home_dir = full("home")
         codex.set_option("m", "effort", .Some("low"))
-        settings.set(.Codex, codex)
+        settings.set("codex", codex)
         let claude = CliConfig.default()
         claude.enabled = false
-        settings.set(.ClaudeAgent, claude)
+        settings.set("claudeAgent", claude)
         let opencode = CliConfig.default()
         opencode.binary_path = "claude"
-        settings.set(.OpenCode, opencode)
+        settings.set("opencode", opencode)
         let r = AdapterRegistry.configured(settings, [("PATH", "p")])
-        assert r.is_real(.Codex)
+        assert r.is_real("codex")
         // Disabled providers are not started, and another path can make one available.
-        assert !r.is_real(.ClaudeAgent)
-        assert r.is_real(.OpenCode)
-        let setup = r.setup(.Codex, "m")
+        assert !r.is_real("claudeAgent")
+        assert r.is_real("opencode")
+        let setup = r.setup("codex", "m")
         assert setup.binary == "codex"
         assert setup.env == .Some(["PATH=p", "CODEX_HOME=${full("home")}"])
         assert setup.options == [chosen("effort", "low")]
-        assert r.setup(.Codex, "other").options.is_empty()
-        assert r.setup(.OpenCode, "m").env == .None
+        assert r.setup("codex", "other").options.is_empty()
+        assert r.setup("opencode", "m").env == .None
 
         let seen: Vec<str> = []
+        let names = r.settings.clone()
         r.recheck { event =>
-            if event is .CliDetected { kind, available } { seen.push("${kind.id()} $available") }
-            if event is .LoginDetected { kind, status } { seen.push(status.describe(kind)) }
+            if event is .CliDetected { instance, available } { seen.push("$instance $available") }
+            if event is .LoginDetected { instance, status } { seen.push(status.describe(names.label(instance))) }
         }
         assert seen == ["codex true", "claudeAgent false", "opencode true", "Codex Free", "OpenCode installed"]
     }

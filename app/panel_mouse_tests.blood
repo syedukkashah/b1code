@@ -50,9 +50,9 @@ test "settings: clicks choose providers and rows, and values change" {
         assert app.settings_kind() == .ClaudeAgent
         // The label only selects.
         click(mut app, "Enabled")
-        assert app.enabled(.ClaudeAgent)
+        assert app.enabled("claudeAgent")
         click_after(mut app, "Enabled", SETTINGS_LABEL_COLUMNS)
-        assert !app.enabled(.ClaudeAgent)
+        assert !app.enabled("claudeAgent")
 
         click(mut app, "Options for")
         assert app.settings_rows()[app.settings.row] == .Model
@@ -79,11 +79,11 @@ test "settings: while editing only save, cancel and outside take clicks" {
         click(mut app, "type a model id")
         assert app.settings.editing.is_some()
         settings_text_keys(mut app, "my-model")
-        let kind = app.settings_kind()
+        let kind = app.settings_instance()
         click(mut app, "Claude ")
         click(mut app, "Enabled")
         report(mut app, 65, (60, 20))
-        assert app.settings_kind() == kind
+        assert app.settings_instance() == kind
         assert app.settings.editing == Option.Some("my-model")
         click(mut app, "Enter save")
         assert app.registry.settings.get(kind).custom_models == ["my-model"]
@@ -270,10 +270,10 @@ test "a double click on a menu's Delete does not confirm the deletion" {
         // Find where Delete is drawn in the question, and open the menu so that its Delete lies there.
         app.confirm_delete(thread)
         let (col, row) = cell_of(mut app, "Cancel    Delete")
-        app.open_menu(thread, .Some((col + 6, row - 3)))
+        app.open_menu(thread, .Some((col + 6, row - 7)))
         let spot = (col + 11, row)
         render_text(mut app, COLS, ROWS)
-        assert app.hits.at(spot.0, spot.1) == Hit.MenuItem(2)
+        assert app.hits.at(spot.0, spot.1) == Hit.MenuItem(6)
         report(mut app, 0, spot)
         render_text(mut app, COLS, ROWS)
         assert app.hits.at(spot.0, spot.1) == Hit.ConfirmButton(true)

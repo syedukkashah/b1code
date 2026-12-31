@@ -50,6 +50,18 @@ pub struct Session {
     /// The provider's own session id, to continue the conversation. The projector keeps it
     /// across session updates for the same provider.
     pub resume_id: Option<str>,
+    /// The provider instance; empty only in events, for the default one.
+    @std.Json(omit_empty) pub instance: str = "",
+    /// The config folder the session is in, empty for the CLI's own default. `.None` in logs from
+    /// before it was recorded.
+    @std.Json(omit_empty) pub home: Option<str> = .None,
+}
+
+/// Whether `instance`, using the config folder `home`, can continue this session. Another account
+/// or folder does not have it.
+pub fn Session.belongs_to(s: Session, instance: str, home: str) -> bool {
+    if provider.instance_or_default(s.instance, s.provider) != instance { return false }
+    if s.home is .Some(folder) { folder == home } else { true }
 }
 
 /// A work-log activity entry appended during a turn.
@@ -69,6 +81,8 @@ pub struct Thread {
     pub project_id: str,
     pub title: str,
     pub provider: provider.ProviderKind,
+    /// The id of the provider instance the thread runs on.
+    pub instance: str,
     pub model: str,
     pub runtime_mode: provider.RuntimeMode,
     pub interaction_mode: provider.InteractionMode,

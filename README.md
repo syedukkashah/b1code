@@ -48,8 +48,9 @@ cd C:\path\to\your\project
 
 ## Features
 
-- **Threads and projects.** Archive or delete them from the right-click menu (`M` or `Del` in the
-  sidebar). Add a folder with `/project add <path>`, or clone one with `/clone <url|owner/repo> [folder]`.
+- **Threads and projects.** Rename, archive, delete or mark unread from the right-click menu (`M` or
+  `Del` in the sidebar). Select several threads with Ctrl+click, Shift+click, Shift+Up/Down or Space.
+  Add a folder with `/project add <path>`, or clone one with `/clone <url|owner/repo> [folder]`.
 - **Composer.** `@` completes files and folders of the project. Alt+V attaches a clipboard image, and so
   does pasting an image file's path. Codex and Claude accept images (8 per message, 10 MB each).
 - **Mouse.** Click, scroll and right-click. To select text, most terminals need Shift held;
@@ -57,7 +58,10 @@ cd C:\path\to\your\project
 - **Code blocks** are highlighted for Python, JavaScript, TypeScript, Rust, Go, JSON, shell, TOML, YAML
   and Blood.
 - **Provider settings** (`/settings`): turn a provider on or off, set its CLI path and config folder, add
-  model ids, and pick effort and similar options.
+  model ids, and pick effort and similar options. Add several named setups per provider, each with its
+  own config folder and login.
+- **Diff view** (`/diff` or Ctrl+D): what the thread or one turn changed, unified or split, with
+  highlighted hunks.
 - **T3 Code server** (`/connect`): use a server's projects and threads, stream turns, answer approvals and
   interrupt. `/disconnect` returns to local mode. Tested against t1code's server.
 
@@ -90,8 +94,11 @@ cd C:\path\to\your\project
 - **Approval mode is not a full sandbox.** Codex runs allowed actions in its workspace sandbox, so
   writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
-- **It does not yet match t1code.** There is no diff view, and t1code's multi-select, rename, mark
-  unread and copy menu entries are missing. There is one configuration per provider, not several.
+- **It does not yet match t1code.** The sidebar menu has no Open in Editor or Open Folder, and projects
+  cannot be renamed.
+- **Diffs need a `git` repository.** b1code snapshots the tree before and after each turn into
+  `snapshots/` in the data folder, including untracked files that are not ignored. Your index, branches
+  and stash are left alone. A running turn shows its changes when it ends. Snapshots are never deleted.
 - **A server connection does less than local mode.** No images, provider questions, adding or archiving
   projects, `@` completion, terminal drawer or IPv6. The model list is b1code's own.
 - **Server tokens are stored unencrypted** in `connections.json`. b1code warns before sending one over
@@ -99,7 +106,7 @@ cd C:\path\to\your\project
 - **Deleting hides, it does not erase.** A deleted thread's text stays in `events.jsonl` and its images
   stay in the data folder.
 - **Some inherited commands do nothing yet.** The `/` menu lists `/help`, `/thread`, `/interaction`,
-  `/diff`, `/publish`, `/implement-plan`, `/approve` and `/answer`, which are sent to the agent as
+  `/publish`, `/implement-plan`, `/approve` and `/answer`, which are sent to the agent as
   ordinary prompts, and so is a misspelled `/runtime` value. `/plan` changes the label only and is not
   passed to the CLI.
 - **One turn runs at a time.** In local mode only quitting stops it; `/stop` works on a server.

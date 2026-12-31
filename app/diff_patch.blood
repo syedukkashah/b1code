@@ -1,0 +1,305 @@
+// Reads the text of a git patch into files and lines, with the syntax colors of each line. Ported
+// from t1code `parseDiffFiles` (`apps/tui/src/ui.tsx`). t1code hands every file to OpenTUI's `diff`
+// element; here diff_view.blood draws the lines. Everything in this file runs on a worker, so a
+// large patch never holds up a key press.
+namespace app
+
+/// Text of a line beyond this is cut: a minified file can be a single line of megabytes.
+const DIFF_LINE_BYTES: u64 = 2_000
+/// A hunk larger than this stays uncolored.
+const COLORED_HUNK_BYTES: u64 = 262_144
+const DIFF_TAB: str = "    "
+
+@derive(Copy, Eq, Show)
+enum DiffKind { Hunk, Context, Added, Removed, Note }
+
+struct DiffLine {
+    kind: DiffKind,
+    /// The 1-based line numbers before and after; 0 where the line does not exist.
+    old: u64 = 0,
+    new: u64 = 0,
+    text: str,
+    /// Syntax colors. Empty means plain text.
+    runs: Vec<present.CodeRun> = [],
+}
+
+struct DiffFile {
+    path: str,
+    /// `new`, `deleted`, or the old path of a renamed file.
+    change: str = "",
+    added: u64 = 0,
+    removed: u64 = 0,
+    lines: Vec<DiffLine> = [],
+}
+
+struct Patch {
+    files: Vec<DiffFile> = [],
+    /// The patch was too large and its end is missing.
+    cut: bool = false,
+}
+
+/// The file being read, and what its header said.
+struct OpenFile {
+    file: DiffFile,
+    renamed_from: str = "",
+    old_mode: str = "",
+    new_mode: str = "",
+    binary: bool = false,
+    /// Lines the current hunk still has on each side, and their numbers.
+    old_left: u64 = 0,
+    new_left: u64 = 0,
+    old_at: u64 = 0,
+    new_at: u64 = 0,
+    /// Where the current hunk starts in `file.lines`.
+    hunk: u64 = 0,
+}
+
+/// Read `text`, the output of `git diff`. With `cut` its last line may be incomplete.
+fn parse_patch(text: str, cut: bool) -> Patch {
+    let patch = Patch { cut }
+    let open: Option<OpenFile> = .None
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.text.find_byte_in(text, from, text.len(), 10)
+        if end == text.len() && cut { break }
+        let line = text[from..end]
+        from = end + 1
+        if std.mem.take(mut open) is .Some(taken) {
+            let current = taken
+            // Inside a hunk the counts tell lines from headers: a removed `-- x` reads `--- x`.
+            if current.old_left > 0 || current.new_left > 0 || line.starts_with("\\") {
+                current.read_hunk_line(line)
+                open = .Some(current)
+                continue
+            }
+            if line.starts_with("diff --git ") {
+                patch.files.push(current.finish())
+            } else {
+                current.read_header_line(line)
+                open = .Some(current)
+                continue
+            }
+        }
+        if line.starts_with("diff --git ") {
+            open = .Some(OpenFile { file: DiffFile { path: header_path(line[11..line.len()].clone()) } })
+        }
+    }
+    if std.mem.take(mut open) is .Some(last) {
+        let current = last
+        patch.files.push(current.finish())
+    }
+    patch
+}
+
+fn OpenFile.read_header_line(mut f: OpenFile, line: str) {
+    if hunk_range(line) is .Some(range) {
+        f.color_hunk()
+        f.hunk = f.file.lines.len()
+        f.old_at = range.0
+        f.old_left = range.1
+        f.new_at = range.2
+        f.new_left = range.3
+        f.file.lines.push(DiffLine { kind: .Hunk, text: diff_text(line) })
+    } else if line.starts_with("+++ ") {
+        let path = side_path(line[4..line.len()].clone())
+        if path != "/dev/null" { f.file.path = path }
+    } else if line.starts_with("rename from ") {
+        f.renamed_from = plain(unquoted_path(line[12..line.len()].clone()))
+    } else if line.starts_with("rename to ") {
+        f.file.path = plain(unquoted_path(line[10..line.len()].clone()))
+    } else if line.starts_with("new file mode ") {
+        f.file.change = "new"
+    } else if line.starts_with("deleted file mode ") {
+        f.file.change = "deleted"
+    } else if line.starts_with("old mode ") {
+        f.old_mode = line[9..line.len()].clone()
+    } else if line.starts_with("new mode ") {
+        f.new_mode = line[9..line.len()].clone()
+    } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+        f.binary = true
+    }
+}
+
+fn OpenFile.read_hunk_line(mut f: OpenFile, line: str) {
+    // Some tools drop the space of an empty context line.
+    let sign: u8 = if line.is_empty() { ' ' } else { line.byte(0) }
+    let text = if line.is_empty() { "" } else { diff_text(line[1..line.len()]) }
+    if sign == '\\' {
+        f.file.lines.push(DiffLine { kind: .Note, text: text.trim().clone() })
+    } else if sign == '+' {
+        f.file.lines.push(DiffLine { kind: .Added, new: f.new_at, text })
+        f.file.added += 1
+        f.new_at += 1
+        f.new_left = sub_sat(f.new_left, 1)
+    } else if sign == '-' {
+        f.file.lines.push(DiffLine { kind: .Removed, old: f.old_at, text })
+        f.file.removed += 1
+        f.old_at += 1
+        f.old_left = sub_sat(f.old_left, 1)
+    } else {
+        f.file.lines.push(DiffLine { kind: .Context, old: f.old_at, new: f.new_at, text })
+        f.old_at += 1
+        f.new_at += 1
+        f.old_left = sub_sat(f.old_left, 1)
+        f.new_left = sub_sat(f.new_left, 1)
+    }
+}
+
+/// The finished file. One without lines says why it is listed.
+fn OpenFile.finish(mut f: OpenFile) -> DiffFile {
+    f.color_hunk()
+    let file = std.mem.replace(mut f.file, DiffFile { path: "" })
+    let renamed = !f.renamed_from.is_empty()
+    if file.lines.is_empty() {
+        let note = if f.binary { "Binary file: contents not shown" }
+            else if renamed { "Renamed without changes" }
+            else if !f.new_mode.is_empty() { "Mode changed from ${plain(f.old_mode)} to ${plain(f.new_mode)}" }
+            else if file.change == "new" { "Empty file" }
+            else if file.change == "deleted" { "The file was empty" }
+            else { "Only whitespace changed" }
+        file.lines.push(DiffLine { kind: .Note, text: note })
+    }
+    if renamed { file.change = "from ${f.renamed_from}" }
+    file
+}
+
+/// Color the lines of the hunk that ends here. The old and the new text are colored apart, so a
+/// string or comment over several lines is recognized on its own side.
+fn OpenFile.color_hunk(mut f: OpenFile) {
+    let from = f.hunk
+    f.hunk = f.file.lines.len()
+    if from == f.hunk { return }
+    let filetype = diff_filetype(f.file.path)
+    for old_side in [true, false] {
+        let own: DiffKind = if old_side { .Removed } else { .Added }
+        let text = ""
+        for i in from..f.hunk {
+            let line = f.file.lines[i]
+            if line.kind != own && line.kind != .Context { continue }
+            text.push(line.text)
+            text.push("\n")
+        }
+        if text.len() > COLORED_HUNK_BYTES { continue }
+        let runs = present.highlight_code(text, filetype)
+        if runs.len() < 2 { continue }
+        let run: u64 = 0
+        let at: u64 = 0
+        for i in from..f.hunk {
+            let kind = f.file.lines[i].kind
+            if kind != own && kind != .Context { continue }
+            let end = at + f.file.lines[i].text.len()
+            // Unchanged lines take their colors from the new side.
+            let colors: Vec<present.CodeRun> = []
+            while at < end {
+                while runs[run].end <= at { run += 1 }
+                at = std.num.min(runs[run].end, end)
+                colors.push(present.CodeRun { end: at - (end - f.file.lines[i].text.len()), kind: runs[run].kind })
+            }
+            if kind == own || !old_side { f.file.lines[i].runs = colors }
+            at = end + 1
+        }
+    }
+}
+
+/// The language of a file, by its extension.
+fn diff_filetype(path: str) -> Option<str> {
+    let name = path[leaf_start(path)..path.len()].clone()
+    let parts = name.split(".")
+    present.resolve_code_block_filetype(.Some(parts[parts.len() - 1].clone()))
+}
+
+/// A line of a file as it can be shown.
+fn diff_text(line: str) -> str {
+    let end = line.len()
+    if end > 0 && line.byte(end - 1) == 13 { end -= 1 }
+    let cut = end > DIFF_LINE_BYTES
+    if cut { end = std.text.floor_char_boundary(line, DIFF_LINE_BYTES) }
+    let text = plain(line[0..end].clone().replace("\t", DIFF_TAB)).replace("\n", " ")
+    if cut { text.push("…") }
+    text
+}
+
+/// `@@ -1,2 +3,4 @@` as (1, 2, 3, 4). A missing count is 1.
+fn hunk_range(line: str) -> Option<(u64, u64, u64, u64)> {
+    if !line.starts_with("@@ -") { return .None }
+    let at: u64 = 4
+    let numbers: Vec<u64> = []
+    for side in 0..2 {
+        if side == 1 {
+            if !line[at..line.len()].starts_with(" +") { return .None }
+            at += 2
+        }
+        let start = read_number(line, mut at)?
+        numbers.push(start)
+        if at < line.len() && line.byte(at) == ',' {
+            at += 1
+            let count = read_number(line, mut at)?
+            numbers.push(count)
+        } else {
+            numbers.push(1)
+        }
+    }
+    .Some((numbers[0], numbers[1], numbers[2], numbers[3]))
+}
+
+fn read_number(line: str, mut at: u64) -> Option<u64> {
+    let from = at
+    let value: u64 = 0
+    while at < line.len() && at < from + 15 && line.byte(at) >= '0' && line.byte(at) <= '9' {
+        value = value * 10 + (line.byte(at) - '0').to_u64()
+        at += 1
+    }
+    if at == from { .None } else { .Some(value) }
+}
+
+// --- Paths ---
+
+/// The path in a `---` or `+++` line, without its `a/` or `b/`. Git ends one that has spaces with a tab.
+fn side_path(text: str) -> str {
+    let path = unquoted_path(if text.ends_with("\t") { text[0..text.len() - 1].clone() } else { text.clone() })
+    plain(without_side(path))
+}
+
+fn without_side(path: str) -> str {
+    if path.starts_with("a/") || path.starts_with("b/") { path[2..path.len()].clone() } else { path.clone() }
+}
+
+/// The path in `a/x b/x`. The two are the same, or another header line has the new one.
+fn header_path(text: str) -> str {
+    let half = text.len() / 2
+    if text.len() % 2 == 1 && text.byte(half) == ' ' {
+        let left = without_side(unquoted_path(text[0..half].clone()))
+        if left == without_side(unquoted_path(text[half + 1..text.len()].clone())) { return plain(left) }
+    }
+    let at = std.text.rfind(text, " b/") catch { _ => return plain(text) }
+    plain(text[at + 3..text.len()].clone())
+}
+
+/// Undo git's quoting of unusual paths: `"a\tb\303\244"`.
+fn unquoted_path(text: str) -> str {
+    if text.len() < 2 || !text.starts_with("\"") || !text.ends_with("\"") { return text.clone() }
+    let bytes: Vec<u8> = []
+    let at: u64 = 1
+    let end = text.len() - 1
+    while at < end {
+        let b = text.byte(at)
+        at += 1
+        if b != '\\' || at == end {
+            bytes.push(b)
+            continue
+        }
+        let escaped = text.byte(at)
+        at += 1
+        if escaped >= '0' && escaped <= '3' && at + 2 <= end {
+            let value: u64 = (escaped - '0').to_u64()
+            for _ in 0..2 {
+                value = value * 8 + (text.byte(at) & 7).to_u64()
+                at += 1
+            }
+            bytes.push(value.to_u8())
+        } else {
+            bytes.push(match escaped { 't' => 9, 'n' => 10, 'r' => 13, 'a' => 7, 'b' => 8, 'v' => 11, 'f' => 12, _ => escaped })
+        }
+    }
+    std.text.from_utf8_lossy(bytes)
+}

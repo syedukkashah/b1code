@@ -101,7 +101,7 @@ fn stream_codex(script: Script) -> Vec<ProviderEvent> {
 // r1code: mock_registry_streams_to_completion. It read through a channel; the VM
 // engine refuses channels, so this uses `run`, which `start` wraps.
 test "fallback registry streams to completion" {
-    let adapter = AdapterRegistry.all_fallback().adapter(.Codex)
+    let adapter = AdapterRegistry.all_fallback().adapter("codex")
     let events = run_scripted(adapter, .NoStart)
     assert events.contains(.Completed)
     assert deltas_of(events) == ["Codex: say \"hi\""]
@@ -111,12 +111,12 @@ test "production registry provides every provider" {
     provide { ScriptedProcess(.SilentOk) } {
         let registry = AdapterRegistry.production()
         for entry in provider.provider_catalog() {
-            assert registry.adapter(entry.kind).kind() == entry.kind
+            assert registry.adapter(entry.kind.id()).kind() == entry.kind
         }
-        assert registry.is_real(.Codex)
-        assert registry.is_real(.ClaudeAgent)
-        assert !registry.is_real(.OpenCode)
-        assert !registry.is_real(.Cursor)
+        assert registry.is_real("codex")
+        assert registry.is_real("claudeAgent")
+        assert !registry.is_real("opencode")
+        assert !registry.is_real("cursor")
     }
 }
 

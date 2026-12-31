@@ -1,0 +1,109 @@
+namespace app
+
+const SAMPLE_PATCH: str = r#"diff --git a/src/one.rs b/src/one.rs
+index 111..222 100644
+--- a/src/one.rs
++++ b/src/one.rs
+@@ -1,4 +1,4 @@ fn main
+ fn main() {
+--- old
+-	let a = 1;
++	let a = 2;
+++++ new
+ }
+@@ -20 +20,2 @@
+ // end
++// more
+diff --git a/old name.txt b/new name.txt
+similarity index 90%
+rename from old name.txt
+rename to new name.txt
+--- a/old name.txt	
++++ b/new name.txt	
+@@ -1 +1 @@
+-x
+\ No newline at end of file
++y
+\ No newline at end of file
+diff --git a/pic.png b/pic.png
+new file mode 100644
+index 000..333
+Binary files /dev/null and b/pic.png differ
+diff --git a/run.sh b/run.sh
+old mode 100644
+new mode 100755
+diff --git a/gone.py b/gone.py
+deleted file mode 100644
+--- a/gone.py
++++ /dev/null
+@@ -1 +0,0 @@
+-pass
+"#
+
+fn kinds(file: DiffFile) -> Vec<DiffKind> { file.lines.map { line => line.kind } }
+
+test "a patch becomes files, lines and line numbers" {
+    let patch = parse_patch(SAMPLE_PATCH, false)
+    assert patch.files.map({ f => f.path.clone() }) == ["src/one.rs", "new name.txt", "pic.png", "run.sh", "gone.py"]
+
+    // Lines that look like headers belong to their hunk.
+    let one = patch.files[0]
+    assert (one.added, one.removed) == (3, 2)
+    let expected: Vec<DiffKind> = [.Hunk, .Context, .Removed, .Removed, .Added, .Added, .Context, .Hunk, .Context, .Added]
+    assert kinds(one) == expected
+    assert one.lines[2].text == "-- old"
+    assert one.lines[3].text == "    let a = 1;"
+    assert (one.lines[3].old, one.lines[3].new) == (3, 0)
+    assert (one.lines[6].old, one.lines[6].new) == (4, 4)
+    assert (one.lines[9].old, one.lines[9].new) == (0, 21)
+
+    let renamed = patch.files[1]
+    assert renamed.change == "from old name.txt"
+    let ends: Vec<DiffKind> = [.Hunk, .Removed, .Note, .Added, .Note]
+    assert kinds(renamed) == ends
+    assert patch.files[2].change == "new"
+    assert patch.files[2].lines[0].text.starts_with("Binary file")
+    assert patch.files[3].lines[0].text == "Mode changed from 100644 to 100755"
+    assert patch.files[4].change == "deleted"
+    assert patch.files[4].path == "gone.py"
+}
+
+test "each line has its own colors" {
+    let line = parse_patch(SAMPLE_PATCH, false).files[0].lines[3].clone()
+    let keyword: u64 = 0
+    let last: u64 = 0
+    for run in line.runs {
+        if run.kind == .Keyword { assert line.text[last..run.end] == "let"; keyword += 1 }
+        last = run.end
+    }
+    assert keyword == 1
+    assert last == line.text.len()
+}
+
+test "unusual paths" {
+    assert unquoted_path(r#""a/t\303\244b\t\"q\".txt""#) == "a/täb\t\"q\".txt"
+    assert unquoted_path("plain") == "plain"
+    assert header_path("a/a b/c b/a b/c") == "a b/c"
+    assert header_path("a/one b/two") == "two"
+    assert hunk_range("@@ -5 +6,0 @@") == Option.Some((5, 1, 6, 0))
+    assert hunk_range("@@ nonsense").is_none()
+    assert hunk_range("@@ -").is_none()
+}
+
+test "a cut or damaged patch does not trap" {
+    // Every prefix, as reading may stop anywhere.
+    for end in 0..SAMPLE_PATCH.len() {
+        let patch = parse_patch(SAMPLE_PATCH[0..end].clone(), true)
+        assert patch.files.len() <= 5
+    }
+    assert parse_patch("", false).files.is_empty()
+    assert parse_patch("@@ -1 +1 @@\n+x\n", false).files.is_empty()
+}
+
+test "a line of megabytes is cut" {
+    let long = std.text.repeat("é", 1_000_000)
+    let patch = parse_patch("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+$long\n", false)
+    let text = patch.files[0].lines[1].text
+    assert text.len() < DIFF_LINE_BYTES + 10
+    assert text.ends_with("…")
+}

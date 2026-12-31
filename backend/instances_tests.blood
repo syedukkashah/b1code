@@ -1,0 +1,131 @@
+namespace backend
+
+fn two_accounts() -> (CliSettings, str) {
+    let s = CliSettings.default()
+    let id = s.add(.ClaudeAgent, "7")
+    s.rename(id, "Work")
+    let config = s.get(id)
+    config.home_dir = full("work")
+    config.custom_models = ["my-model"]
+    config.set_option("my-model", "effort", .Some("max"))
+    s.set(id, config)
+    (s, id)
+}
+
+test "instances are added with a fresh id and name, and the default ones stay" {
+    let s = CliSettings.default()
+    let config = s.get("codex")
+    config.binary_path = "my-codex"
+    s.set("codex", config)
+    let first = s.add(.Codex, "7")
+    let second = s.add(.Codex, "7")
+    assert first == "codex_7" && second != first
+    assert provider.is_instance_id(second)
+    assert s.instances().map({ i => i.label() }) == ["Codex", "Codex 2", "Codex 3", "Claude", "OpenCode"]
+    assert s.get(first).binary_path == "my-codex"
+    s.remove(first)
+    s.remove("codex")
+    assert s.instances().map({ i => i.label() }) == ["Codex", "Codex 3", "Claude", "OpenCode"]
+    assert s.label(first) == "Codex 2"
+    assert !s.get(first).enabled
+    assert s.get(first).binary_path.is_empty()
+    // A removed id is never used again, but its name can be.
+    let third = s.add(.Codex, "7")
+    assert third != first && third != second
+    assert s.label(third) == "Codex 2"
+}
+
+test "names are checked and a default one can be reset" {
+    let (s, id) = two_accounts()
+    assert s.name_problem("codex", "work").is_some()
+    assert s.name_problem(id, "Codex").is_some()
+    assert s.name_problem(id, "Work").is_none()
+    assert s.name_problem(id, "").is_some()
+    assert s.name_problem(id, "a\nb").is_some()
+    assert s.name_problem(id, std.text.repeat("x", 33)).is_some()
+    s.rename("codex", "Home")
+    assert s.label("codex") == "Home"
+    s.rename("codex", "")
+    assert s.label("codex") == "Codex"
+    s.rename(id, "")
+    assert s.label(id) == "Work"
+}
+
+test "instances survive the file" {
+    let (s, id) = two_accounts()
+    s.rename("codex", "Home")
+    let gone = s.add(.Codex, "9")
+    s.remove(gone)
+    let read = decode_settings(s.encode())
+    assert read.intact
+    assert read.settings == s
+    assert read.settings.label(gone) == "Codex 2"
+    assert read.settings.get(id).option("my-model", "effort") == .Some("max")
+}
+
+// A file as it was written before instances existed.
+test "an old settings file loads as the default instances and is written back alike" {
+    let old = r#"{"version":1,"providers":{"codex":{"enabled":true,"binaryPath":"codex2","homePath":"","customModels":["m"],"modelOptions":{"m":{"effort":"low"}}},"claudeAgent":{"enabled":false,"binaryPath":"","homePath":"","customModels":[],"modelOptions":{}},"opencode":{"enabled":true,"binaryPath":"","homePath":"","customModels":[],"modelOptions":{}}}}"#
+    let read = decode_settings(old)
+    assert read.intact
+    assert read.settings.instances().len() == 3
+    assert read.settings.get("codex").binary_path == "codex2"
+    assert !read.settings.get("claudeAgent").enabled
+    assert read.settings.encode() == std.json.format_pretty(old)?
+}
+
+test "instances that cannot be used are reported and the others kept" {
+    let good = r#"{"id":"codex_1","provider":"codex","removed":false,"name":"Good","enabled":true}"#
+    let bad: Vec<str> = [
+        r#"{"id":"codex","provider":"codex","name":"Default"}"#,
+        r#"{"id":"--x","provider":"codex","name":"Flag"}"#,
+        r#"{"id":"x_1","provider":"future","name":"Unknown"}"#,
+        r#"{"id":"codex_1","provider":"codex","name":"Twice"}"#,
+        r#"{"id":"codex_2","provider":"codex","name":"More","color":"red"}"#,
+        r#"{"id":"codex_3","provider":"codex"}"#,
+        "7",
+    ]
+    for item in bad {
+        let read = decode_settings("{\"version\":1,\"providers\":{},\"instances\":[$good,$item]}")
+        assert !read.intact
+        assert read.settings.label("codex_1") == "Good"
+        assert read.settings.label("codex") == "Codex"
+    }
+}
+
+test "two processes keep each other's instances and a removal is final" {
+    let (base, id) = two_accounts()
+    let ours = base.clone()
+    let theirs = base.clone()
+    let added = theirs.add(.Codex, "20")
+    theirs.remove(id)
+    let mine = ours.add(.Codex, "21")
+    ours.rename(id, "Changed")
+    let out = ours.merged(base, theirs)
+    assert out.instances().map({ i => i.id.clone() }) == ["codex", added, mine, "claudeAgent", "opencode"]
+    assert !out.get(id).enabled
+}
+
+test "each instance runs with its own folder and is asked for its own login" {
+    provide { StatusProcess(.Subscribed) } {
+        let (settings, id) = two_accounts()
+        let off = settings.add(.Codex, "30")
+        let config = settings.get(off)
+        config.enabled = false
+        settings.set(off, config)
+        let r = AdapterRegistry.configured(settings, [("CODEX_HOME", "/env"), ("PATH", "p")])
+        assert r.is_real(id) && r.is_real("claudeAgent") && !r.is_real(off)
+        assert r.adapter(id) == .Claude { available: true }
+        assert r.setup(id, "my-model").env == .Some(["CODEX_HOME=/env", "PATH=p", "CLAUDE_CONFIG_DIR=${full("work")}"])
+        assert r.setup(id, "my-model").options == [chosen("effort", "max")]
+        assert r.setup("claudeAgent", "my-model").env == .None
+        assert r.config_folder(id) == full("work")
+        assert r.config_folder("claudeAgent").is_empty()
+        assert r.config_folder("codex") == "/env"
+        let seen: Vec<str> = []
+        r.detect_logins { event =>
+            if event is .LoginDetected { instance, status } { seen.push(status.describe(r.settings.label(instance))) }
+        }
+        assert seen == ["Claude Pro", "Work Pro", "Codex Free", "OpenCode not installed"]
+    }
+}

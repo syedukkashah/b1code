@@ -1,0 +1,325 @@
+// Draws the diff view: a toolbar, then every file with its hunks, unified or side by side. After
+// t1code's `showFullDiffView` branch (`apps/tui/src/ui.tsx`) and OpenTUI's `diff` element.
+//
+// The rows of the whole patch are laid out once per change of its content or width. A frame only
+// builds the rows on screen, so its cost does not depend on the size of the patch.
+namespace app
+
+const UNIFIED_GLYPH: str = "\u{f09aa}"
+const SPLIT_GLYPH: str = "\u{f0e59}"
+const DIFF_GLYPH: str = "\u{eadc}"
+const NO_LINE: u64 = std.u64.MAX
+
+@derive(Copy, Eq, Show)
+enum DiffRowKind { Blank, File, Line, Split, Cut }
+
+/// One row of the screen: a line of `file`, or in a split row one for each side. `left_at` and
+/// `right_at` are where the row starts in a line that is wrapped.
+@derive(Copy)
+struct DiffRow {
+    kind: DiffRowKind,
+    file: u64 = 0,
+    left: u64 = NO_LINE,
+    right: u64 = NO_LINE,
+    left_at: u64 = 0,
+    right_at: u64 = 0,
+}
+
+/// What the rows were laid out for.
+@derive(Copy, Eq)
+struct DiffLayoutKey { width: u64, split: bool, wrap: bool }
+
+struct DiffLayout {
+    /// `.None` when the rows are outdated.
+    key: Option<DiffLayoutKey> = .None,
+    rows: Vec<DiffRow> = [],
+    /// The width of a line number.
+    digits: u64 = 1,
+    /// The first row shown, and how many are.
+    scroll: u64 = 0,
+    height: u64 = 0,
+    /// Bring the current file into view.
+    reveal: bool = false,
+    /// The user scrolled, so the current file may be out of view.
+    moved: bool = false,
+}
+
+// --- Layout ---
+
+/// The cells before the text of a line: its number and its sign, with spaces around both.
+fn gutter_width(digits: u64) -> u64 { digits + 4 }
+
+/// The widths of the two sides of a split row.
+fn split_widths(width: u64) -> (u64, u64) { (width / 2, width - width / 2) }
+
+fn text_width(width: u64, digits: u64) -> u64 { std.num.max(sub_sat(width, gutter_width(digits)), 1) }
+
+/// Where the rows of `line` start. Without wrapping there is one.
+fn row_starts(line: DiffLine, limit: u64, wrap: bool) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    if !wrap { return starts }
+    let at = code_row_end(line.text, 0, line.text.len(), limit)
+    while at < line.text.len() {
+        starts.push(at)
+        at = code_row_end(line.text, at, line.text.len(), limit)
+    }
+    starts
+}
+
+fn number_digits(patch: Patch) -> u64 {
+    let largest: u64 = 0
+    for file in patch.files {
+        for line in file.lines { largest = std.num.max(largest, std.num.max(line.old, line.new)) }
+    }
+    std.num.max("$largest".len(), 3)
+}
+
+fn layout_rows(patch: Patch, folded: Vec<str>, digits: u64, key: DiffLayoutKey) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    for i in 0..patch.files.len() {
+        rows.push(DiffRow { kind: .File, file: i })
+        if !folded.contains(patch.files[i].path) {
+            if key.split { split_rows(patch.files[i], i, digits, key, mut rows) } else { unified_rows(patch.files[i], i, digits, key, mut rows) }
+        }
+        rows.push(DiffRow { kind: .Blank, file: i })
+    }
+    if patch.cut { rows.push(DiffRow { kind: .Cut, file: sub_sat(patch.files.len(), 1) }) }
+    rows
+}
+
+fn unified_rows(file: DiffFile, index: u64, digits: u64, key: DiffLayoutKey, mut rows: Vec<DiffRow>) {
+    let limit = text_width(key.width, digits)
+    for i in 0..file.lines.len() {
+        for at in row_starts(file.lines[i], limit, key.wrap) { rows.push(DiffRow { kind: .Line, file: index, left: i, left_at: at }) }
+    }
+}
+
+/// Removed lines stand next to the added lines that follow them.
+fn split_rows(file: DiffFile, index: u64, digits: u64, key: DiffLayoutKey, mut rows: Vec<DiffRow>) {
+    let lines = file.lines.len()
+    let at: u64 = 0
+    while at < lines {
+        let kind = file.lines[at].kind
+        if kind == .Hunk || kind == .Note {
+            for start in row_starts(file.lines[at], text_width(key.width, digits), key.wrap) {
+                rows.push(DiffRow { kind: .Line, file: index, left: at, left_at: start })
+            }
+            at += 1
+            continue
+        }
+        if kind == .Context {
+            push_split(file, index, at, at, digits, key, mut rows)
+            at += 1
+            continue
+        }
+        let removed = at
+        while at < lines && file.lines[at].kind == .Removed { at += 1 }
+        let added = at
+        while at < lines && file.lines[at].kind == .Added { at += 1 }
+        for i in 0..std.num.max(added - removed, at - added) {
+            let left = if removed + i < added { removed + i } else { NO_LINE }
+            let right = if added + i < at { added + i } else { NO_LINE }
+            push_split(file, index, left, right, digits, key, mut rows)
+        }
+    }
+}
+
+fn push_split(file: DiffFile, index: u64, left: u64, right: u64, digits: u64, key: DiffLayoutKey, mut rows: Vec<DiffRow>) {
+    let (left_width, right_width) = split_widths(key.width)
+    let lefts: Vec<u64> = if left == NO_LINE { [] } else { row_starts(file.lines[left], text_width(left_width, digits), key.wrap) }
+    let rights: Vec<u64> = if right == NO_LINE { [] } else { row_starts(file.lines[right], text_width(right_width, digits), key.wrap) }
+    for i in 0..std.num.max(lefts.len(), rights.len()) {
+        rows.push(DiffRow {
+            kind: .Split,
+            file: index,
+            left: if i < lefts.len() { left } else { NO_LINE },
+            right: if i < rights.len() { right } else { NO_LINE },
+            left_at: if i < lefts.len() { lefts[i] } else { 0 },
+            right_at: if i < rights.len() { rights[i] } else { 0 },
+        })
+    }
+}
+
+/// Bring the layout up to date for `width` by `height` cells, and the scroll position into it.
+fn DiffState.lay_out(mut d: DiffState, width: u64, height: u64) {
+    let key = DiffLayoutKey { width, split: d.split, wrap: d.wrap }
+    if d.layout.key != Option.Some(key) {
+        d.layout.digits = number_digits(d.patch)
+        d.layout.rows = layout_rows(d.patch, d.folded, d.layout.digits, key)
+        d.layout.key = .Some(key)
+    }
+    d.layout.height = height
+    let count = d.layout.rows.len()
+    let bottom = sub_sat(count, height)
+    d.layout.scroll = std.num.min(d.layout.scroll, bottom)
+    if count == 0 || height == 0 { return }
+
+    let file = d.file
+    let from = d.layout.rows.find_index({ r => r.file == file }) ?? 0
+    if std.mem.replace(mut d.layout.reveal, false) {
+        // A file that starts on screen stays where it is, unless its header is all there is to see.
+        if from < d.layout.scroll || from + height / 2 >= d.layout.scroll + height { d.layout.scroll = std.num.min(from, bottom) }
+    } else if std.mem.replace(mut d.layout.moved, false) {
+        // Once the current file has left the screen, the one at the top takes over.
+        let first = d.layout.rows[d.layout.scroll].file
+        let last = d.layout.rows[std.num.min(d.layout.scroll + height, count) - 1].file
+        if d.file < first || d.file > last { d.file = first }
+    }
+}
+
+// --- Drawing ---
+
+fn sign_of(kind: DiffKind) -> str { match kind { .Added => "+", .Removed => "-", _ => " " } }
+
+/// A line's number, sign and text from `at` on, in exactly `width` cells.
+fn diff_cells(line: DiffLine, number: u64, at: u64, width: u64, digits: u64, palette: present.Palette) -> Vec<Span> {
+    let (gutter, body, sign_color) = match line.kind {
+        .Added => (palette.diff_added_bg, palette.diff_added_bg, palette.diff_added_sign)
+        .Removed => (palette.diff_removed_bg, palette.diff_removed_bg, palette.diff_removed_sign)
+        _ => (palette.surface, palette.main, palette.subtle)
+    }
+    let shown = if at == 0 { "$number" } else { "" }
+    let padding = std.text.repeat(" ", sub_sat(digits, shown.len()) + 1)
+    let spans: Vec<Span> = [
+        Span { text: "$padding$shown ", fg: palette.subtle, bg: gutter },
+        Span { text: "${if at == 0 { sign_of(line.kind) } else { " " }} ", fg: sign_color, bg: gutter },
+    ]
+    let end = code_row_end(line.text, at, line.text.len(), text_width(width, digits))
+    let from = at
+    for run in line.runs {
+        if from >= end { break }
+        if run.end <= from { continue }
+        let to = std.num.min(run.end, end)
+        spans.push(Span { text: line.text[from..to].clone(), fg: run.kind.color(palette), bg: body })
+        from = to
+    }
+    if from < end { spans.push(Span { text: line.text[from..end].clone(), fg: palette.text, bg: body }) }
+    fit_line(Line { spans }, width, body).spans
+}
+
+fn file_line(d: DiffState, index: u64, width: u64, focused: bool, palette: present.Palette) -> Line {
+    let file = d.patch.files[index]
+    let stat = if file.added > 0 || file.removed > 0 { "+${file.added} -${file.removed} " } else { "No line changes " }
+    let glyph = if d.folded.contains(file.path) { "▸" } else { "▾" }
+    let room = sub_sat(width, cells(stat) + 4)
+    let current = focused && index == d.file
+    let name = Line { spans: [
+        span(" $glyph ", if current { palette.text } else { palette.subtle }),
+        Span { text: file.path.clone(), fg: palette.text, bold: current },
+        span(if file.change.is_empty() { "" } else { "  ${file.change}" }, palette.subtle),
+    ] }
+    let bg = if current { palette.surface } else { palette.main }
+    let spans = fit_line(name, room + 3, bg).spans
+    spans.push(span(" $stat", palette.subtle))
+    fit_line(Line { spans, hit: .Diff(.File(file.path.clone())) }, width, bg)
+}
+
+fn diff_row_line(d: DiffState, row: DiffRow, width: u64, focused: bool, palette: present.Palette) -> Line {
+    let digits = d.layout.digits
+    match row.kind {
+        .Blank => blank_line()
+        .Cut => line_of(span(" The diff is too large; the rest is not shown.", palette.warning))
+        .File => file_line(d, row.file, width, focused, palette)
+        .Line => {
+            let line = d.patch.files[row.file].lines[row.left]
+            if line.kind == .Hunk || line.kind == .Note {
+                let text = line.text
+                let end = code_row_end(text, row.left_at, text.len(), text_width(width, digits))
+                let color = if line.kind == .Hunk { palette.info } else { palette.subtle }
+                return Line { spans: [
+                    Span { text: std.text.repeat(" ", gutter_width(digits)), bg: palette.surface },
+                    span(text[row.left_at..end].clone(), color),
+                ] }
+            }
+            Line { spans: diff_cells(line, if line.kind == .Removed { line.old } else { line.new }, row.left_at, width, digits, palette) }
+        }
+        .Split => {
+            let (left_width, right_width) = split_widths(width)
+            let spans = split_side(d, row.file, row.left, row.left_at, true, left_width, palette)
+            spans.append_move(split_side(d, row.file, row.right, row.right_at, false, right_width, palette))
+            Line { spans }
+        }
+    }
+}
+
+fn split_side(d: DiffState, file: u64, line: u64, at: u64, old: bool, width: u64, palette: present.Palette) -> Vec<Span> {
+    if line == NO_LINE { return [Span { text: std.text.repeat(" ", width), bg: palette.surface }] }
+    let shown = d.patch.files[file].lines[line]
+    diff_cells(shown, if old { shown.old } else { shown.new }, at, width, d.layout.digits, palette)
+}
+
+/// What is shown on the left, the choice of the view on the right.
+fn diff_toolbar(app: AppState, width: u64) -> Line {
+    let palette = app.palette
+    let d = app.diff
+    let several = !app.diff_turns().is_empty()
+    let left: Vec<Span> = [span(" ", palette.muted)]
+    if several { left.push(Span { text: "‹ ", fg: palette.muted, hit: .Diff(.Older) }) }
+    left.push(Span { text: app.diff_scope(), fg: palette.text, bold: true })
+    if several { left.push(Span { text: " ›", fg: palette.muted, hit: .Diff(.Newer) }) }
+    let files = d.patch.files.len()
+    if files > 0 {
+        let added: u64 = 0
+        let removed: u64 = 0
+        for file in d.patch.files {
+            added += file.added
+            removed += file.removed
+        }
+        left.push(span("  $files ${if files == 1 { "file" } else { "files" }} ", palette.muted))
+        left.push(span("+$added ", palette.diff_added_sign))
+        left.push(span("-$removed", palette.diff_removed_sign))
+    }
+    if d.loading { left.push(span("  Loading…", palette.subtle)) }
+    if !d.ignore_space { left.push(span("  whitespace shown", palette.subtle)) }
+
+    let right: Vec<Span> = []
+    for split in [false, true] {
+        let on = d.split == split
+        right.push(Span {
+            text: if split { " $SPLIT_GLYPH Split " } else { " $UNIFIED_GLYPH Uni " },
+            fg: if on { palette.text } else { palette.subtle },
+            bg: if on { palette.surface } else { palette.main },
+            bold: on,
+            hit: .Diff(if split { .Split } else { .Unified }),
+        })
+    }
+    let right_width: u64 = 0
+    for s in right { right_width += cells(s.text) }
+    let spans = fit_line(Line { spans: left }, sub_sat(width, right_width), palette.main).spans
+    spans.append_move(right)
+    fit_line(Line { spans }, width, palette.main)
+}
+
+/// The diff view, `height` rows with a one-cell margin on each side.
+fn diff_block(mut app: AppState, width: u64, height: u64) -> Vec<Line> {
+    let palette = app.palette
+    let inner = sub_sat(width, 2)
+    let body = sub_sat(height, 2)
+    app.diff.lay_out(inner, body)
+    let focused = app.focus == .Diff
+    let lines: Vec<Line> = [diff_toolbar(app, inner), blank_line()]
+    if app.diff.patch.files.is_empty() {
+        let text = if app.diff.loading { "Loading diff…" } else { app.diff.message.clone() }
+        // A message can be longer than a row, such as one from git.
+        for part in plain(text).split("\n") {
+            let at: u64 = 0
+            while at < part.len() {
+                let end = code_row_end(part, at, part.len(), std.num.max(sub_sat(inner, 1), 1))
+                lines.push(line_of(span(" ${part[at..end]}", palette.subtle)))
+                at = end
+            }
+        }
+    }
+    for row in 0..body {
+        let at = app.diff.layout.scroll + row
+        if at >= app.diff.layout.rows.len() { break }
+        lines.push(diff_row_line(app.diff, app.diff.layout.rows[at], inner, focused, palette))
+    }
+    let block: Vec<Line> = []
+    for row in 0..height {
+        let spans: Vec<Span> = [span(" ", palette.text)]
+        if row < lines.len() { for s in fit_line(lines[row], inner, palette.main).spans { spans.push(s.clone()) } }
+        block.push(fit_line(Line { spans }, width, palette.main))
+    }
+    block
+}

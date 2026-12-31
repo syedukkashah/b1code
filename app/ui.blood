@@ -15,7 +15,7 @@ const STOP_GLYPH: str = "■"
 const CARET: str = "▏"
 const DEFAULT_STATUS: str = "Ctrl+K palette · Ctrl+N new · Ctrl+J terminal · Ctrl+Shift+M model · Tab focus · Ctrl+C quit"
 
-const SIDEBAR_STATUS: str = "↑/↓ select · ←/→ expand · M menu · Del delete · Enter composer · Tab focus"
+const SIDEBAR_STATUS: str = "↑/↓ select · Space mark · ←/→ expand · M menu · Del delete · Enter composer · Tab focus"
 
 const HEADER_ROWS: u64 = 3
 const TERMINAL_ROWS: u64 = 8
@@ -74,13 +74,13 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
     let timeline_rows = body_rows - composer_rows - terminal_rows - header_rows
 
     let main = header_lines(app, main_width, header_rows)
-    main.append_cloned(timeline_block(mut app, main_width, timeline_rows, now))
+    main.append_cloned(if app.diff.open { diff_block(mut app, main_width, timeline_rows) } else { timeline_block(mut app, main_width, timeline_rows, now) })
     if terminal_rows > 0 { main.append_cloned(terminal_lines(mut app, main_width, terminal_rows)) }
     main.append_cloned(composer_lines(app, main_width, composer_rows))
 
     app.hits = HitMap {}
     app.hits.add_area(0, 0, sidebar_width, body_rows, .Sidebar)
-    app.hits.add_area(sidebar_width, header_rows, main_width, timeline_rows, .Timeline)
+    app.hits.add_area(sidebar_width, header_rows, main_width, timeline_rows, if app.diff.open { .Diff(.Pane) } else { .Timeline })
     app.hits.add_area(sidebar_width, header_rows + timeline_rows, main_width, terminal_rows, .Terminal)
     app.hits.add_area(sidebar_width, body_rows - composer_rows, main_width, composer_rows, .Composer)
     app.hits.add_lines(sidebar, 0, 0)
@@ -156,6 +156,7 @@ fn sidebar_lines(app: AppState, width: u64, height: u64, now: u64) -> Vec<Line> 
             .Item(item) => match item {
                 .Project(id) => if model.project(id) is .Some(project) { lines.push(project_row(app, project, inner)) }
                 .Thread(id) => if model.thread(id) is .Some(thread) { lines.push(thread_row(app, thread, inner, now)) }
+                .Threads(_) => ()
             }
             .NoThreads => lines.push(line_of(span("    no threads", palette.subtle)))
             .Archived(count) => lines.push(Line { spans: [span("▸ Archived ($count)", palette.subtle)], hit: .ArchivedLink })
@@ -193,7 +194,9 @@ fn project_row(app: AppState, project: orchestration.Project, width: u64) -> Lin
 fn thread_row(app: AppState, thread: orchestration.Thread, width: u64, now: u64) -> Line {
     let palette = app.palette
     let selected = if app.selected_thread is .Some(id) { id == thread.id } else { false }
-    let (dot, dot_color) = thread_status_dot(thread, palette)
+    let marked = app.sidebar.selection.ids.contains(thread.id)
+    let unread = is_unread(app, thread.id) && !thread.is_running()
+    let (dot, dot_color) = if unread { ("●", palette.success) } else { thread_status_dot(thread, palette) }
     let timestamp = relative_time(thread.updated_at, now)
 
     // Room for the title after "  ● " and before " 12s".
@@ -204,16 +207,20 @@ fn thread_row(app: AppState, thread: orchestration.Thread, width: u64, now: u64)
 
     let row = Line {
         spans: [
-            span("  ", palette.muted),
+            span(if marked { "✓ " } else { "  " }, if selected { palette.selected_text } else { palette.accent }),
             span("$dot ", dot_color),
-            Span { text: title, fg: if selected { palette.selected_text } else { palette.muted }, bold: selected },
+            Span {
+                text: title,
+                fg: if selected { palette.selected_text } else if unread || marked { palette.text } else { palette.muted },
+                bold: selected || unread,
+            },
             span(std.text.repeat(" ", pad), palette.muted),
             span(timestamp, if selected { palette.selected_text } else { palette.subtle }),
         ],
         hit: .Item(.Thread(thread.id.clone())),
     }
     // The selection background fills the row.
-    fit_line(row, width, if selected { palette.selection } else { palette.sidebar })
+    fit_line(row, width, if selected { palette.selection } else if marked { palette.control_active } else { palette.sidebar })
 }
 
 fn thread_status_dot(thread: orchestration.Thread, palette: present.Palette) -> (str, ui.tokens.PackedColor) {
@@ -249,14 +256,19 @@ fn header_lines(app: AppState, width: u64, height: u64) -> Vec<Line> {
             let status = if thread.session is .Some(s) { session_label(s.status) } else { "idle" }
             (
                 plain(present.truncate_title(thread.title, sub_sat(width, 20))),
-                "${provider_icon(thread.provider)} ${thread.model} · ${app.shown_runtime(thread).label()} · $status",
+                "${provider_icon(thread.provider)} ${plain(app.instance_title(thread.instance))} · ${thread.model} · ${app.shown_runtime(thread).label()} · $status",
                 TOOLBAR_GLYPHS.clone(),
             )
         }
         .None => ("b1code", "Select or create a thread to begin", "")
     }
+    let diff_button = Span {
+        text: if app.active_thread().is_some() { "$DIFF_GLYPH  " } else { "" },
+        fg: if app.diff.open { palette.text } else { palette.muted },
+        hit: .Diff(.Toggle),
+    }
     let lines: Vec<Line> = [
-        Line { spans: [Span { text: title, fg: palette.text, bold: true }, span("  ", palette.muted), span(toolbar, palette.muted)] },
+        Line { spans: [Span { text: title, fg: palette.text, bold: true }, span("  ", palette.muted), span(toolbar, palette.muted), diff_button] },
         line_of(span(subtitle, palette.muted)),
         line_of(span(std.text.repeat("─", width), palette.divider)),
     ]
@@ -439,6 +451,11 @@ fn composer_controls(app: AppState, width: u64) -> Line {
         span("${provider_icon(app.draft_provider)} ", provider_color(app.draft_provider, palette)),
         Span { text: app.draft_model.clone(), fg: palette.muted, hit: .Model },
     ]
+    // The icon tells the provider; a name of the instance's own tells more.
+    let instance = app.instance_title(app.draft_instance)
+    if instance != app.draft_provider.display_name() {
+        spans[1] = Span { text: "${take_cells(plain(instance), 20)} · ${app.draft_model}", fg: palette.muted, hit: .Model }
+    }
     if app.draft_interaction == .Plan {
         spans.push(span(" │ ", palette.border))
         spans.push(span("Plan", palette.status_plan_ready))
@@ -497,12 +514,13 @@ fn status_line(app: AppState, width: u64) -> Line {
         .Threads => "threads"
         .Composer => "composer"
         .Timeline => "timeline"
+        .Diff => "diff"
         .Terminal => "terminal"
     }
     let source = if app.provider_is_real() { "live" } else { "demo" }
     // A failure reason can span lines; the bar has one row.
-    let left = plain(app.status.clone() ?? (if app.focus == .Projects || app.focus == .Threads { SIDEBAR_STATUS } else { DEFAULT_STATUS })).replace("\n", " ")
-    let login = app.login(app.draft_provider).label(app.draft_provider)
+    let left = plain(app.status.clone() ?? (if app.focus == .Projects || app.focus == .Threads { SIDEBAR_STATUS } else if app.focus == .Diff { DIFF_STATUS } else { DEFAULT_STATUS })).replace("\n", " ")
+    let login = app.instance_login(app.draft_instance)
     let right = if app.remote.describe() is .Some(server) { "  server $server · $focus " } else { "  $login · $source · $focus " }
     // The hint or message gives way to the provider part, but keeps at least half of the bar.
     let left_width = std.num.max(sub_sat(width, cells(right)), width / 2)
@@ -566,7 +584,7 @@ fn draw_model_picker(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, 
         let left = blank_line()
         if i < catalog.len() {
             let kind = catalog[i].kind
-            let text = " ${provider_icon(kind)} ${app.login(kind).label(kind)} "
+            let text = " ${provider_icon(kind)} ${plain(app.instance_login(catalog[i].instance))} "
             left = line_of(if i == app.model_picker_provider {
                 Span { text, fg: palette.selected_text, bg: palette.selection, bold: true }
             } else {

@@ -1,8 +1,7 @@
 // Provider settings: which CLIs may run, where they live, which extra models to offer and the
 // options passed for each model. After t1code `providerSettings.ts` and `providerOptionSelections.ts`.
 //
-// t1code can also run several instances of one provider. b1code has one per provider: threads,
-// sessions, logins and the event log all identify a provider by its `ProviderKind` alone.
+// A provider can have several instances, each with its own settings (instances.blood).
 //
 // Only options the CLIs document are offered (checked with `--help` of Claude Code 2.1.358 and
 // codex-cli 0.180.0). OpenCode turns pass no model, so it has no model settings.
@@ -59,34 +58,8 @@ pub fn CliConfig.set_option(mut c: CliConfig, model: str, id: str, value: Option
     c.model_options = others
 }
 
-/// The settings of every provider that has a CLI.
-@derive(Eq, Show)
-pub struct CliSettings { priv codex: CliConfig, priv claude: CliConfig, priv opencode: CliConfig }
-
-pub fn CliSettings.default() -> CliSettings {
-    CliSettings { codex: CliConfig.default(), claude: CliConfig.default(), opencode: CliConfig.default() }
-}
-
 /// The providers with settings. Cursor has no CLI.
 pub fn configurable_providers() -> Vec<provider.ProviderKind> { [.Codex, .ClaudeAgent, .OpenCode] }
-
-pub fn CliSettings.get(s: CliSettings, kind: provider.ProviderKind) -> CliConfig {
-    match kind {
-        .Codex => s.codex.clone()
-        .ClaudeAgent => s.claude.clone()
-        .OpenCode => s.opencode.clone()
-        .Cursor => CliConfig.default()
-    }
-}
-
-pub fn CliSettings.set(mut s: CliSettings, kind: provider.ProviderKind, config: CliConfig) {
-    match kind {
-        .Codex => { s.codex = config.clone() }
-        .ClaudeAgent => { s.claude = config.clone() }
-        .OpenCode => { s.opencode = config.clone() }
-        .Cursor => ()
-    }
-}
 
 // --- What each CLI supports ---
 
@@ -185,8 +158,9 @@ pub fn is_home_dir(path: str) -> bool { !has_control(path) && is_absolute_path(p
 /// The settings as the text of `settings.json`.
 pub fn CliSettings.encode(s: CliSettings) -> str {
     let providers: Vec<str> = []
-    for kind in configurable_providers() {
-        let c = s.get(kind)
+    let added: Vec<str> = []
+    for instance in s.all() {
+        let c = instance.config
         let models = std.text.join(c.custom_models.map { m => json_str(m) }, ",")
         let options: Vec<str> = []
         for entry in c.model_options {
@@ -196,9 +170,18 @@ pub fn CliSettings.encode(s: CliSettings) -> str {
             }
             options.push("${json_str(entry.model)}:{${std.text.join(values, ",")}}")
         }
-        providers.push("${json_str(kind.id())}:{\"enabled\":${c.enabled},\"binaryPath\":${json_str(c.binary_path)},\"homePath\":${json_str(c.home_dir)},\"customModels\":[$models],\"modelOptions\":{${std.text.join(options, ",")}}}")
+        // A default instance without a name of its own is written as before instances existed.
+        let name = if instance.name.is_empty() { "" } else { "\"name\":${json_str(instance.name)}," }
+        let config = "$name\"enabled\":${c.enabled},\"binaryPath\":${json_str(c.binary_path)},\"homePath\":${json_str(c.home_dir)},\"customModels\":[$models],\"modelOptions\":{${std.text.join(options, ",")}}}"
+        if instance.is_default() {
+            providers.push("${json_str(instance.id)}:{$config")
+        } else {
+            let head = "\"id\":${json_str(instance.id)},\"provider\":${json_str(instance.kind.id())},\"removed\":${instance.removed}"
+            added.push("{$head,$config")
+        }
     }
-    let text = "{\"version\":$SETTINGS_VERSION,\"providers\":{${std.text.join(providers, ",")}}}"
+    let instances = if added.is_empty() { "" } else { ",\"instances\":[${std.text.join(added, ",")}]" }
+    let text = "{\"version\":$SETTINGS_VERSION,\"providers\":{${std.text.join(providers, ",")}}$instances}"
     std.json.format_pretty(text) catch { _ => text }
 }
 
@@ -213,21 +196,28 @@ pub fn decode_settings(text: str) -> DecodedSettings {
     let .Ok(root) = parsed else { return DecodedSettings { settings, intact: false } }
     let version: Option<u64> = if root.get_view("version") is .Some(v) { v.as_u64() } else { .None }
     let .Some(providers) = root.get_view("providers") else { return DecodedSettings { settings, intact: false } }
-    let intact = version == .Some(SETTINGS_VERSION) && root.len() == 2 && providers.is_object()
+    let intact = version == .Some(SETTINGS_VERSION) && providers.is_object()
+    let members: u64 = 2
     let known: u64 = 0
     for kind in configurable_providers() {
         if providers.get_view(kind.id()) is .Some(value) {
             known += 1
-            let config = CliConfig.default()
-            if !decode_config(kind, value, mut config) { intact = false }
-            settings.set(kind, config)
+            let instance = Instance.new_default(kind)
+            if !decode_config(kind, value, mut instance.config, mut instance.name, false) { intact = false }
+            settings.put(instance)
         }
     }
+    if root.get_view("instances") is .Some(list) {
+        members += 1
+        if !decode_instances(list, mut settings) { intact = false }
+    }
+    if root.len() != members { intact = false }
     DecodedSettings { settings, intact: intact && known == providers.len() }
 }
 
-/// Fill `c` from one provider's object. Returns whether all of it was understood.
-fn decode_config(kind: provider.ProviderKind, value: std.json.Value, mut c: CliConfig) -> bool {
+/// Fill `c` and `name` from one instance's object. Returns whether all of it was understood. An
+/// `added` one has members that `decode_instances` reads.
+fn decode_config(kind: provider.ProviderKind, value: std.json.Value, mut c: CliConfig, mut name: str, added: bool) -> bool {
     let .Object { keys, values } = value else { return false }
     let intact = true
     for m in 0..value.len() {
@@ -244,6 +234,8 @@ fn decode_config(kind: provider.ProviderKind, value: std.json.Value, mut c: CliC
             "homePath" => decode_path(field, mut c.home_dir) { p => is_home_dir(p) }
             "customModels" => decode_models(field, mut c.custom_models)
             "modelOptions" => decode_options(kind, field, mut c)
+            "name" => decode_name(field, mut name)
+            "id" | "provider" | "removed" => added
             _ => false
         }
         if !used { intact = false }
@@ -383,35 +375,31 @@ fn env_with(env: Vec<(str, str)>, name: str, value: str) -> Vec<str> {
 /// process's environment, which a CLI with its own config folder gets with one variable changed.
 pub fn AdapterRegistry.configured(settings: CliSettings, env: Vec<(str, str)>) -> AdapterRegistry needs { AgentProcess } {
     let r = AdapterRegistry { adapters: [], uses_clis: true, settings: settings.clone(), env: env.clone() }
-    for kind in configurable_providers() { r.set_available(kind, r.detect(kind)) }
+    for instance in settings.instances() { r.set_available(instance.id, r.detect(instance.id)) }
     r
 }
 
-/// Whether the provider is enabled and its CLI runs.
-fn AdapterRegistry.detect(r: AdapterRegistry, kind: provider.ProviderKind) -> bool needs { AgentProcess } {
-    r.settings.get(kind).enabled && AgentProcess.detect(r.setup(kind, "").binary)
+/// Whether the instance is enabled and its CLI runs.
+fn AdapterRegistry.detect(r: AdapterRegistry, instance: str) -> bool needs { AgentProcess } {
+    r.settings.get(instance).enabled && AgentProcess.detect(r.setup(instance, "").binary)
 }
 
-/// Record whether a provider's CLI can be used.
-pub fn AdapterRegistry.set_available(mut r: AdapterRegistry, kind: provider.ProviderKind, available: bool) {
-    let adapters: Vec<ProviderAdapter> = []
-    for a in r.adapters {
-        if a.kind() != kind { adapters.push(a) }
+/// Record whether an instance's CLI can be used.
+pub fn AdapterRegistry.set_available(mut r: AdapterRegistry, instance: str, available: bool) {
+    r.adapters.retain { entry => entry.0 != instance }
+    if !available { return }
+    match r.settings.kind_of(instance) {
+        .Codex => r.adapters.push((instance.clone(), .Codex { available }))
+        .ClaudeAgent => r.adapters.push((instance.clone(), .Claude { available }))
+        .OpenCode => r.adapters.push((instance.clone(), .OpenCode { available }))
+        .Cursor => ()
     }
-    if available {
-        match kind {
-            .Codex => adapters.push(.Codex { available })
-            .ClaudeAgent => adapters.push(.Claude { available })
-            .OpenCode => adapters.push(.OpenCode { available })
-            .Cursor => ()
-        }
-    }
-    r.adapters = adapters
 }
 
-/// How to start `kind`'s CLI for a turn with `model`.
-pub fn AdapterRegistry.setup(r: AdapterRegistry, kind: provider.ProviderKind, model: str) -> CliSetup {
-    let c = r.settings.get(kind)
+/// How to start an instance's CLI for a turn with `model`.
+pub fn AdapterRegistry.setup(r: AdapterRegistry, instance: str, model: str) -> CliSetup {
+    let c = r.settings.get(instance)
+    let kind = r.settings.kind_of(instance)
     let options: Vec<provider.ProviderOptionSelection> = []
     for entry in c.model_options {
         if entry.model == model { options = entry.selections.clone() }
@@ -421,13 +409,25 @@ pub fn AdapterRegistry.setup(r: AdapterRegistry, kind: provider.ProviderKind, mo
     CliSetup { binary: if c.binary_path.is_empty() { default_binary(kind) } else { c.binary_path.clone() }, env, options }
 }
 
+/// The config folder an instance's CLI uses, empty for the CLI's own default.
+pub fn AdapterRegistry.config_folder(r: AdapterRegistry, instance: str) -> str {
+    let home = r.settings.get(instance).home_dir
+    if !home.is_empty() { return home }
+    let .Some(name) = home_variable(r.settings.kind_of(instance)) else { return "" }
+    let windows = std.os.target() is .Windows
+    for entry in r.env {
+        if entry.0 == name || (windows && entry.0.lower() == name.lower()) { return entry.1.clone() }
+    }
+    ""
+}
+
 /// Look again for the CLIs and logins, after a change of settings.
 pub fn AdapterRegistry.recheck(mut r: AdapterRegistry, emit: |ProviderEvent| -> ()) needs { AgentProcess } {
     if !r.uses_clis { return }
-    for kind in configurable_providers() {
-        let available = r.detect(kind)
-        r.set_available(kind, available)
-        emit(.CliDetected { kind, available })
+    for entry in r.settings.instances() {
+        let available = r.detect(entry.id)
+        r.set_available(entry.id, available)
+        emit(.CliDetected { instance: entry.id.clone(), available })
     }
     r.detect_logins(emit)
 }

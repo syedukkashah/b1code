@@ -12,7 +12,7 @@ pub const SCROLL_BOTTOM: u64 = std.u64.MAX
 
 /// Which pane currently owns keyboard focus.
 @derive(Copy, Eq, Show)
-pub enum FocusArea { Projects, Threads, Composer, Timeline, Terminal }
+pub enum FocusArea { Projects, Threads, Composer, Timeline, Diff, Terminal }
 
 /// The active modal overlay, if any.
 @derive(Copy, Eq, Show)
@@ -23,18 +23,19 @@ pub enum Overlay { None, CommandPalette, ModelPicker, ProjectEntry, Settings, Co
 pub struct PaletteAction { pub label: str, pub command: str }
 
 /// The list of command-palette actions.
-pub const PALETTE_ACTIONS: [PaletteAction; 17] = [
+pub const PALETTE_ACTIONS: [PaletteAction; 18] = [
     PaletteAction { label: "New thread", command: "chat.new" },
     PaletteAction { label: "New thread (new env)", command: "chat.newLocal" },
     PaletteAction { label: "Add project", command: "project.add" },
     PaletteAction { label: "Clone repository", command: "project.clone" },
     PaletteAction { label: "Attach image from clipboard", command: "image.paste" },
     PaletteAction { label: "Toggle terminal drawer", command: "terminal.toggle" },
+    PaletteAction { label: "Toggle diff view", command: "diff.toggle" },
     PaletteAction { label: "Open model picker", command: "modelPicker.toggle" },
     PaletteAction { label: "Switch runtime mode (full-access / approval-required)", command: "runtime.toggle" },
     PaletteAction { label: "Next thread", command: "thread.next" },
     PaletteAction { label: "Previous thread", command: "thread.previous" },
-    PaletteAction { label: "Thread menu (archive, delete)", command: "thread.menu" },
+    PaletteAction { label: "Thread menu (rename, copy, archive, delete)", command: "thread.menu" },
     PaletteAction { label: "Project menu (archive, remove)", command: "project.menu" },
     PaletteAction { label: "Show archived threads and projects", command: "archived.show" },
     PaletteAction { label: "Provider settings", command: "settings.open" },
@@ -54,7 +55,7 @@ pub fn filtered_palette_for(query: str) -> Vec<PaletteAction> {
 }
 
 /// A turn that has been recorded but not yet handed to its provider adapter.
-pub struct PendingTurn { pub adapter: backend.ProviderAdapter, pub request: backend.TurnRequest }
+pub struct PendingTurn { pub thread_id: str, pub turn_id: str, pub adapter: backend.ProviderAdapter, pub request: backend.TurnRequest }
 
 /// A turn currently streaming from a provider adapter.
 struct ActiveTurn {
@@ -63,6 +64,9 @@ struct ActiveTurn {
     assistant_message_id: str,
     assistant_started: bool,
     provider: provider.ProviderKind,
+    instance: str,
+    /// The config folder the turn started with, whatever the settings say by now.
+    home: str,
     runtime_mode: provider.RuntimeMode,
 }
 
@@ -85,6 +89,8 @@ pub struct AppState {
     pub composer: str,
     /// Images attached to the draft (images.blood).
     pub images: ComposerImages = ComposerImages {},
+    /// The provider instance of the next turn, and its provider; `select_instance` sets both.
+    pub draft_instance: str,
     pub draft_provider: provider.ProviderKind,
     pub draft_model: str,
     pub draft_runtime: provider.RuntimeMode,
@@ -103,8 +109,8 @@ pub struct AppState {
     pub command_palette_query: str,
     pub command_palette_index: u64,
     pub model_picker_provider: u64,
-    /// The account's Codex models, once detected.
-    codex_models: Vec<provider.ProviderModel>,
+    /// The models of each instance's account, once detected.
+    account_models: Vec<(str, Vec<provider.ProviderModel>)>,
     pub model_picker_model: u64,
     pub slash_menu_index: u64,
     /// The add/clone project prompt and the composer's `@` menu.
@@ -114,8 +120,8 @@ pub struct AppState {
     pub quit_armed: bool,
     pub should_quit: bool,
 
-    /// Detected logins; a provider without an entry is unknown.
-    pub logins: Vec<(provider.ProviderKind, backend.LoginStatus)>,
+    /// Detected logins by provider instance; one without an entry is unknown.
+    pub logins: Vec<(str, backend.LoginStatus)>,
 
     /// The turn the event loop must start next.
     pub pending_turn: Option<PendingTurn>,
@@ -130,6 +136,8 @@ pub struct AppState {
     settings: SettingsPanel = SettingsPanel {},
     /// Saved servers and the connection to one (remote.blood).
     remote: RemoteState = RemoteState {},
+    /// The diff view and the recorded turns (diff.blood).
+    diff: DiffState = DiffState {},
 }
 
 /// Create an empty app with default drafts and keybindings, backed by `registry`.
@@ -147,6 +155,7 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         last_press: .None,
         overlay: .None,
         composer: "",
+        draft_instance: "codex",
         draft_provider: .Codex,
         draft_model: provider.catalog_entry(.Codex).default_model().slug,
         draft_runtime: .FullAccess,
@@ -161,7 +170,7 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         command_palette_query: "",
         command_palette_index: 0,
         model_picker_provider: 0,
-        codex_models: [],
+        account_models: [],
         model_picker_model: 0,
         slash_menu_index: 0,
         project_entry: ProjectEntry {},
@@ -178,54 +187,16 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
     }
 }
 
-/// The providers to offer: those whose CLI is installed. With none (the offline mock) Codex and
-/// Claude stand in.
+/// The provider instances to offer.
 pub fn AppState.catalog(app: AppState) -> Vec<provider.ProviderCatalogEntry> {
-    if app.remote.is_on() { return app.remote_catalog() }
-    let entries: Vec<provider.ProviderCatalogEntry> = []
-    for entry in provider.provider_catalog() {
-        if app.registry.is_real(entry.kind) && app.enabled(entry.kind) { entries.push(app.entry(entry.kind)) }
-    }
-    if entries.is_empty() {
-        let kinds: Vec<provider.ProviderKind> = [.Codex, .ClaudeAgent]
-        for kind in kinds {
-            if app.enabled(kind) { entries.push(app.entry(kind)) }
-        }
-    }
-    // With those disabled too there is still one entry, but `submit_composer` refuses its turns.
-    if entries.is_empty() { entries.push(app.entry(if app.enabled(.OpenCode) { .OpenCode } else { .Codex })) }
-    entries
-}
-
-/// A provider's catalog entry, with the account's own models where they are known.
-fn AppState.entry(app: AppState, kind: provider.ProviderKind) -> provider.ProviderCatalogEntry {
-    let entry = if kind == .Codex && !app.codex_models.is_empty() {
-        provider.ProviderCatalogEntry { kind, models: app.codex_models.clone() }
-    } else {
-        provider.catalog_entry(kind)
-    }
-    for id in app.registry.settings.get(kind).custom_models {
-        if entry.models.find_index({ m => m.slug == id }) is .None {
-            entry.models.push(provider.ProviderModel { slug: id.clone(), name: id.clone() })
-        }
-    }
-    entry
-}
-
-/// Take the account's model list, moving the draft off a model it does not offer.
-fn AppState.use_models(mut app: AppState, kind: provider.ProviderKind, models: Vec<provider.ProviderModel>) {
-    if kind != .Codex || models.is_empty() { return }
-    app.codex_models = models.clone()
-    if app.draft_provider == kind && app.entry(kind).models.find_index({ m => m.slug == app.draft_model }) is .None {
-        app.draft_model = app.codex_models[0].slug.clone()
-    }
+    if app.remote.is_on() { app.remote_catalog() } else { app.local_catalog() }
 }
 
 /// An app with a demo thread in a project at `cwd`, plus an empty second project.
 pub fn AppState.with_demo_data(move registry: backend.AdapterRegistry, cwd: str) -> AppState needs { std.sys.Clock } {
     let app = AppState.new(move registry)
-    let first = app.catalog()[0].kind
-    app.select_provider(first)
+    let first = app.catalog()[0].instance.clone()
+    app.select_instance(first)
     let title = std.path.file_name_in(std.path.host_flavor(), cwd) catch { _ => "workspace" }
     let project_id = app.create_project(title, cwd)
     app.create_project("playground", "/tmp/playground")
@@ -277,6 +248,7 @@ pub fn AppState.create_thread(mut app: AppState, project_id: str) -> Option<str>
         project_id: project_id.clone(),
         title: present.DEFAULT_THREAD_TITLE.clone(),
         provider: app.draft_provider,
+        instance: app.draft_instance.clone(),
         model: app.draft_model.clone(),
         runtime_mode: app.draft_runtime,
         interaction_mode: app.draft_interaction,
@@ -298,22 +270,23 @@ pub fn AppState.active_thread(app: AppState) -> Option<view orchestration.Thread
 pub fn AppState.is_streaming(app: AppState) -> bool { app.active_turn.is_some() || app.remote_running() }
 
 /// Whether the active draft provider is backed by a real CLI.
-pub fn AppState.provider_is_real(app: AppState) -> bool { app.registry.is_real(app.draft_provider) }
+pub fn AppState.provider_is_real(app: AppState) -> bool { app.registry.is_real(app.draft_instance) }
 
-/// The detected login of a provider.
-pub fn AppState.login(app: AppState, kind: provider.ProviderKind) -> backend.LoginStatus {
+/// The detected login of a provider instance.
+pub fn AppState.login(app: AppState, instance: str) -> backend.LoginStatus {
     for entry in app.logins {
-        if entry.0 == kind { return entry.1.clone() }
+        if entry.0 == instance { return entry.1.clone() }
     }
     .Unknown
 }
 
-/// The session to continue: the thread's last one, if the same provider made it.
-fn AppState.resume_id(app: AppState, thread_id: str, kind: provider.ProviderKind) -> Option<str> {
+/// The session to continue: the thread's last one, if the same instance made it in the config folder
+/// it uses now.
+fn AppState.resume_id(app: AppState, thread_id: str, instance: str) -> Option<str> {
     let model = app.engine.model()
     let .Some(thread) = model.thread(thread_id) else { return .None }
     let .Some(session) = thread.session else { return .None }
-    if session.provider == kind { session.resume_id.clone() } else { .None }
+    if session.belongs_to(instance, app.registry.config_folder(instance)) { session.resume_id.clone() } else { .None }
 }
 
 /// The working directory for a thread's project.
@@ -349,17 +322,19 @@ pub fn AppState.submit_composer(mut app: AppState) needs { std.sys.Clock } {
         app.status = .Some("A turn is already running")
         return
     }
-    if !app.enabled(app.draft_provider) {
-        app.status = .Some("${app.draft_provider.display_name()} is disabled in /settings")
+    if app.unsendable_images() is .Some(reason) {
+        app.status = .Some(reason)
         return
     }
-    if app.unsendable_images() is .Some(reason) {
+    if app.instance_problem(app.draft_instance) is .Some(reason) {
         app.status = .Some(reason)
         return
     }
     let .Some(thread_id) = app.ensure_thread() else { return }
 
     let kind = app.draft_provider
+    let instance = app.draft_instance.clone()
+    let home = app.registry.config_folder(instance)
     let user_msg_id = app.engine.mint_id("msg")
 
     // Give the thread a title from its first prompt if it's still the default.
@@ -380,6 +355,8 @@ pub fn AppState.submit_composer(mut app: AppState) needs { std.sys.Clock } {
         message_id: user_msg_id,
         text: text.clone(),
         provider: kind,
+        instance: instance.clone(),
+        home: home.clone(),
         model: app.draft_model.clone(),
         runtime_mode: app.draft_runtime,
         interaction_mode: app.draft_interaction,
@@ -394,15 +371,17 @@ pub fn AppState.submit_composer(mut app: AppState) needs { std.sys.Clock } {
 
     let assistant_message_id = app.engine.mint_id("msg")
     app.pending_turn = .Some(PendingTurn {
-        adapter: app.registry.adapter(kind),
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        adapter: app.registry.adapter(instance),
         request: backend.TurnRequest {
             prompt: text.clone(),
             cwd: app.thread_cwd(thread_id),
             model: app.draft_model.clone(),
             runtime_mode: app.draft_runtime,
             interaction_mode: app.draft_interaction,
-            resume: app.resume_id(thread_id, kind),
-            setup: .Some(app.registry.setup(kind, app.draft_model)),
+            resume: app.resume_id(thread_id, instance),
+            setup: .Some(app.registry.setup(instance, app.draft_model)),
             images: app.turn_images(),
         },
     })
@@ -412,13 +391,15 @@ pub fn AppState.submit_composer(mut app: AppState) needs { std.sys.Clock } {
         assistant_message_id,
         assistant_started: false,
         provider: kind,
+        instance: instance.clone(),
+        home,
         runtime_mode: app.draft_runtime,
     })
     app.composer = ""
     app.images.list = []
     app.timeline_scroll = SCROLL_BOTTOM
-    let suffix = if app.registry.is_real(kind) { "" } else { " (offline demo)" }
-    app.status = .Some("${kind.display_name()} is working…$suffix")
+    let suffix = if app.registry.is_real(instance) { "" } else { " (offline demo)" }
+    app.status = .Some("${app.instance_name(instance)} is working…$suffix")
 }
 
 /// Take the turn waiting to be started, if any.
@@ -427,16 +408,16 @@ pub fn AppState.take_pending(mut app: AppState) -> Option<PendingTurn> { std.mem
 /// Apply one streamed provider event to the active turn. Events that arrive with
 /// no active turn are ignored.
 pub fn AppState.apply_provider_event(mut app: AppState, event: backend.ProviderEvent) needs { std.sys.Clock } {
-    if event is .LoginDetected { kind, status } {
-        app.set_login(kind, status)
+    if event is .LoginDetected { instance, status } {
+        app.set_login(instance, status)
         return
     }
-    if event is .CliDetected { kind, available } {
-        app.registry.set_available(kind, available)
+    if event is .CliDetected { instance, available } {
+        app.registry.set_available(instance, available)
         return
     }
-    if event is .ModelsDetected { kind, models } {
-        app.use_models(kind, models.clone())
+    if event is .ModelsDetected { instance, models } {
+        app.use_models(instance, models.clone())
         return
     }
     if event is .ApprovalRequested { id, summary } {
@@ -457,6 +438,8 @@ pub fn AppState.apply_provider_event(mut app: AppState, event: backend.ProviderE
                     last_error: .None,
                     updated_at: 0,
                     resume_id: session_id.clone(),
+                    instance: provider.instance_for_log(active.instance, active.provider),
+                    home: .Some(active.home.clone()),
                 },
             })
         }
@@ -538,15 +521,11 @@ fn AppState.apply_inline_command(mut app: AppState, text: str) -> bool needs { s
         return true
     }
     if text.starts_with("/provider ") {
-        if provider.ProviderKind.from_id(text[10..text.len()].clone()) is .Some(kind) {
-            if app.catalog().find_index({ entry => entry.kind == kind }) is .None {
-                app.status = .Some(if app.enabled(kind) { "${kind.display_name()} is not installed" } else { "${kind.display_name()} is disabled in /settings" })
-                return true
-            }
-            app.select_provider(kind)
-            app.status = .Some("Provider: ${kind.display_name()}")
-            return true
-        }
+        if app.pick_provider(text[10..text.len()]) { return true }
+    }
+    if text.trim() == "/diff" {
+        app.open_diff()
+        return true
     }
     if text.trim() == "/settings" {
         app.open_settings()
@@ -572,11 +551,8 @@ fn AppState.set_runtime(mut app: AppState, mode: provider.RuntimeMode) {
     app.status = .Some("Runtime: ${mode.label()}")
 }
 
-/// Select the draft provider and reset to its default model.
-pub fn AppState.select_provider(mut app: AppState, kind: provider.ProviderKind) {
-    app.draft_provider = kind
-    app.draft_model = app.entry(kind).default_model().slug
-}
+/// Select the default instance of a provider and reset to its default model.
+pub fn AppState.select_provider(mut app: AppState, kind: provider.ProviderKind) { app.select_instance(kind.id()) }
 
 /// The ids of the threads in the selected project.
 fn AppState.project_threads(app: AppState) -> Vec<str> {
@@ -599,6 +575,8 @@ pub fn AppState.step_thread(mut app: AppState, forward: bool) {
         .None => if forward { 0 } else { count - 1 }
     }
     app.selected_thread = .Some(threads[next].clone())
+    app.follow_selected()
+    app.set_unread(threads[next], false)
     app.timeline_scroll = SCROLL_BOTTOM
 }
 
@@ -607,6 +585,8 @@ pub fn AppState.jump_thread(mut app: AppState, index: u64) {
     let threads = app.project_threads()
     if index >= threads.len() { return }
     app.selected_thread = .Some(threads[index].clone())
+    app.follow_selected()
+    app.set_unread(threads[index], false)
     app.timeline_scroll = SCROLL_BOTTOM
 }
 
@@ -646,7 +626,7 @@ pub fn AppState.run_command(mut app: AppState, command: str) needs { std.sys.Clo
         "thread.menu" => app.open_current_menu(false)
         "project.menu" => app.open_current_menu(true)
         "archived.show" => app.open_archived()
-        "diff.toggle" => { app.status = .Some("Diff view is not implemented in this build") }
+        "diff.toggle" => app.toggle_diff()
         "editor.openFavorite" => { app.status = .Some("No external editor configured") }
         "settings.open" => app.open_settings()
         "connections.open" => app.open_connections()
@@ -675,10 +655,10 @@ fn AppState.toggle_model_picker(mut app: AppState) {
         return
     }
     // Position the picker on the current draft selection.
-    let kind = app.draft_provider
+    let instance = app.draft_instance.clone()
     let slug = app.draft_model.clone()
     let catalog = app.catalog()
-    app.model_picker_provider = catalog.find_index { entry => entry.kind == kind } ?? 0
+    app.model_picker_provider = catalog.find_index { entry => entry.instance == instance } ?? 0
     app.model_picker_model = catalog[app.model_picker_provider].models.find_index { m => m.slug == slug } ?? 0
     app.overlay = .ModelPicker
 }
@@ -699,9 +679,9 @@ fn AppState.model_picker_jump(mut app: AppState, index: u64) {
 pub fn AppState.commit_model_picker(mut app: AppState) {
     let catalog = app.catalog()
     if app.model_picker_provider < catalog.len() {
-        app.select_provider(catalog[app.model_picker_provider].kind)
+        app.select_instance(catalog[app.model_picker_provider].instance)
         app.model_picker_jump(app.model_picker_model)
     }
     app.overlay = .None
-    app.status = .Some("${app.draft_provider.display_name()} · ${app.draft_model}")
+    app.status = .Some("${app.instance_name(app.draft_instance)} · ${app.draft_model}")
 }

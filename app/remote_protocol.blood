@@ -65,10 +65,15 @@ struct WireTurn {
     assistantMessageId: Option<str> = .None,
 }
 
+/// A finished turn whose changes the server recorded.
+@derive(std.Json)
+struct WireCheckpoint { turnId: str, checkpointTurnCount: u64, status: str = "ready" }
+
 @derive(std.Json)
 struct WireSession {
     status: str,
     providerName: Option<str> = .None,
+    providerInstanceId: Option<str> = .None,
     runtimeMode: str = "",
     activeTurnId: Option<str> = .None,
     lastError: Option<str> = .None,
@@ -86,6 +91,7 @@ struct WireThread {
     latestTurn: Option<WireTurn> = .None,
     messages: Vec<WireMessage> = [],
     activities: Vec<WireActivity> = [],
+    checkpoints: Vec<WireCheckpoint> = [],
     session: Option<WireSession> = .None,
     createdAt: str = "",
     updatedAt: str = "",
@@ -118,9 +124,19 @@ struct MessagePush { data: WireMessageEvent }
 @derive(Eq, Show)
 struct RemoteApproval { thread_id: str, request_id: str, summary: str }
 
+/// The turn count of a thread after one of its turns.
+@derive(Eq, Show)
+struct RemoteCheckpoint { thread_id: str, turn_id: str, count: u64 }
+
 /// The server's state, as b1code shows it.
 @derive(Eq, Show)
-struct RemoteSnapshot { model: orchestration.ReadModel, approvals: Vec<RemoteApproval> }
+struct RemoteSnapshot { model: orchestration.ReadModel, approvals: Vec<RemoteApproval>, checkpoints: Vec<RemoteCheckpoint> = [] }
+
+@derive(std.Json)
+struct WireDiff { diff: str }
+
+@derive(std.Json)
+struct DiffAnswer { result: WireDiff }
 
 fn iso_ms(text: str) -> u64 {
     let at = std.time.parse_rfc3339(text) catch { _ => return 0 }
@@ -140,6 +156,12 @@ fn wire_provider(thread: WireThread) -> provider.ProviderKind {
         if provider.ProviderKind.from_id(name) is .Some(kind) { return kind }
     }
     if thread.model.lower().starts_with("claude") { .ClaudeAgent } else { .Codex }
+}
+
+/// The provider instance of a thread, which only its session names.
+fn wire_instance(thread: WireThread, kind: provider.ProviderKind) -> str {
+    if thread.session is .Some(session) && session.providerInstanceId is .Some(id) && provider.is_instance_id(id) { return id.clone() }
+    kind.id()
 }
 
 fn read_message(message: WireMessage) -> orchestration.Message {
@@ -162,7 +184,7 @@ fn read_message(message: WireMessage) -> orchestration.Message {
     }
 }
 
-fn read_session(session: WireSession, kind: provider.ProviderKind) -> orchestration.Session {
+fn read_session(session: WireSession, kind: provider.ProviderKind, instance: str) -> orchestration.Session {
     orchestration.Session {
         status: match session.status {
             "starting" => .Starting
@@ -179,6 +201,7 @@ fn read_session(session: WireSession, kind: provider.ProviderKind) -> orchestrat
         last_error: session.lastError.clone(),
         updated_at: iso_ms(session.updatedAt),
         resume_id: .None,
+        instance: instance.clone(),
     }
 }
 
@@ -240,11 +263,13 @@ fn open_approvals(thread: WireThread) -> Vec<RemoteApproval> {
 
 fn read_thread(thread: WireThread) -> orchestration.Thread {
     let kind = wire_provider(thread)
+    let instance = wire_instance(thread, kind)
     orchestration.Thread {
         id: thread.id.clone(),
         project_id: thread.projectId.clone(),
         title: plain(thread.title),
         provider: kind,
+        instance,
         model: plain(thread.model),
         runtime_mode: wire_runtime(thread.runtimeMode),
         interaction_mode: if thread.interactionMode == "plan" { .Plan } else { .Default },
@@ -259,7 +284,7 @@ fn read_thread(thread: WireThread) -> orchestration.Thread {
             }
         },
         latest_turn: read_turn(thread),
-        session: if thread.session is .Some(session) { .Some(read_session(session, kind)) } else { .None },
+        session: if thread.session is .Some(session) { .Some(read_session(session, kind, instance)) } else { .None },
         archived: thread.archivedAt.is_some(),
         created_at: iso_ms(thread.createdAt),
         updated_at: iso_ms(thread.updatedAt),
@@ -271,6 +296,7 @@ fn read_snapshot(text: str) -> RemoteSnapshot fails { std.json.Bad } {
     let answer: SnapshotAnswer = std.json.decode(text)?
     let model = orchestration.ReadModel { snapshot_sequence: answer.result.snapshotSequence }
     let approvals: Vec<RemoteApproval> = []
+    let checkpoints: Vec<RemoteCheckpoint> = []
     for project in answer.result.projects {
         if project.deletedAt.is_some() { continue }
         model.projects.push(orchestration.Project {
@@ -285,8 +311,15 @@ fn read_snapshot(text: str) -> RemoteSnapshot fails { std.json.Bad } {
         if thread.deletedAt.is_some() { continue }
         model.threads.push(read_thread(thread))
         for approval in open_approvals(thread) { approvals.push(approval.clone()) }
+        let from = checkpoints.len()
+        for point in thread.checkpoints {
+            // A stand-in until the server has taken the checkpoint, which then has the same count.
+            if point.status == "missing" { continue }
+            checkpoints.push(RemoteCheckpoint { thread_id: thread.id.clone(), turn_id: point.turnId.clone(), count: point.checkpointTurnCount })
+        }
+        std.sort.sort_by_key(mut checkpoints[from..checkpoints.len()], { point => point.count })
     }
-    RemoteSnapshot { model, approvals }
+    RemoteSnapshot { model, approvals, checkpoints }
 }
 
 /// The first line of a server error, without the class name and stack trace the server adds.
@@ -385,7 +418,7 @@ fn wire_command(command: orchestration.Command, command_id: str, now: u64) -> Op
             o.put("interactionMode", interaction_mode.label())
             o.put("createdAt", iso_time(now))
         }
-        .ThreadTurnStart { thread_id, message_id, text, provider: kind, model, runtime_mode, interaction_mode, .. } => {
+        .ThreadTurnStart { thread_id, message_id, text, provider: kind, instance, model, runtime_mode, interaction_mode, .. } => {
             let message = WireObject {}
             message.put("messageId", message_id)
             message.put("role", "user")
@@ -396,6 +429,12 @@ fn wire_command(command: orchestration.Command, command_id: str, now: u64) -> Op
             o.raw("message", message.done())
             o.put("provider", if kind == .ClaudeAgent { "claudeAgent" } else { "codex" })
             o.put("model", model)
+            if !instance.is_empty() && instance != kind.id() {
+                let selection = WireObject {}
+                selection.put("instanceId", instance)
+                selection.put("model", model)
+                o.raw("modelSelection", selection.done())
+            }
             o.put("assistantDeliveryMode", "streaming")
             o.put("runtimeMode", runtime_mode.label())
             o.put("interactionMode", interaction_mode.label())

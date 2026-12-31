@@ -1,8 +1,8 @@
 // The provider settings file: `settings.json` in the data directory (`B1CODE_HOME`, see
 // `input.TuiPaths.home_dir`). t1code keeps these settings on its server; b1code has none.
 //
-// The file is read at startup and again, under a lock, for every write. So a provider changed by
-// another instance in the meantime keeps that change, and a file with parts that cannot be read is
+// The file is read at startup and again, under a lock, for every write. So an instance changed by
+// another b1code in the meantime keeps that change, and a file with parts that cannot be read is
 // copied before it is replaced.
 namespace app
 
@@ -52,6 +52,8 @@ fn AppState.save_settings(mut app: AppState) needs { std.sys.Clock, std.sys.Fs }
         try {
             let merged = write_settings(next, app.registry.settings)?
             next.saved = merged.clone()
+            // Another b1code changed instances too: look for those as well.
+            if merged != app.registry.settings { app.settings.recheck = true }
             app.registry.settings = merged
         } catch { e => failure = .Some("⚠ Could not save the provider settings ($e)") }
         if failure.is_some() { app.status = failure }
@@ -59,7 +61,7 @@ fn AppState.save_settings(mut app: AppState) needs { std.sys.Clock, std.sys.Fs }
     app.settings.store = .Some(next)
 }
 
-/// Write `ours`, with the providers not changed since `store.saved` as they are in the file now.
+/// Write `ours`, with the instances not changed since `store.saved` as they are in the file now.
 /// Returns what was written.
 fn write_settings(store: SettingsStore, ours: backend.CliSettings) -> backend.CliSettings needs {
     std.sys.Clock, std.sys.Fs,
@@ -71,9 +73,7 @@ fn write_settings(store: SettingsStore, ours: backend.CliSettings) -> backend.Cl
     if std.sys.Fs.exists(store.path)? {
         let current = backend.decode_settings(settings_text(store.path)?)
         if current.intact {
-            for kind in backend.configurable_providers() {
-                if ours.get(kind) == store.saved.get(kind) { merged.set(kind, current.settings.get(kind)) }
-            }
+            merged = ours.merged(store.saved, current.settings)
         } else {
             let copy = "${store.path}.corrupt-${now_ms()}"
             std.sys.Fs.copy_file_with(store.path, copy, std.sys.CopyOptions { overwrite: .FailIfExists })?

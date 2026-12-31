@@ -16,6 +16,7 @@ struct ParkedLocal {
     selected_project: Option<str>,
     selected_thread: Option<str>,
     expanded_projects: std.BTreeSet<str>,
+    draft_instance: str,
     draft_provider: provider.ProviderKind,
     draft_model: str,
     draft_runtime: provider.RuntimeMode,
@@ -34,6 +35,8 @@ struct RemoteLink {
     /// Whether the server's state has arrived.
     loaded: bool = false,
     approvals: Vec<RemoteApproval> = [],
+    /// Empty until the server has told them (remote_instances.blood).
+    instances: Vec<RemoteInstance> = [],
     /// Requests answered here that the server still lists.
     answered: Vec<str> = [],
     sent: Vec<SentBatch> = [],
@@ -92,6 +95,7 @@ fn AppState.connect_server(mut app: AppState, server: SavedServer) {
         selected_project: std.mem.take(mut app.selected_project),
         selected_thread: std.mem.take(mut app.selected_thread),
         expanded_projects: std.mem.replace(mut app.expanded_projects, std.BTreeSet.new()),
+        draft_instance: app.draft_instance.clone(),
         draft_provider: app.draft_provider,
         draft_model: app.draft_model.clone(),
         draft_runtime: app.draft_runtime,
@@ -113,24 +117,20 @@ fn AppState.disconnect_server(mut app: AppState) {
     app.approval_answer = .None
     let ParkedLocal {
         engine, store, selected_project, selected_thread, expanded_projects,
-        draft_provider, draft_model, draft_runtime, draft_interaction,
+        draft_instance, draft_provider, draft_model, draft_runtime, draft_interaction,
     } = local
     app.engine = engine
     app.store = store
     app.selected_project = selected_project
     app.selected_thread = selected_thread
     app.expanded_projects = expanded_projects
+    app.draft_instance = draft_instance
     app.draft_provider = draft_provider
     app.draft_model = draft_model
     app.draft_runtime = draft_runtime
     app.draft_interaction = draft_interaction
     app.timeline_scroll = SCROLL_BOTTOM
     app.status = .Some("Local mode")
-}
-
-/// The providers a server accepts. Whether they are installed there is not known here.
-fn AppState.remote_catalog(app: AppState) -> Vec<provider.ProviderCatalogEntry> {
-    [app.entry(.Codex), app.entry(.ClaudeAgent)]
 }
 
 /// Whether the selected thread of a server has a running turn.
@@ -175,13 +175,19 @@ fn AppState.submit_remote(mut app: AppState, text: str) needs { std.sys.Clock } 
         app.status = .Some("Select a project of the server first")
         return
     }
+    // A conversation cannot change its provider instance.
+    let instance = app.draft_instance.clone()
+    if app.active_thread() is .Some(open) && !open.messages.is_empty() { instance = open.instance.clone() }
+    if app.instance_problem(instance) is .Some(reason) {
+        app.status = .Some(reason)
+        return
+    }
     let .Some(thread_id) = app.ensure_thread() else { return }
     let .Some(found) = app.active_thread() else { return }
     let thread = found.to_owned()
 
-    // A conversation cannot change its provider.
     let kind = if thread.messages.is_empty() { app.draft_provider } else { thread.provider }
-    let model = if kind == app.draft_provider { app.draft_model.clone() } else { thread.model.clone() }
+    let model = if instance == app.draft_instance { app.draft_model.clone() } else { thread.model.clone() }
     let runtime = app.draft_runtime
     let title: Option<str> = if thread.messages.is_empty() && thread.title == present.DEFAULT_THREAD_TITLE {
         .Some(present.truncate_title(text, 50))
@@ -203,6 +209,7 @@ fn AppState.submit_remote(mut app: AppState, text: str) needs { std.sys.Clock } 
         message_id: app.engine.mint_id("msg"),
         text: text.clone(),
         provider: kind,
+        instance: instance.clone(),
         model,
         runtime_mode: runtime,
         interaction_mode: app.draft_interaction,
@@ -217,7 +224,7 @@ fn AppState.submit_remote(mut app: AppState, text: str) needs { std.sys.Clock } 
     app.remote.link.prompt = text.clone()
     app.composer = ""
     app.timeline_scroll = SCROLL_BOTTOM
-    app.status = .Some("${kind.display_name()} is working on the server… Esc interrupts")
+    app.status = .Some("${app.instance_name(instance)} is working on the server… Esc interrupts")
 }
 
 /// Stop the selected thread's turn. Returns false when no turn runs on a server.
@@ -302,7 +309,7 @@ fn AppState.settle_remote_selection(mut app: AppState) {
     app.selected_thread = .None
     let projects = app.engine.model().projects
     app.selected_project = if projects.is_empty() { .None } else { .Some(projects[0].id.clone()) }
-    if app.draft_provider != .Codex && app.draft_provider != .ClaudeAgent { app.select_provider(.Codex) }
+    app.settle_remote_draft()
 }
 
 /// Fold one report into the state.
@@ -324,7 +331,8 @@ fn AppState.apply_remote_report(mut app: AppState, move report: RemoteReport) ne
         }
         .Snapshot { snapshot, done } => {
             let first = !app.remote.link.loaded
-            let RemoteSnapshot { model, approvals } = snapshot
+            let RemoteSnapshot { model, approvals, checkpoints } = snapshot
+            app.diff.checkpoints = checkpoints
             app.remote.link.loaded = true
             app.remote.link.approvals = approvals
             app.remote.link.sent.retain { batch => !done.contains(batch.id) }
@@ -333,7 +341,9 @@ fn AppState.apply_remote_report(mut app: AppState, move report: RemoteReport) ne
             settle = first || (app.remote.link.sent.is_empty() && app.remote.link.queued.is_empty())
             if first || app.status_is_waiting() { app.status = .Some("Connected to ${app.remote.link.label}") }
         }
+        .Instances(instances) => app.use_remote_instances(instances)
         .Message { thread_id, message } => app.engine.mirror_message(thread_id, message)
+        .Diff { id, outcome } => app.show_diff_answer(id, outcome)
         .BatchFailed { batch, reason } => {
             app.status = .Some("⚠ ${app.remote.link.label}: $reason")
             // Ask again if the failed command was an answer.

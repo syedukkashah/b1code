@@ -1,0 +1,111 @@
+// The provider instances of a T3 Code server: `server.getConfig` gives them, and
+// `server.configUpdated` again when they change. The schema is `ServerProvider` in t1code
+// `packages/contracts/src/server.ts`. A server without them has the two default ones.
+namespace app
+
+const REQUEST_CONFIG: str = "{\"_tag\":\"server.getConfig\"}"
+const CONFIG_CHANNEL: str = "server.configUpdated"
+
+@derive(Eq, Show)
+struct RemoteInstance {
+    id: str,
+    kind: provider.ProviderKind,
+    name: str,
+    login: backend.LoginStatus,
+    /// Enabled and installed.
+    usable: bool,
+    models: Vec<provider.ProviderModel>,
+}
+
+fn RemoteLink.instance(l: RemoteLink, id: str) -> Option<RemoteInstance> {
+    for i in l.instances { if i.id == id { return .Some(i.clone()) } }
+    .None
+}
+
+fn flag(value: std.json.Value, key: str) -> bool {
+    if value.get_view(key) is .Some(found) { found.as_bool() ?? false } else { false }
+}
+
+/// The instances in the member `holder` of a message, or `.None` if it has none. Those of providers
+/// that b1code cannot start turns for on a server are left out.
+fn read_instances(text: str, holder: str) -> Option<Vec<RemoteInstance>> {
+    let root = std.json.Value.parse(text) catch { _ => return .None }
+    let .Some(config) = root.get_view(holder) else { return .None }
+    let .Some(list) = config.get_view("providerInstances") else { return .None }
+    let found: Vec<RemoteInstance> = []
+    let i: u64 = 0
+    while list.at_view(i) is .Some(item) {
+        i += 1
+        let id = payload_text(item, "instanceId")
+        let .Some(kind) = provider.ProviderKind.from_id(payload_text(item, "driver")) else { continue }
+        if !provider.is_instance_id(id) || (kind != .Codex && kind != .ClaudeAgent) { continue }
+        let name = plain(payload_text(item, "displayName")).trim().clone()
+        if name.is_empty() { name = if id == kind.id() { kind.display_name() } else { id.clone() } }
+        let installed = flag(item, "installed")
+        found.push(RemoteInstance {
+            id,
+            kind,
+            name,
+            login: if installed { read_login(item) } else { .NotInstalled },
+            usable: installed && flag(item, "enabled") && payload_text(item, "availability") != "unavailable",
+            models: read_models(item, kind),
+        })
+    }
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+/// The login, without the email address the server may add.
+fn read_login(item: std.json.Value) -> backend.LoginStatus {
+    let .Some(auth) = item.get_view("auth") else { return .Unknown }
+    match payload_text(auth, "status") {
+        "unauthenticated" => .LoggedOut
+        "authenticated" => {
+            let plan = plain(payload_text(auth, "label")).trim().clone()
+            .LoggedIn { plan: if plan.is_empty() || plan.contains("@") { .None } else { .Some(plan) } }
+        }
+        _ => .Unknown
+    }
+}
+
+fn read_models(item: std.json.Value, kind: provider.ProviderKind) -> Vec<provider.ProviderModel> {
+    let models: Vec<provider.ProviderModel> = []
+    if item.get_view("models") is .Some(list) {
+        let i: u64 = 0
+        while list.at_view(i) is .Some(model) {
+            i += 1
+            let slug = payload_text(model, "slug")
+            if slug.is_empty() || plain(slug) != slug { continue }
+            let name = plain(payload_text(model, "name"))
+            models.push(provider.ProviderModel { name: if name.is_empty() { slug.clone() } else { name }, slug })
+        }
+    }
+    if models.is_empty() { provider.catalog_entry(kind).models } else { models }
+}
+
+/// The instances a server accepts turns for. Until they are known, the two providers it must have.
+fn AppState.remote_catalog(app: AppState) -> Vec<provider.ProviderCatalogEntry> {
+    let entries: Vec<provider.ProviderCatalogEntry> = []
+    for i in app.remote.link.instances {
+        if i.usable { entries.push(provider.ProviderCatalogEntry { kind: i.kind, models: i.models.clone(), instance: i.id.clone() }) }
+    }
+    if entries.is_empty() { [app.entry("codex"), app.entry("claudeAgent")] } else { entries }
+}
+
+/// Take the server's list, and the draft with it.
+fn AppState.use_remote_instances(mut app: AppState, instances: Vec<RemoteInstance>) {
+    let first = app.remote.link.instances.is_empty()
+    app.remote.link.instances = instances.clone()
+    if first { app.follow_selected() }
+    app.settle_remote_draft()
+}
+
+/// Move a draft that no thread with messages binds to something the server offers.
+fn AppState.settle_remote_draft(mut app: AppState) {
+    if app.active_thread() is .Some(thread) && !thread.messages.is_empty() { return }
+    let catalog = app.catalog()
+    let .Some(at) = catalog.find_index({ entry => entry.instance == app.draft_instance }) else {
+        app.select_instance(catalog[0].instance)
+        return
+    }
+    if catalog[at].models.find_index({ m => m.slug == app.draft_model }).is_none() { app.select_instance(catalog[at].instance) }
+}

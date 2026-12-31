@@ -1,6 +1,6 @@
 // The sidebar's rows and what can be done with them: menus for threads and projects, the delete
 // confirmation and the list of archived items. Ported from t1code `sidebarContextMenu.ts`, without
-// the entries that need a clipboard, an editor or a rename prompt. t1code cannot archive a project;
+// the entries that open an editor or a file manager. t1code cannot archive a project;
 // here a project can be archived like a thread.
 //
 // Every menu opens by right click (mouse.blood) and by key: M in the sidebar, or the command palette.
@@ -14,10 +14,16 @@ const ARCHIVED_WIDTH: u64 = 64
 
 /// What a menu or a confirmation is about.
 @derive(Eq, Show)
-pub enum SidebarItem { Project(str), Thread(str) }
+pub enum SidebarItem {
+    Project(str), Thread(str),
+    /// Several selected threads (thread_select.blood). Never a row of the list.
+    Threads(Vec<str>),
+}
 
 @derive(Copy, Eq, Show)
-pub enum SidebarAction { Open, NewThread, ToggleExpanded, Archive, Unarchive, Delete, ShowArchived }
+pub enum SidebarAction {
+    Open, Rename, MarkUnread, CopyPath, CopyThreadId, NewThread, ToggleExpanded, Archive, Unarchive, Delete, ShowArchived,
+}
 
 /// The popup the sidebar has open. It takes all keys and clicks.
 @derive(Eq, Show)
@@ -27,6 +33,8 @@ pub enum SidebarPopup {
     Menu { item: SidebarItem, index: u64, at: Option<(u64, u64)> },
     Confirm { item: SidebarItem, yes: bool },
     Archived { index: u64 },
+    /// The title being typed, split at the cursor (thread_rename.blood).
+    Rename { thread_id: str, before: str, after: str },
 }
 
 @derive(Eq, Show)
@@ -39,6 +47,10 @@ pub struct SidebarState {
     /// The selection that was last scrolled into view.
     shown_project: Option<str> = .None,
     shown_thread: Option<str> = .None,
+    selection: ThreadSelection = ThreadSelection {},
+    unread: UnreadThreads = UnreadThreads {},
+    /// Texts the event loop must hand to the clipboard worker.
+    copies: Vec<CopyJob> = [],
 }
 
 // --- Rows ---
@@ -104,6 +116,8 @@ fn AppState.select_thread(mut app: AppState, thread_id: str) {
     app.expanded_projects.insert(project_id.clone())
     app.selected_project = .Some(project_id)
     app.selected_thread = .Some(thread_id.clone())
+    app.follow_selected()
+    app.set_unread(thread_id, false)
     app.timeline_scroll = SCROLL_BOTTOM
     app.focus = .Threads
 }
@@ -123,11 +137,12 @@ fn AppState.step_project(mut app: AppState, forward: bool) {
     app.selected_project = .Some(ids[next].clone())
 }
 
-/// The item the sidebar keys act on.
+/// The item the sidebar keys act on: in the thread list the selected threads, if there are any.
 fn AppState.current_sidebar_item(app: AppState, projects: bool) -> Option<SidebarItem> {
     if projects {
         if app.selected_project is .Some(id) { .Some(.Project(id.clone())) } else { .None }
     } else {
+        if threads_item(selected_threads(app)) is .Some(item) { return .Some(item) }
         if app.selected_thread is .Some(id) { .Some(.Thread(id.clone())) } else { .None }
     }
 }
@@ -140,6 +155,7 @@ fn item_title(app: AppState, item: SidebarItem) -> Option<str> {
     match item {
         .Project(id) => if model.project(id) is .Some(project) { .Some(one_row(project.title)) } else { .None }
         .Thread(id) => if model.thread(id) is .Some(thread) { .Some(one_row(thread.title)) } else { .None }
+        .Threads(ids) => .Some(count_threads(ids.len()))
     }
 }
 
@@ -150,20 +166,33 @@ fn is_archived(app: AppState, item: SidebarItem) -> bool {
     match item {
         .Project(id) => if model.project(id) is .Some(project) { project.archived } else { false }
         .Thread(id) => if model.thread(id) is .Some(thread) { thread.archived } else { false }
+        .Threads(_) => false
     }
 }
 
 fn menu_actions(app: AppState, item: SidebarItem) -> Vec<SidebarAction> {
-    if is_archived(app, item) { return [.Unarchive, .Delete] }
+    if is_archived(app, item) {
+        if item is .Thread(_) { return [.Unarchive, .Rename, .CopyPath, .CopyThreadId, .Delete] }
+        return [.Unarchive, .Delete]
+    }
     match item {
         .Project(_) => [.NewThread, .ToggleExpanded, .Archive, .Delete, .ShowArchived]
-        .Thread(_) => [.Open, .Archive, .Delete, .ShowArchived]
+        .Thread(_) => [.Open, .Rename, .MarkUnread, .CopyPath, .CopyThreadId, .Archive, .Delete, .ShowArchived]
+        .Threads(_) => [.MarkUnread, .Archive, .Delete]
     }
 }
 
 fn action_label(app: AppState, item: SidebarItem, action: SidebarAction) -> str {
+    if item is .Threads(ids) {
+        let verb = if action == .MarkUnread { "Mark unread" } else if action == .Archive { "Archive" } else { "Delete" }
+        return "$verb (${ids.len()})"
+    }
     match action {
         .Open => "Open thread"
+        .Rename => "Rename thread…"
+        .MarkUnread => "Mark unread"
+        .CopyPath => "Copy path"
+        .CopyThreadId => "Copy thread ID"
         .NewThread => "New thread"
         .ToggleExpanded => {
             let open = if item is .Project(id) { app.expanded_projects.contains(id) } else { false }
@@ -204,6 +233,14 @@ fn AppState.run_sidebar_action(mut app: AppState, item: SidebarItem, action: Sid
             app.select_thread(id)
             app.focus = .Composer
         }
+        .Rename => if item is .Thread(id) { app.open_rename(id) }
+        .MarkUnread => match item {
+            .Thread(id) => app.mark_unread([id.clone()])
+            .Threads(ids) => app.mark_unread(ids)
+            .Project(_) => ()
+        }
+        .CopyPath => if item is .Thread(id) { app.copy_thread_path(id) }
+        .CopyThreadId => if item is .Thread(id) { app.copy_text(one_row(id), "Thread ID copied") }
         .NewThread => if item is .Project(id) {
             app.create_thread(id)
             app.timeline_scroll = SCROLL_BOTTOM
@@ -222,6 +259,11 @@ fn AppState.run_sidebar_action(mut app: AppState, item: SidebarItem, action: Sid
 
 /// Ask before deleting. The answer starts on Cancel, so a second Enter deletes nothing.
 fn AppState.confirm_delete(mut app: AppState, item: SidebarItem) {
+    if item is .Threads(ids) && count_idle(app, ids).0 == 0 {
+        app.sidebar.popup = .None
+        app.status = .Some("Running threads cannot be deleted")
+        return
+    }
     app.sidebar.popup = .Confirm { item: item.clone(), yes: false }
 }
 
@@ -230,6 +272,7 @@ fn AppState.archive_item(mut app: AppState, item: SidebarItem) needs { std.sys.C
     let events = match item {
         .Project(id) => app.dispatch(.ProjectArchive { project_id: id.clone() })
         .Thread(id) => app.dispatch(.ThreadArchive { thread_id: id.clone() })
+        .Threads(ids) => return app.remove_threads(ids, .Archive)
     }
     // No event: dispatch failed and already set the status.
     if events.is_empty() { return }
@@ -242,11 +285,14 @@ fn AppState.unarchive_item(mut app: AppState, item: SidebarItem) needs { std.sys
     let events = match item {
         .Project(id) => app.dispatch(.ProjectUnarchive { project_id: id.clone() })
         .Thread(id) => app.dispatch(.ThreadUnarchive { thread_id: id.clone() })
+        // Archived threads are not in the list, so they cannot be selected.
+        .Threads(_) => return
     }
     if events.is_empty() { return }
     match item {
         .Project(id) => { app.selected_project = .Some(id.clone()) }
         .Thread(id) => app.select_thread(id)
+        .Threads(_) => ()
     }
     app.status = .Some("Unarchived \"$title\"")
 }
@@ -258,8 +304,10 @@ fn AppState.delete_item(mut app: AppState, item: SidebarItem) needs { std.sys.Cl
     let events = match item {
         .Project(id) => app.dispatch(.ProjectDelete { project_id: id.clone() })
         .Thread(id) => app.dispatch(.ThreadDelete { thread_id: id.clone() })
+        .Threads(ids) => return app.remove_threads(ids, .Delete)
     }
     if events.is_empty() { return }
+    if item is .Thread(id) { app.set_unread(id, false) }
     if item is .Project(id) { app.expanded_projects.remove(id) }
     app.leave_hidden_items()
     app.status = .Some(if item is .Project(_) { "Removed project \"$title\"" } else { "Deleted \"$title\"" })
@@ -321,6 +369,7 @@ fn handle_sidebar_popup(mut app: AppState, key: Key) -> bool needs { std.sys.Clo
                 _ => ()
             }
         }
+        .Rename { thread_id, before, after } => handle_rename_key(mut app, thread_id, before, after, key)
     }
     true
 }
@@ -330,7 +379,8 @@ fn AppState.answer_delete(mut app: AppState, item: SidebarItem, yes: bool) needs
     if yes { app.delete_item(item) }
 }
 
-/// The sidebar's own keys: M opens the menu, Delete asks to delete.
+/// The sidebar's own keys: M opens the menu, Delete asks to delete. For selecting several threads
+/// see `select_with_key`.
 fn handle_sidebar_item_key(mut app: AppState, key: Key) {
     let projects = app.focus == .Projects
     match key.code {
@@ -357,6 +407,7 @@ fn draw_sidebar_popup(mut app: AppState, mut v: tui.View<backend.ProviderEvent>,
         .Menu { item, index, at } => draw_menu(mut app, mut v, item, index, at, screen_width, screen_height)
         .Confirm { item, yes } => draw_confirm(mut app, mut v, item, yes, screen_width, screen_height)
         .Archived { index } => draw_archived(mut app, mut v, index, screen_width, screen_height)
+        .Rename { before, after, .. } => draw_rename(mut app, mut v, before, after, screen_width, screen_height)
     }
 }
 
@@ -377,7 +428,8 @@ fn draw_menu(
     let title = " ${item_title(app, item) ?? "Gone"} "
     let popup = boxed(.Some(span(title, palette.accent)), lines, width, height, palette.accent, palette.popup)
     let origin = at
-    if origin.is_none() && app.hits.find(.Item(item.clone())) is .Some(row) { origin = .Some((4, row + 1)) }
+    let row_item = if item is .Threads(ids) && !ids.is_empty() { SidebarItem.Thread(ids[0].clone()) } else { item.clone() }
+    if origin.is_none() && app.hits.find(.Item(row_item)) is .Some(row) { origin = .Some((4, row + 1)) }
     let (x, y) = origin ?? popup_origin(width, height, screen_width, screen_height)
     // Keep the whole menu on screen.
     let left = std.num.min(x, sub_sat(screen_width, width))
@@ -394,6 +446,7 @@ fn draw_confirm(
     let width = std.num.min(CONFIRM_WIDTH, screen_width)
     let inner = sub_sat(width, 4)
     let title = item_title(app, item) ?? ""
+    let listed: Vec<str> = []
     let (question, detail, verb) = match item {
         .Project(id) => {
             let count: u64 = 0
@@ -404,9 +457,15 @@ fn draw_confirm(
             ("Remove project \"$title\" and $threads?", "This cannot be undone. The files in the project folder are not touched.", "Remove")
         }
         .Thread(_) => ("Delete thread \"$title\"?", "This cannot be undone. Files in the project folder are not touched.", "Delete")
+        .Threads(ids) => {
+            let (question, rows) = confirm_threads_text(app, ids)
+            listed = rows
+            (question, "This cannot be undone. Files in the project folders are not touched.", "Delete")
+        }
     }
     let lines: Vec<Line> = []
     for row in wrap_cells(question, inner) { lines.push(line_of(span(" $row", palette.text))) }
+    for row in listed { lines.push(line_of(span(" ${take_cells(row, inner)}", palette.muted))) }
     for row in wrap_cells(detail, inner) { lines.push(line_of(span(" $row", palette.muted))) }
     lines.push(blank_line())
     let cancel = popup_row(" Cancel ", !yes, palette.text, palette, .ConfirmButton(false))
@@ -438,6 +497,7 @@ fn draw_archived(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, inde
         let text = match items[i] {
             .Project(_) => " $FOLDER_GLYPH $title"
             .Thread(id) => " · $title  (${thread_project_title(app, id)})"
+            .Threads(_) => title
         }
         lines.push(popup_row(fit_text(text, sub_sat(width, 2)), i == index, palette.text, palette, .ArchivedItem(i)))
     }

@@ -69,7 +69,7 @@ test "a disabled provider is not offered and gets no turns" {
         app.select_provider(.Codex)
         app.open_settings()
         settings_keys(mut app, [.Enter])
-        assert !app.enabled(.Codex)
+        assert !app.enabled("codex")
         assert app.draft_provider == .ClaudeAgent
         assert app.catalog().len() == 1
         assert app.settings.recheck
@@ -118,7 +118,7 @@ test "paths are typed, checked and passed to the turn" {
         app.open_settings()
         go_to(mut app, .Binary)
         settings_keys(mut app, [.Delete])
-        assert app.registry.settings.get(.ClaudeAgent).binary_path.is_empty()
+        assert app.registry.settings.get("claudeAgent").binary_path.is_empty()
     }
 }
 
@@ -137,7 +137,7 @@ test "custom models are offered, take options and can be removed" {
         settings_keys(mut app, [.Enter])
         assert app.settings.error.is_some()
         settings_keys(mut app, [.Esc])
-        let models = app.entry(.ClaudeAgent).models
+        let models = app.entry("claudeAgent").models
         assert models[models.len() - 1].slug == "my-model[1m]"
 
         // The model row steps back from the first model to the last one.
@@ -157,7 +157,7 @@ test "custom models are offered, take options and can be removed" {
         app.open_settings()
         go_to(mut app, .Custom(0))
         settings_keys(mut app, [.Delete])
-        assert app.registry.settings.get(.ClaudeAgent) == backend.CliConfig.default()
+        assert app.registry.settings.get("claudeAgent") == backend.CliConfig.default()
         assert app.draft_model == provider.catalog_entry(.ClaudeAgent).default_model().slug
     }
 }
@@ -168,13 +168,13 @@ test "custom codex models survive the account's model list" {
         let config = backend.CliConfig.default()
         config.custom_models = ["mine"]
         app.select_provider(.Codex)
-        app.configure(.Codex, config)
+        app.configure("codex", config)
         app.draft_model = "mine"
         app.apply_provider_event(.ModelsDetected {
-            kind: .Codex, models: [provider.ProviderModel { slug: "gpt-x", name: "X", efforts: ["low", "ultra"] }],
+            instance: "codex", models: [provider.ProviderModel { slug: "gpt-x", name: "X", efforts: ["low", "ultra"] }],
         })
         assert app.draft_model == "mine"
-        assert app.entry(.Codex).models.map({ m => m.slug.clone() }) == ["gpt-x", "mine"]
+        assert app.entry("codex").models.map({ m => m.slug.clone() }) == ["gpt-x", "mine"]
         app.open_settings()
         assert app.settings_model().slug == "mine"
         assert app.settings_options()[0].choices == ["low", "ultra"]
@@ -184,13 +184,13 @@ test "custom codex models survive the account's model list" {
 test "a new detection replaces the old one" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
-        app.apply_provider_event(.LoginDetected { kind: .Codex, status: .LoggedOut })
-        app.apply_provider_event(.LoginDetected { kind: .Codex, status: .Installed })
-        assert app.login(.Codex) == .Installed
-        app.apply_provider_event(.CliDetected { kind: .Codex, available: true })
-        assert app.registry.is_real(.Codex)
-        app.apply_provider_event(.CliDetected { kind: .Codex, available: false })
-        assert !app.registry.is_real(.Codex)
+        app.apply_provider_event(.LoginDetected { instance: "codex", status: .LoggedOut })
+        app.apply_provider_event(.LoginDetected { instance: "codex", status: .Installed })
+        assert app.login("codex") == .Installed
+        app.apply_provider_event(.CliDetected { instance: "codex", available: true })
+        assert app.registry.is_real("codex")
+        app.apply_provider_event(.CliDetected { instance: "codex", available: false })
+        assert !app.registry.is_real("codex")
     }
 }
 
@@ -252,7 +252,7 @@ test "a damaged file is copied before it is replaced" {
         settings_keys(mut app, [.Enter])
         app.save_settings()
         assert settings_copies(dir.path())? == ["{ my settings"]
-        assert !restarted(dir.path()).enabled(app.settings_kind())
+        assert !restarted(dir.path()).enabled(app.settings_instance())
     }
 }
 
@@ -264,12 +264,12 @@ test "two instances keep each other's changes to different providers" {
         let b = restarted(dir.path())
         let off = backend.CliConfig.default()
         off.enabled = false
-        a.configure(.Codex, off)
+        a.configure("codex", off)
         a.save_settings()
-        b.configure(.OpenCode, off)
+        b.configure("opencode", off)
         b.save_settings()
-        assert !b.enabled(.Codex)
+        assert !b.enabled("codex")
         let last = restarted(dir.path())
-        assert !last.enabled(.Codex) && !last.enabled(.OpenCode) && last.enabled(.ClaudeAgent)
+        assert !last.enabled("codex") && !last.enabled("opencode") && last.enabled("claudeAgent")
     }
 }

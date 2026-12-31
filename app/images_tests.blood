@@ -127,7 +127,7 @@ test "providers that take no images say so and keep the draft" {
     provide { std.sys.Host } {
         let app = image_app()
         attach(mut app, "a.png")
-        app.draft_provider = .OpenCode
+        app.select_provider(.OpenCode)
         app.composer = "look"
         app.submit_composer()
         assert status_of(app) == "OpenCode cannot take images; remove them or pick Codex or Claude"

@@ -35,8 +35,8 @@ fn AppState.with_saved_data(move registry: backend.AdapterRegistry, cwd: str, da
     std.sys.Clock, std.sys.Fs, std.sys.Random,
 } {
     let app = AppState.new(move registry)
-    let first = app.catalog()[0].kind
-    app.select_provider(first)
+    let first = app.catalog()[0].instance.clone()
+    app.select_instance(first)
     app.load(cwd, data_dir) catch { e => {
         app.engine = orchestration.Engine.new()
         app.store = .None
@@ -62,6 +62,10 @@ fn AppState.load(mut app: AppState, cwd: str, data_dir: str) needs {
 
     let loaded = read_log(log_path)?
     app.engine = orchestration.Engine.restore(loaded.events.clone(), run)
+    let read = app.engine.events().len()
+    app.pin_old_sessions()
+    let pinned = app.engine.events()
+    append_log(log_path, pinned[read..pinned.len()])?
     // Not saved: the turn may be running in another instance, which will save how it ended.
     app.engine.interrupt_running()
     let saved = app.engine.events().len()
@@ -129,15 +133,12 @@ fn AppState.open_directory(mut app: AppState, cwd: str) needs { std.sys.Clock } 
     app.continue_draft(thread)
 }
 
-/// Point the draft at how the thread last ran. Another provider could not resume its session, and the
+/// Point the draft at how the thread last ran. Another provider instance could not resume its session, and the
 /// default runtime would give full access to a thread that asked for approval.
 fn AppState.continue_draft(mut app: AppState, thread: orchestration.Thread) {
     app.draft_runtime = if thread.session is .Some(session) { session.runtime_mode } else { thread.runtime_mode }
     app.draft_interaction = thread.interaction_mode
-    if app.catalog().find_index({ entry => entry.kind == thread.provider }) is .Some(_) {
-        app.draft_provider = thread.provider
-        app.draft_model = thread.model.clone()
-    }
+    app.follow_thread(thread)
 }
 
 /// Whether two absolute paths name the same directory. Windows ignores case.

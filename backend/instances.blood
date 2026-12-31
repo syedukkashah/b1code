@@ -1,0 +1,180 @@
+// The provider instances: named setups of the CLIs, each with its own program, config folder, models
+// and options, so that one provider can be used with several accounts. After t1code
+// `providerInstances.ts` and `providerSettings.ts`.
+//
+// Every provider has one default instance, which has the provider's id and cannot be removed. The
+// user adds others. A removed one stays in the file as a name without settings: threads that used it
+// can still say so, and another running b1code learns of the removal.
+namespace backend
+
+@derive(Eq, Show)
+pub struct Instance {
+    pub id: str,
+    pub kind: provider.ProviderKind,
+    /// The user's name for it; empty on a default instance that has none.
+    pub name: str,
+    pub config: CliConfig,
+    pub removed: bool = false,
+}
+
+fn Instance.new_default(kind: provider.ProviderKind) -> Instance {
+    Instance { id: kind.id(), kind, name: "", config: CliConfig.default() }
+}
+
+/// Whether this is its provider's own instance rather than an added one.
+pub fn Instance.is_default(i: Instance) -> bool { i.id == i.kind.id() }
+
+/// The name to show.
+pub fn Instance.label(i: Instance) -> str { if i.name.is_empty() { i.kind.display_name() } else { i.name.clone() } }
+
+/// The settings of every provider instance, the default ones first.
+@derive(Eq, Show)
+pub struct CliSettings { priv entries: Vec<Instance> }
+
+pub fn CliSettings.default() -> CliSettings {
+    CliSettings { entries: configurable_providers().map { kind => Instance.new_default(kind) } }
+}
+
+/// Every instance, removed ones included.
+fn CliSettings.all(s: CliSettings) -> Vec<Instance> { s.entries.clone() }
+
+/// The instances there are, grouped by provider with the default one first.
+pub fn CliSettings.instances(s: CliSettings) -> Vec<Instance> {
+    let found: Vec<Instance> = []
+    for kind in configurable_providers() {
+        for entry in s.entries { if entry.kind == kind && !entry.removed { found.push(entry.clone()) } }
+    }
+    found
+}
+
+/// The instance with this id, even if it was removed.
+pub fn CliSettings.find(s: CliSettings, id: str) -> Option<Instance> {
+    for entry in s.entries { if entry.id == id { return .Some(entry.clone()) } }
+    .None
+}
+
+/// An instance's settings. One that is not there, or no longer, is disabled.
+pub fn CliSettings.get(s: CliSettings, id: str) -> CliConfig {
+    if s.find(id) is .Some(entry) && !entry.removed { return entry.config.clone() }
+    let none = CliConfig.default()
+    none.enabled = false
+    none
+}
+
+/// The provider of an instance. Cursor, which has no settings, is only known by its own id.
+pub fn CliSettings.kind_of(s: CliSettings, id: str) -> provider.ProviderKind {
+    if s.find(id) is .Some(entry) { return entry.kind }
+    provider.ProviderKind.from_id(id) ?? .Codex
+}
+
+/// The name to show for an instance; for one the settings do not know, its id.
+pub fn CliSettings.label(s: CliSettings, id: str) -> str {
+    if s.find(id) is .Some(entry) { return entry.label() }
+    if provider.ProviderKind.from_id(id) is .Some(kind) { kind.display_name() } else { id.clone() }
+}
+
+/// Replace an instance's settings. Does nothing for one that is not there.
+pub fn CliSettings.set(mut s: CliSettings, id: str, config: CliConfig) {
+    for entry in mut s.entries { if entry.id == id && !entry.removed { entry.config = config.clone() } }
+}
+
+/// Add an instance, or replace the one with its id.
+fn CliSettings.put(mut s: CliSettings, instance: Instance) {
+    if s.entries.find_index({ entry => entry.id == instance.id }) is .Some(i) {
+        s.entries[i] = instance.clone()
+    } else {
+        s.entries.push(instance.clone())
+    }
+}
+
+/// Add an instance of `kind` with the settings of the default one, as t1code does. `suffix` makes its
+/// id, which must never have been used: threads of a removed instance must not get another account.
+/// Returns the id.
+pub fn CliSettings.add(mut s: CliSettings, kind: provider.ProviderKind, suffix: str) -> str {
+    let id = "${kind.id()}_$suffix"
+    let again: u64 = 2
+    while s.find(id).is_some() {
+        id = "${kind.id()}_${suffix}_$again"
+        again += 1
+    }
+    let number: u64 = 2
+    while s.name_problem(id, "${kind.display_name()} $number").is_some() { number += 1 }
+    s.put(Instance { id: id.clone(), kind, name: "${kind.display_name()} $number", config: s.get(kind.id()) })
+    id
+}
+
+/// Why an instance cannot have this name.
+pub fn CliSettings.name_problem(s: CliSettings, id: str, name: str) -> Option<str> {
+    if !is_instance_name(name) { return .Some("Use 1 to 32 characters") }
+    for entry in s.instances() {
+        if entry.id != id && entry.label().lower() == name.lower() { return .Some("$name is already used") }
+    }
+    .None
+}
+
+/// Name an instance. An empty name gives a default instance the provider's name again.
+pub fn CliSettings.rename(mut s: CliSettings, id: str, name: str) {
+    for entry in mut s.entries {
+        if entry.id == id && (!name.is_empty() || entry.is_default()) { entry.name = name.clone() }
+    }
+}
+
+/// Remove an added instance; only its name is kept.
+pub fn CliSettings.remove(mut s: CliSettings, id: str) {
+    for entry in mut s.entries {
+        if entry.id == id && !entry.is_default() {
+            entry.removed = true
+            entry.config = CliConfig.default()
+        }
+    }
+}
+
+fn is_instance_name(name: str) -> bool {
+    let count: u64 = 0
+    for c: u32 in name.chars() { count += 1 }
+    count > 0 && count <= 32 && !has_control(name) && name.trim() == name
+}
+
+/// What to write when the file holds `current` and this process changed `base` into `ours`: every
+/// instance changed here as it is here, all others as they are in the file. A removal is final.
+pub fn CliSettings.merged(ours: CliSettings, base: CliSettings, current: CliSettings) -> CliSettings {
+    let out = current.clone()
+    for entry in ours.entries {
+        let changed = base.find(entry.id) != Option.Some(entry.clone())
+        let gone = if current.find(entry.id) is .Some(other) { other.removed } else { false }
+        if changed && !gone { out.put(entry) }
+    }
+    out
+}
+
+fn decode_name(value: std.json.Value, mut into: str) -> bool {
+    let name = value.as_str() ?? ""
+    if !is_instance_name(name) { return false }
+    into = name
+    true
+}
+
+/// Read the added instances. Returns whether all of the list was understood.
+fn decode_instances(list: std.json.Value, mut settings: CliSettings) -> bool {
+    if !list.is_array() { return false }
+    let intact = true
+    let i: u64 = 0
+    while list.at_view(i) is .Some(item) {
+        i += 1
+        let id = str_field(item, "id") ?? ""
+        let kind = provider.ProviderKind.from_id(str_field(item, "provider") ?? "") ?? .Cursor
+        let fresh = provider.is_instance_id(id) && provider.ProviderKind.from_id(id).is_none() && settings.find(id).is_none()
+        if !fresh || !configurable_providers().contains(kind) {
+            intact = false
+            continue
+        }
+        let instance = Instance { id, kind, name: "", config: CliConfig.default(), removed: bool_field(item, "removed") ?? false }
+        if !decode_config(kind, item, mut instance.config, mut instance.name, true) { intact = false }
+        if instance.name.is_empty() {
+            intact = false
+            instance.name = instance.id.clone()
+        }
+        settings.put(instance)
+    }
+    intact
+}

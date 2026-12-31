@@ -18,11 +18,10 @@ pub enum LoginStatus {
     LoggedIn { plan: Option<str> },
 }
 
-/// The provider's name with its login, such as "Claude Pro". An unknown login adds nothing.
-pub fn LoginStatus.label(s: LoginStatus, kind: provider.ProviderKind) -> str {
-    let name = kind.display_name()
+/// The instance's name with its login, such as "Claude Pro". An unknown login adds nothing.
+pub fn LoginStatus.label(s: LoginStatus, name: str) -> str {
     match s {
-        .Unknown | .Installed => name
+        .Unknown | .Installed => name.clone()
         .NotInstalled => "$name not installed"
         .LoggedOut => "$name not logged in"
         .LoggedIn { plan: .Some(plan) } => "$name $plan"
@@ -31,11 +30,11 @@ pub fn LoginStatus.label(s: LoginStatus, kind: provider.ProviderKind) -> str {
 }
 
 /// Like `label`, but naming the states that `label` leaves out.
-pub fn LoginStatus.describe(s: LoginStatus, kind: provider.ProviderKind) -> str {
+pub fn LoginStatus.describe(s: LoginStatus, name: str) -> str {
     match s {
-        .Unknown => "${kind.display_name()} unknown"
-        .Installed => "${kind.display_name()} installed"
-        _ => s.label(kind)
+        .Unknown => "$name unknown"
+        .Installed => "$name installed"
+        _ => s.label(name)
     }
 }
 
@@ -48,23 +47,27 @@ pub fn AdapterRegistry.detect_logins(
 ) needs { AgentProcess } {
     if !r.uses_clis { return }
     let kinds: Vec<provider.ProviderKind> = [.ClaudeAgent, .Codex, .OpenCode]
+    let instances: Vec<Instance> = []
     for kind in kinds {
-        if !r.settings.get(kind).enabled { continue }
-        let setup = r.setup(kind, "")
-        let status = if !r.is_real(kind) {
+        for entry in r.settings.instances() { if entry.kind == kind && entry.config.enabled { instances.push(entry.clone()) } }
+    }
+    for entry in instances {
+        let instance = entry.id.clone()
+        let setup = r.setup(instance, "")
+        let status = if !r.is_real(instance) {
             LoginStatus.NotInstalled
         } else {
-            match kind {
+            match entry.kind {
                 .ClaudeAgent => claude_login(setup)
                 .Codex => {
                     let (status, models) = codex_login(setup)
-                    if !models.is_empty() { emit(.ModelsDetected { kind, models }) }
+                    if !models.is_empty() { emit(.ModelsDetected { instance: instance.clone(), models }) }
                     status
                 }
                 .OpenCode | .Cursor => LoginStatus.Installed
             }
         }
-        emit(.LoginDetected { kind, status })
+        emit(.LoginDetected { instance, status })
     }
 }
 

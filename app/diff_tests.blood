@@ -1,0 +1,309 @@
+namespace app
+
+fn a_turn(thread_id: str, turn_id: str, before: str, after: str) -> TurnSnapshot {
+    TurnSnapshot { thread_id: thread_id.clone(), turn_id: turn_id.clone(), before: before.clone(), after: after.clone() }
+}
+
+/// The demo app with two recorded turns, the diff open and `patch` shown.
+fn diff_app(patch: str) -> AppState needs { std.sys.Clock } {
+    let app = demo()
+    let thread_id = app.selected_thread.clone() ?? ""
+    app.apply_diff_report(.Recorded(a_turn(thread_id, "t1", "aaa", "bbb")))
+    app.apply_diff_report(.Recorded(a_turn(thread_id, "t2", "ccc", "ddd")))
+    app.apply_diff_report(.Recorded(a_turn("other", "t3", "eee", "fff")))
+    app.run_command("diff.toggle")
+    answer(mut app, patch)
+    app
+}
+
+/// Let the pending request, if any, be answered with `patch`. Returns the request.
+fn answer(mut app: AppState, patch: str) -> Option<DiffQuery> {
+    let .Some((id, query)) = app.next_diff_query() else { return .None }
+    app.show_diff_answer(id, .Files(parse_patch(patch, false)))
+    .Some(query)
+}
+
+test "ctrl+d, the palette and /diff open the view, and typing goes on in the composer" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        press_ctrl(mut app, 'd')
+        assert app.diff.open
+        assert app.focus == .Diff
+        press_ctrl(mut app, 'd')
+        assert !app.diff.open
+        assert app.focus == .Composer
+
+        press_ctrl(mut app, 'k')
+        type_text(mut app, "diff")
+        press(mut app, .Enter)
+        assert app.diff.open
+        // Escape returns to the composer and leaves the view open, Up goes back to it.
+        press(mut app, .Esc)
+        assert app.focus == .Composer
+        assert app.diff.open
+        press(mut app, .Up)
+        assert app.focus == .Diff
+        press(mut app, .Tab)
+        assert app.focus == .Composer
+
+        app.toggle_diff()
+        type_text(mut app, "/diff")
+        press(mut app, .Enter)
+        assert app.diff.open
+        assert app.composer.is_empty()
+    }
+}
+
+test "the whole thread is asked for first, then its turns" {
+    provide { std.sys.Clock.Fixed } {
+        let app = diff_app(SAMPLE_PATCH)
+        assert app.next_diff_query().is_none()
+        let ends: Vec<(str, str)> = []
+        for _ in 0..3 {
+            press(mut app, .Left)
+            let .Some(query) = answer(mut app, "") else { assert false; return }
+            assert query.root == "/work/demo"
+            ends.push((query.from.clone(), query.to.clone()))
+        }
+        assert ends == [("ccc", "ddd"), ("aaa", "bbb"), ("aaa", "ddd")]
+        press(mut app, .Right)
+        assert render(mut app, 120, 40).contains("Turn 1 of 2")
+
+        // A turn that ends meanwhile extends the whole thread's changes at once.
+        press(mut app, .Left)
+        answer(mut app, "")
+        app.apply_diff_report(.Recorded(a_turn(app.selected_thread.clone() ?? "", "t4", "ggg", "hhh")))
+        let .Some(query) = answer(mut app, "") else { assert false; return }
+        assert query.to == "hhh"
+        press(mut app, .Char('w'))
+        let .Some(shown) = answer(mut app, "") else { assert false; return }
+        assert !shown.ignore_space
+    }
+}
+
+test "an outdated answer is not shown" {
+    provide { std.sys.Clock.Fixed } {
+        let app = diff_app("")
+        press(mut app, .Left)
+        let .Some((old, _)) = app.next_diff_query() else { assert false; return }
+        press(mut app, .Left)
+        let .Some((new, _)) = app.next_diff_query() else { assert false; return }
+        app.show_diff_answer(old, .Files(parse_patch(SAMPLE_PATCH, false)))
+        assert app.diff.patch.files.is_empty()
+        app.show_diff_answer(new, .Message("fatal: the reason"))
+        assert render(mut app, 120, 40).contains("fatal: the reason")
+    }
+}
+
+test "the view says why there is nothing to show" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.open_diff()
+        // Without recorded turns the worker looks for the reason.
+        let .Some((id, query)) = app.next_diff_query() else { assert false; return }
+        assert query.from.is_empty()
+        app.show_diff_answer(id, .Message("/work/demo is not in a git repository"))
+        assert render(mut app, 120, 40).contains("not in a git repository")
+
+        let failed = a_turn(app.selected_thread.clone() ?? "", "t1", "", "")
+        failed.problem = "git took longer than 20 seconds"
+        app.apply_diff_report(.Recorded(failed))
+        assert app.next_diff_query().is_none()
+        assert render(mut app, 120, 40).contains("git took longer than 20 seconds")
+    }
+}
+
+test "both views show the changes at every size" {
+    provide { std.sys.Clock.Fixed } {
+        let app = diff_app(SAMPLE_PATCH)
+        let unified = render(mut app, 120, 40)
+        for part in ["Whole thread · 2 turns", "5 files +4 -4", "▾ src/one.rs", "+3 -2", "3 -     let a = 1;", "+     let a = 2;", "from old name.txt", "Binary file"] {
+            assert unified.contains(part)
+        }
+        press(mut app, .Char('v'))
+        assert app.diff.split
+        let side_by_side = render(mut app, 120, 40)
+        let joined = false
+        for row in side_by_side.lines() { joined = joined || (row.contains("let a = 1;") && row.contains("++ new")) }
+        assert joined
+        for wrap in [false, true] {
+            app.diff.wrap = wrap
+            for split in [false, true] {
+                app.set_diff_split(split)
+                let sizes: Vec<(u16, u16)> = [(1, 1), (5, 3), (12, 6), (40, 15), (80, 24), (200, 60)]
+                for size in sizes { render(mut app, size.0, size.1) }
+            }
+        }
+    }
+}
+
+test "wrapping keeps every character" {
+    let text = std.text.repeat("abc→", 60)
+    let patch = parse_patch("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-short\n+$text\n", false)
+    let line = patch.files[0].lines[2]
+    let starts = row_starts(line, 50, true)
+    assert starts.len() == 5
+    assert row_starts(line, 50, false) == [0]
+    let key = DiffLayoutKey { width: 110, split: true, wrap: true }
+    let rows = layout_rows(patch, [], 3, key).filter { r => r.kind == .Split }
+    assert rows.len() > 4
+    assert rows[0].left != NO_LINE
+    assert rows[1].left == NO_LINE
+    assert rows[1].right_at > 0
+}
+
+test "keys scroll, move between files and fold them" {
+    provide { std.sys.Clock.Fixed } {
+        let app = diff_app(SAMPLE_PATCH)
+        render(mut app, 100, 20)
+        press(mut app, .End)
+        render(mut app, 100, 20)
+        let bottom = app.diff.layout.scroll
+        assert bottom == app.diff.layout.rows.len() - app.diff.layout.height
+        assert app.diff.file > 0
+        press(mut app, .Char('k'))
+        render(mut app, 100, 20)
+        assert app.diff.layout.scroll == bottom - 1
+        press(mut app, .Home)
+        render(mut app, 100, 20)
+        assert app.diff.layout.scroll == 0
+
+        app.diff.file = 0
+        press(mut app, .Char('n'))
+        press(mut app, .Enter)
+        let folded = render(mut app, 100, 40)
+        assert folded.contains("▸ new name.txt")
+        assert !folded.contains("No newline")
+        // All folded is the plain list of files.
+        press(mut app, .Char('c'))
+        let list = render(mut app, 100, 40)
+        for path in ["src/one.rs", "new name.txt", "pic.png", "run.sh", "gone.py"] { assert list.contains("▸ $path") }
+        press(mut app, .Char('c'))
+        assert app.diff.folded.is_empty()
+    }
+}
+
+test "the mouse opens the view, folds files, picks the view and scrolls" {
+    provide { std.sys.Clock.Test } {
+        let app = diff_app(SAMPLE_PATCH)
+        click(mut app, "▾ src/one.rs")
+        assert render_text(mut app, COLS, ROWS).contains("▸ src/one.rs")
+        click(mut app, "Split")
+        assert app.diff.split
+        click(mut app, "Uni")
+        assert !app.diff.split
+        click(mut app, "‹")
+        assert app.diff.turn == Option.Some("t2")
+        app.focus = .Composer
+        let at = cell_of(mut app, "Binary file")
+        assert report(mut app, 65, at)
+        assert app.diff.layout.scroll == WHEEL_ROWS
+        assert app.focus == .Composer
+        click(mut app, DIFF_GLYPH)
+        assert !app.diff.open
+        click(mut app, DIFF_GLYPH)
+        assert app.diff.open
+    }
+}
+
+test "another thread starts with its own changes" {
+    provide { std.sys.Clock.Fixed } {
+        let app = diff_app(SAMPLE_PATCH)
+        press(mut app, .Left)
+        app.create_thread(app.selected_project.clone() ?? "")
+        let .Some((_, query)) = app.next_diff_query() else { assert false; return }
+        assert query.from.is_empty()
+        assert app.diff.turn.is_none()
+        assert app.diff.patch.files.is_empty()
+    }
+}
+
+test "the chosen view is used again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        let app = demo()
+        app.attach_diff_prefs("/data")
+        assert !app.diff.split
+        app.set_diff_split(true)
+        app.save_diff_prefs()
+        let later = demo()
+        later.attach_diff_prefs("/data")
+        assert later.diff.split
+    }
+}
+
+test "a patch at the size limit is laid out once and scrolls quickly" {
+    provide { std.sys.Host } {
+        let text = "diff --git a/big.rs b/big.rs\n--- a/big.rs\n+++ b/big.rs\n@@ -0,0 +1,150000 @@\n"
+        for i in 0..150_000 { text.push("+    let value_$i = compute(\"text\", $i);\n") }
+        let app = demo()
+        app.diff.open = true
+        app.diff.thread_id = app.selected_thread.clone() ?? ""
+        app.diff.show(parse_patch(text, false))
+        render(mut app, 200, 60)
+        assert app.diff.layout.rows.len() > 150_000
+        let started = std.sys.Clock.now()
+        for _ in 0..20 {
+            app.diff.scroll_by(false, 5_000)
+            render_text(mut app, 200, 60)
+        }
+        // A frame takes a few milliseconds; the limit only catches work that grows with the patch.
+        assert (std.sys.Clock.now() - started) / 20 < 100_000_000
+    }
+}
+
+// --- Server ---
+
+const CHECKPOINTS: str = "\"checkpoints\":[{\"turnId\":\"u2\",\"checkpointTurnCount\":2,\"files\":[]},{\"turnId\":\"u1\",\"checkpointTurnCount\":1}],\"session\":{"
+
+test "a server is asked for its own checkpoints" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        app.open_diff()
+        assert app.next_diff_query().is_none()
+        assert render(mut app, 120, 40).contains("Its changes show when it ends")
+
+        // The server lists a checkpoint before it has taken it.
+        feed_snapshot(mut app, SNAPSHOT_ANSWER.replace("\"checkpoints\":[],\"session\":{", CHECKPOINTS.replace("\"files\"", "\"status\":\"missing\",\"files\"")), [])
+        assert app.diff.checkpoints.map({ point => point.count }) == [1]
+
+        let answer_text = SNAPSHOT_ANSWER.replace("\"checkpoints\":[],\"session\":{", CHECKPOINTS)
+        feed_snapshot(mut app, answer_text, [])
+        assert app.diff.checkpoints.len() == 2
+        let .Some((id, whole)) = app.next_diff_query() else { assert false; return }
+        assert wire_diff_request(whole) == "{\"_tag\":\"orchestration.getFullThreadDiff\",\"threadId\":\"${whole.thread_id}\",\"toTurnCount\":2,\"ignoreWhitespace\":true}"
+        feed(mut app, .Diff { id, outcome: read_diff_answer("{\"id\":\"4\",\"result\":{\"threadId\":\"x\",\"fromTurnCount\":0,\"toTurnCount\":2,\"diff\":${std.json.encode(SAMPLE_PATCH)}}}", .None) })
+        assert render(mut app, 120, 40).contains("src/one.rs")
+
+        // The snapshot's open question takes the keys.
+        app.step_diff_turn(true)
+        let .Some((_, last)) = app.next_diff_query() else { assert false; return }
+        assert wire_diff_request(last).contains("getTurnDiff\",\"threadId\":\"${last.thread_id}\",\"fromTurnCount\":1,\"toTurnCount\":2")
+
+        // A lost connection answers nothing, and the diff is asked for again after it.
+        feed(mut app, .Waiting { reason: "gone" })
+        assert app.next_diff_query().is_none()
+        feed(mut app, .Online)
+        assert app.next_diff_query().is_some()
+    }
+}
+
+test "the link asks for the newest diff and reports its answer" {
+    let reports = std.sync.Channel.new<RemoteReport>(0)
+    defer std.sync.Channel.release(move reports)
+    let traffic = Traffic { stale: false, questions: [LinkQuestion { id: 7, body: "{\"_tag\":\"x\"}" }] }
+    assert traffic.next_request(1) == Option.Some("{\"id\":\"1\",\"body\":{\"_tag\":\"x\"}}")
+    assert traffic.next_request(2).is_none()
+    assert traffic.receive("{\"id\":\"1\",\"error\":{\"message\":\"CheckpointError: no such turn\"}}", 3, 5, reports).is_none()
+    let .Ok(report) = reports.try_recv() else { assert false; return }
+    assert report.session == 5
+    let shown = if report.news is .Diff { id, outcome } && outcome is .Message(text) { "$id $text" } else { "" }
+    assert shown == "7 no such turn"
+
+    // Too late an answer is given up without ending the connection.
+    traffic.questions = [LinkQuestion { id: 8, body: "{}" }]
+    let _ = traffic.next_request(10)
+    traffic.give_up_question(11 + ANSWER_NS, 5, reports)
+    assert !traffic.overdue(11 + ANSWER_NS)
+    assert reports.try_recv() is .Ok(_)
+}

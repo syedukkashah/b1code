@@ -1,0 +1,80 @@
+namespace app
+
+// The parts of t1code's `server.getConfig` answer that b1code reads, and some that it must not show.
+const INSTANCES: str = r#"{"cwd":"D:\\srv","providers":[],"providerInstances":[{"instanceId":"codex","driver":"codex","enabled":true,"installed":true,"version":"1","status":"ready","auth":{"status":"authenticated","label":"ChatGPT Plus","email":"me@example.com"},"checkedAt":"x","models":[{"slug":"gpt-s","name":"GPT S","isCustom":false,"capabilities":null}]},{"instanceId":"codex_work","driver":"codex","displayName":"Work","enabled":true,"installed":true,"auth":{"status":"authenticated","label":"me@example.com"},"models":[{"slug":"gpt-w","name":"GPT W"}]},{"instanceId":"claudeAgent","driver":"claudeAgent","enabled":false,"installed":true,"auth":{"status":"unknown"},"models":[]},{"instanceId":"opencode","driver":"opencode","enabled":true,"installed":true,"models":[]},{"instanceId":"x","driver":"future","enabled":true,"installed":true,"models":[]}]}"#
+
+fn server_instances() -> Vec<RemoteInstance> { read_instances("{\"id\":\"3\",\"result\":$INSTANCES}", "result") ?? [] }
+
+fn work_snapshot() -> str {
+    SNAPSHOT_ANSWER.replace("\"providerName\":\"codex\",", "\"providerName\":\"codex\",\"providerInstanceId\":\"codex_work\",")
+}
+
+test "the server's instances are read without personal details" {
+    let found = server_instances()
+    assert found.map({ i => i.name.clone() }) == ["Codex", "Work", "Claude"]
+    assert found[0].login == .LoggedIn { plan: .Some("ChatGPT Plus") }
+    assert found[1].login == .LoggedIn { plan: .None }
+    assert found[1].models[0].slug == "gpt-w"
+    assert !found[2].usable && !found[2].models.is_empty()
+    assert read_instances(r#"{"id":"3","error":{"message":"no"}}"#, "result").is_none()
+}
+
+test "a thread on a server keeps the server's instance" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.connect_server(a_server())
+        feed(mut app, .Online)
+        feed_snapshot(mut app, work_snapshot(), [])
+        feed(mut app, .Instances(server_instances()))
+        let .Some(thread) = app.active_thread() else { assert false; return }
+        assert thread.instance == "codex_work"
+        assert app.draft_instance == "codex_work"
+        assert app.catalog().map({ e => e.instance.clone() }) == ["codex", "codex_work"]
+        assert render_text(mut app, 140, 40).contains("Work · gpt-5.4")
+        app.run_command("modelPicker.toggle")
+        assert render_text(mut app, 120, 40).contains("Codex ChatGPT Plus")
+        app.disconnect_server()
+        assert app.draft_instance == "codex"
+        assert app.catalog().len() == 2
+    }
+}
+
+test "a turn on a server names an added instance" {
+    let turn = wire_command(.ThreadTurnStart {
+        thread_id: "t1", message_id: "m9", text: "hi", provider: .Codex, instance: "codex_work", model: "gpt-w",
+        runtime_mode: .FullAccess, interaction_mode: .Default,
+    }, "c1", 0) ?? ""
+    assert turn.contains(r#""provider":"codex","model":"gpt-w","modelSelection":{"instanceId":"codex_work","model":"gpt-w"}"#)
+}
+
+test "an instance the server lost takes no turn" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.connect_server(a_server())
+        feed(mut app, .Online)
+        let idle = work_snapshot().replace("\"status\":\"running\"", "\"status\":\"ready\"").replace("\"state\":\"running\"", "\"state\":\"completed\"")
+        feed_snapshot(mut app, idle, [])
+        feed(mut app, .Instances(server_instances().filter { i => i.id != "codex_work" }))
+        app.composer = "more"
+        app.submit_composer()
+        assert app.remote.link.queued.is_empty()
+        assert (app.status.clone() ?? "").contains("codex_work was removed")
+        assert render_text(mut app, 140, 40).contains("codex_work (removed)")
+    }
+}
+
+test "traffic: the instances are asked for once, after the first snapshot" {
+    let reports = std.sync.Channel.new<RemoteReport>(0)
+    let t = Traffic {}
+    assert (t.next_request(1_000_000_000) ?? "").contains("getSnapshot")
+    assert t.next_request(1_000_000_000).is_none()
+    assert t.receive(SNAPSHOT_ANSWER, 1_000_000_000, 1, reports).is_none()
+    assert (t.next_request(1_000_000_000) ?? "").contains("server.getConfig")
+    assert t.next_request(1_000_000_000).is_none()
+    assert t.receive("{\"id\":\"2\",\"result\":$INSTANCES}", 1_000_000_000, 1, reports).is_none()
+    assert t.receive("{\"channel\":\"server.configUpdated\",\"data\":$INSTANCES}", 1_000_000_000, 1, reports).is_none()
+    let lists: u64 = 0
+    while reports.try_recv() is .Ok(report) { if report.news is .Instances(list) { lists += list.len() } }
+    assert lists == 6
+    std.sync.Channel.release(move reports)
+}

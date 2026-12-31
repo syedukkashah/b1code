@@ -1,0 +1,91 @@
+// Copying text to the clipboard, on a worker because a helper program does it. The text goes in over
+// stdin, never as an argument. Ported from t1code `clipboardText.ts`.
+namespace app
+
+const COPY_TIMEOUT_NS: u64 = 15_000_000_000
+
+/// Read as UTF-8: `[Console]::In` would use the console's code page and garble other letters.
+const WINDOWS_COPY_SCRIPT: str = r#"$ErrorActionPreference = 'Stop'
+$in = New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))
+Set-Clipboard -Value $in.ReadToEnd()"#
+
+/// `done` is the status to show once `text` is on the clipboard.
+@derive(Eq, Show)
+struct CopyJob { text: str, done: str }
+
+fn AppState.copy_text(mut app: AppState, text: str, done: str) {
+    app.sidebar.copies.push(CopyJob { text: text.clone(), done: done.clone() })
+}
+
+/// The folder a thread works in, which for a server's thread is on the server. The clipboard often
+/// ends in a shell, so nothing but one line of plain text goes there.
+fn AppState.copy_thread_path(mut app: AppState, thread_id: str) {
+    let path = one_row(app.thread_cwd(thread_id))
+    // `thread_cwd` answers "." for a thread without a project.
+    if path.is_empty() || path == "." {
+        app.status = .Some("Path unavailable")
+        return
+    }
+    app.copy_text(path, "Path copied")
+}
+
+/// The helpers to try, in order: a program and its arguments.
+fn copy_helpers(target: std.os.Os, system_root: str) -> Vec<(str, Vec<str>)> {
+    match target {
+        .Windows => [(
+            "$system_root\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_COPY_SCRIPT.clone()],
+        )]
+        .MacOs => [("/usr/bin/pbcopy", [])]
+        // The last one is for WSL.
+        _ => [
+            ("wl-copy", []),
+            ("xclip", ["-selection", "clipboard"]),
+            ("xsel", ["--clipboard", "--input"]),
+            ("clip.exe", []),
+        ]
+    }
+}
+
+/// Copy until `jobs` closes. A report is a status line.
+fn run_copies(
+    helpers: Vec<(str, Vec<str>)>, jobs: std.sync.Channel<CopyJob>, reports: std.sync.Channel<str>,
+) needs { std.sys.Process } {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let copied = false
+        for helper in helpers {
+            copied = copy_with(helper.0, helper.1, job.text) catch { _ => false }
+            if copied { break }
+        }
+        let _ = reports.send(if copied { job.done.clone() } else { "⚠ Clipboard copy failed: ${job.text}" })
+    }
+}
+
+/// Whether the helper took the text. Its output is not read: `xclip` leaves a process behind that
+/// would keep a pipe open.
+fn copy_with(program: str, args: Vec<str>, text: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    command.args = args.clone()
+    command.stdout = .Null
+    command.stderr = .Null
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    options.stderr = .Null
+    let child = std.sys.spawn_io(command, options)?
+    let written = try child.write_all(std.bytes.of_str(text).view_of())
+    child.close_stdin()
+    let ended = try child.wait_within(COPY_TIMEOUT_NS)
+    let ok = written.is_ok() && ended is .Ok(.Some(.Code { code: 0 }))
+    if ended is .Ok(.Some(_)) { let _ = try std.sys.IoChild.close_exit(move child) } else { std.sys.IoChild.abort(move child) }
+    ok
+}
+
+fn AppState.send_copies(mut app: AppState, jobs: std.sync.Channel<CopyJob>) {
+    // The channel is unbounded and closes only after the loop ends.
+    for job in move std.mem.take(mut app.sidebar.copies) { let _ = jobs.try_send(job) }
+}
+
+fn AppState.drain_copies(mut app: AppState, reports: std.sync.Channel<str>) {
+    while reports.try_recv() is .Ok(status) { app.status = .Some(status) }
+}

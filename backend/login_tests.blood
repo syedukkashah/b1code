@@ -59,7 +59,7 @@ fn detected(account: Account) -> Vec<str> {
     let labels: Vec<str> = []
     provide { StatusProcess(account) } {
         AdapterRegistry.production().detect_logins { event =>
-            if event is .LoginDetected { kind, status } { labels.push(status.describe(kind)) }
+            if event is .LoginDetected { instance, status } { labels.push(status.describe(CliSettings.default().label(instance))) }
         }
     }
     labels

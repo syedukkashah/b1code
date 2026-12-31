@@ -14,7 +14,7 @@ const RIGHT_BUTTON: u8 = 2
 pub enum Hit {
     None,
     // Panes
-    Sidebar, Timeline, Composer, Terminal,
+    Sidebar, Timeline, Composer, Terminal, Diff(DiffHit),
     /// A popup's border and inert rows: a click there does nothing.
     Popup,
     // Sidebar
@@ -100,6 +100,13 @@ fn HitMap.find(m: HitMap, hit: Hit) -> Option<u64> {
 /// Handle a mouse event. Returns whether anything may have changed: the terminal also reports every
 /// movement of the pointer, which must not cause a redraw.
 pub fn handle_mouse(mut app: AppState, kind: u8, button: u8, col: u64, row: u64) -> bool needs { std.sys.Clock } {
+    handle_mouse_with(mut app, kind, button, col, row, ClickMods {})
+}
+
+/// `handle_mouse` with the modifiers held.
+pub fn handle_mouse_with(
+    mut app: AppState, kind: u8, button: u8, col: u64, row: u64, mods: ClickMods,
+) -> bool needs { std.sys.Clock } {
     if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
         handle_wheel(mut app, kind == terminal.MOUSE_SCROLL_UP, app.hits.at(col, row))
         return true
@@ -122,7 +129,11 @@ pub fn handle_mouse(mut app: AppState, kind: u8, button: u8, col: u64, row: u64)
     }
     app.last_press = .Some(Press { col, row, at_ns: now, hit: hit.clone() })
     app.hits = HitMap {}
-    if button == RIGHT_BUTTON { handle_right_click(mut app, hit, col, row) } else { handle_click(mut app, hit) }
+    if button == RIGHT_BUTTON {
+        handle_right_click(mut app, hit, col, row)
+    } else if !app.click_select(hit, mods) {
+        handle_click(mut app, hit)
+    }
     true
 }
 
@@ -144,6 +155,7 @@ fn handle_wheel(mut app: AppState, up: bool, hit: Hit) needs { std.sys.Clock } {
             app.sidebar.scroll = if up { sub_sat(app.sidebar.scroll, WHEEL_ROWS) } else { app.sidebar.scroll + WHEEL_ROWS }
         }
         .Timeline => if up { app.timeline_scroll = sub_sat(app.timeline_scroll, WHEEL_ROWS) } else { scroll_down(mut app, WHEEL_ROWS) }
+        .Diff(_) => app.diff.scroll_by(up, WHEEL_ROWS)
         .FileItem(_) => { let _ = app.file_menu_key(key) }
         .Terminal => {
             app.terminal.scroll = if up { app.terminal.scroll + WHEEL_ROWS } else { sub_sat(app.terminal.scroll, WHEEL_ROWS) }
@@ -161,7 +173,7 @@ fn handle_right_click(mut app: AppState, hit: Hit, col: u64, row: u64) {
         return
     }
     app.sidebar.popup = .None
-    if hit is .Item(item) { app.open_menu(item, .Some((col, row))) }
+    if hit is .Item(item) { app.open_menu(app.right_clicked(item), .Some((col, row))) }
 }
 
 fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
@@ -183,18 +195,23 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         let _ = app.file_menu_key(Key { code: .Esc })
     }
     match hit {
-        .Item(item) => match item {
-            .Thread(id) => app.select_thread(id)
-            .Project(id) => {
-                let active = app.selected_project == Option.Some(id.clone())
-                app.expanded_projects = present.resolve_project_expansion_on_row_press(app.expanded_projects, id, active)
-                app.selected_project = .Some(id.clone())
-                app.focus = .Projects
+        .Item(item) => {
+            app.click_unselects(item)
+            match item {
+                .Thread(id) => app.select_thread(id)
+                .Project(id) => {
+                    let active = app.selected_project == Option.Some(id.clone())
+                    app.expanded_projects = present.resolve_project_expansion_on_row_press(app.expanded_projects, id, active)
+                    app.selected_project = .Some(id.clone())
+                    app.focus = .Projects
+                }
+                .Threads(_) => ()
             }
         }
         .ArchivedLink => app.open_archived()
         .Composer => { app.focus = .Composer }
         .Terminal => { app.focus = .Terminal }
+        .Diff(part) => click_diff(mut app, part)
         .Model => app.run_command("modelPicker.toggle")
         .Runtime => app.run_command("runtime.toggle")
         .Image(i) => app.remove_image(i)
@@ -230,6 +247,10 @@ fn click_sidebar_popup(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         .ArchivedItem(i) => if popup is .Archived { .. } {
             let items = archived_items(app)
             if i < items.len() { app.open_menu(items[i], .None) }
+        }
+        .HintKey(code, _) => if popup is .Rename { thread_id, before, after } {
+            app.sidebar.popup = popup.clone()
+            handle_rename_key(mut app, thread_id, before, after, Key { code })
         }
         _ => ()
     }
@@ -292,8 +313,7 @@ fn press_in_panel(mut app: AppState, code: KeyCode) {
 /// While a row is being edited the other rows take no clicks, as they take no keys.
 fn AppState.click_settings_tab(mut app: AppState, index: u64) {
     if app.settings.editing.is_some() { return }
-    app.settings.provider = index
-    app.focus_settings_provider()
+    app.select_settings_tab(index)
 }
 
 /// The label selects a row; the value also changes or edits it.

@@ -27,11 +27,16 @@ fn demo_app(move registry: backend.AdapterRegistry) -> AppState needs { std.sys.
 fn run_turns(
     turns: std.sync.Channel<PendingTurn>,
     events: std.sync.Channel<backend.ProviderEvent>,
-) needs { backend.AgentProcess, backend.Approvals, backend.FallbackProvider } {
+    snapshots: SnapshotSetup,
+    diffs: std.sync.Channel<DiffReport>,
+) needs { backend.AgentProcess, backend.Approvals, backend.FallbackProvider, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let recorder = TurnRecorder { setup: snapshots.clone() }
     let sink = events.sink()
     loop {
         let turn = turns.recv() catch { _ => break }
+        let before = recorder.before(turn)
         turn.adapter.start(turn.request, sink)
+        recorder.after(turn, before, diffs)
     }
     std.sync.Sink.release(move sink)
 }
@@ -41,8 +46,10 @@ fn run_asking_turns(
     turns: std.sync.Channel<PendingTurn>,
     events: std.sync.Channel<backend.ProviderEvent>,
     answers: std.sync.Channel<ApprovalAnswer>,
-) needs { backend.AgentProcess, backend.FallbackProvider } {
-    provide { UserApprovals(answers) } { run_turns(turns, events) }
+    snapshots: SnapshotSetup,
+    diffs: std.sync.Channel<DiffReport>,
+) needs { backend.AgentProcess, backend.FallbackProvider, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    provide { UserApprovals(answers) } { run_turns(turns, events, snapshots, diffs) }
 }
 
 /// Send each detected login to the UI as it arrives, again for each registry in `changed`.
@@ -82,6 +89,7 @@ pub fn run_interactive() -> u8 needs {
     let app = if env_or("B1CODE_MOCK", "") == "1" { demo_app(registry.clone()) } else { saved_app(registry.clone()) }
     app.attach_settings(settings)
     app.attach_servers(input.resolve_tui_paths_from_process().home_dir, unique_id())
+    app.attach_unread(input.resolve_tui_paths_from_process().home_dir)
     // Capturing the mouse takes text selection from the terminal, which then needs Shift held (Option
     // in iTerm2, Fn in Terminal.app). `B1CODE_MOUSE=0` gives it back.
     let config = tui.RunConfig { title: "b1code", mouse: env_or("B1CODE_MOUSE", "1") != "0", tick_ms: TICK_MS }
@@ -117,19 +125,34 @@ pub fn run_interactive() -> u8 needs {
     let changed = std.sync.Channel.new<backend.AdapterRegistry>(0)
     defer std.sync.Channel.release(move changed)
 
+    let snapshots = snapshot_setup(projects, input.resolve_tui_paths_from_process().home_dir, app.store.is_some())
+    app.attach_diff_prefs(input.resolve_tui_paths_from_process().home_dir)
+    let diff_jobs = std.sync.Channel.new<DiffJob>(0)
+    defer std.sync.Channel.release(move diff_jobs)
+    let diff_reports = std.sync.Channel.new<DiffReport>(0)
+    defer std.sync.Channel.release(move diff_reports)
+
     let remote_jobs = std.sync.Channel.new<RemoteJob>(0)
     defer std.sync.Channel.release(move remote_jobs)
     let remote_reports = std.sync.Channel.new<RemoteReport>(0)
     defer std.sync.Channel.release(move remote_reports)
 
+    let copy_jobs = std.sync.Channel.new<CopyJob>(0)
+    defer std.sync.Channel.release(move copy_jobs)
+    let copied = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move copied)
+    let copiers = copy_helpers(std.os.target(), images.system_root)
+
     let status = scope {
-        let worker = fork { run_asking_turns(turns, events, answers) }
+        let worker = fork { run_asking_turns(turns, events, answers, snapshots, diff_reports) }
         let logins = fork { report_logins(registry, changed, events) }
         let shell = fork { run_shell_commands(setup, commands, reports, stop) }
         let lookup = fork { run_lookups(projects, lookups, found) }
         let cloner = fork { run_clones(projects, clones, found, stop_clone) }
         let imager = fork { run_image_jobs(images, image_jobs, loaded) }
         let remote = fork { run_remote(remote_jobs, remote_reports) }
+        let differ = fork { run_diffs(snapshots, diff_jobs, diff_reports) }
+        let copier = fork { run_copies(copiers, copy_jobs, copied) }
         let status = tui.run(
             mut rt, mut app, config, wake, events,
             { mut app, mut v =>
@@ -138,6 +161,8 @@ pub fn run_interactive() -> u8 needs {
                 if app.drain_projects(found) { app.save() }
                 app.drain_images(loaded)
                 app.drain_remote(remote_reports)
+                app.sync_diff(diff_jobs, diff_reports, remote_jobs)
+                app.drain_copies(copied)
                 draw(mut app, mut v)
             },
             { mut app, move event =>
@@ -155,7 +180,10 @@ pub fn run_interactive() -> u8 needs {
                 app.send_project_requests(lookups, clones, stop_clone)
                 app.send_image_requests(image_jobs)
                 app.save_servers()
+                app.save_diff_prefs()
                 app.send_remote_requests(remote_jobs)
+                app.save_unread()
+                app.send_copies(copy_jobs)
                 action
             },
         )
@@ -172,7 +200,11 @@ pub fn run_interactive() -> u8 needs {
         std.sync.Channel.close(image_jobs)
         std.sync.Channel.close(loaded)
         std.sync.Channel.close(remote_jobs)
+        std.sync.Channel.close(diff_jobs)
+        std.sync.Channel.close(diff_reports)
         std.sync.Channel.close(remote_reports)
+        std.sync.Channel.close(copy_jobs)
+        std.sync.Channel.close(copied)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move logins)
         std.tasks.Task.cancel(move shell)
@@ -180,6 +212,8 @@ pub fn run_interactive() -> u8 needs {
         std.tasks.Task.cancel(move cloner)
         std.tasks.Task.cancel(move imager)
         std.tasks.Task.cancel(move remote)
+        std.tasks.Task.cancel(move differ)
+        std.tasks.Task.cancel(move copier)
         status
     }
     // Nothing refers to the copies of images that were not sent.
@@ -221,21 +255,24 @@ fn on_terminal_event(
     } else if event is .Paste { span } {
         let from = span.off.to_u64()
         handle_paste(mut app, std.text.from_utf8_lossy(bytes[from..from + span.len.to_u64()]))
-    } else if event is .Mouse { kind, button, col, row, .. } {
-        if !handle_mouse(mut app, kind, button, col.to_u64(), row.to_u64()) { return .None }
+    } else if event is .Mouse { kind, button, col, row, mods, .. } {
+        let (shift, ctrl, _) = held_modifiers()
+        let held = click_mods(mods, shift, ctrl)
+        if !handle_mouse_with(mut app, kind, button, col.to_u64(), row.to_u64(), held) { return .None }
     } else {
         return .None
     }
     send_approval_answer(mut app, answers)
     if app.take_pending() is .Some(turn) {
         // The channel is unbounded and closes only after the loop ends.
-        let _ = turns.try_send(PendingTurn { adapter: turn.adapter, request: turn.request.clone() })
+        let _ = turns.try_send(turn.clone())
     }
     if app.should_quit { .Quit } else { .Redraw }
 }
 
 /// Run a scripted, non-interactive smoke: seed demo data, send a prompt, drain the reply and
-/// return the detected logins and the resulting conversation. `B1CODE_PROVIDER`, `B1CODE_MODEL` and
+/// return the detected logins and the resulting conversation. `B1CODE_PROVIDER` (also a name of an
+/// instance), `B1CODE_MODEL` and
 /// `B1CODE_RUNTIME` pick the draft. `B1CODE_FOLLOW_UP` is a second prompt for the same thread.
 pub fn run_headless(prompt: str) -> str needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, backend.AgentProcess, backend.Approvals, backend.FallbackProvider,
@@ -243,16 +280,16 @@ pub fn run_headless(prompt: str) -> str needs {
     let settings = load_settings(input.resolve_tui_paths_from_process().home_dir)
     let registry = registry_from_env(settings.store.saved)
     let app = demo_app(registry.clone())
-    if provider.ProviderKind.from_id(env_or("B1CODE_PROVIDER", "")) is .Some(kind) { app.select_provider(kind) }
+    if app.find_instance(env_or("B1CODE_PROVIDER", "")) is .Some(instance) { app.select_instance(instance) }
     let model = env_or("B1CODE_MODEL", "")
     if !model.is_empty() { app.draft_model = model }
     app.draft_runtime = headless_runtime(env_or("B1CODE_RUNTIME", ""))
 
-    let out = "provider: ${app.draft_provider.display_name()} (real CLI: ${app.provider_is_real()})\n"
+    let out = "provider: ${app.instance_name(app.draft_instance)} (real CLI: ${app.provider_is_real()})\n"
     out.push("runtime: ${app.draft_runtime.label()}\n")
     registry.detect_logins { event => app.apply_provider_event(event.clone()) }
     for entry in app.catalog() {
-        out.push("login: ${app.login(entry.kind).describe(entry.kind)}\n")
+        out.push("login: ${app.login(entry.instance).describe(app.instance_name(entry.instance))}\n")
         out.push("models: ${std.text.join(entry.models.map { m => m.slug.clone() }, ", ")}\n")
     }
     app.composer = prompt.clone()
@@ -270,7 +307,7 @@ pub fn run_headless(prompt: str) -> str needs {
     let read_model = app.engine.model()
     out.push("projects: ${read_model.projects.len()}  threads: ${read_model.threads.len()}\n")
     if app.active_thread() is .Some(thread) {
-        out.push("thread: ${thread.title} (${thread.provider.display_name()} · ${thread.model})\n---\n")
+        out.push("thread: ${thread.title} (${app.instance_title(thread.instance)} · ${thread.model})\n---\n")
         for message in thread.messages {
             let who = match message.role {
                 .User => "you"

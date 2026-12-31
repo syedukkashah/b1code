@@ -1,0 +1,26 @@
+// Provider instances: several named setups of one provider, each with an id of its own. After
+// t1code `packages/contracts/src/providerInstance.ts`. The settings are in backend/instances.blood.
+namespace provider
+
+/// The id a thread or session names. Data from before instances existed names none and belongs to
+/// the provider's default instance, whose id is the provider's.
+pub fn instance_or_default(instance: str, kind: ProviderKind) -> str {
+    if instance.is_empty() { kind.id() } else { instance.clone() }
+}
+
+/// How events name an instance: not at all for a default one, so those read as they always did.
+pub fn instance_for_log(instance: str, kind: ProviderKind) -> str {
+    if instance == kind.id() { "" } else { instance.clone() }
+}
+
+/// Up to 64 letters, digits, `-` and `_`, starting with a letter.
+pub fn is_instance_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let letter = (b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A
+        let other = (b >= 0x30 && b <= 0x39) || b == 0x2D || b == 0x5F
+        if !letter && (i == 0 || !other) { return false }
+    }
+    true
+}

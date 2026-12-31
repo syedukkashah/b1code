@@ -1,0 +1,375 @@
+// The diff view: which changes are shown, and its keys and clicks. After t1code `openDiffView` and
+// `refreshDiff` (`apps/tui/src/ui.tsx`). It takes the place of the timeline.
+//
+// t1code only shows the changes of the whole thread; here Left and Right step through its turns too.
+// The changes come from a worker: git_snapshots.blood in local mode, the server's own checkpoints
+// (remote_link.blood) in server mode. `sync_diff` asks again whenever something else is to be shown.
+namespace app
+
+const DIFF_STATUS: str = "↑↓ scroll · N/P file · Enter fold · C fold all · ←→ turn · V split · W whitespace · L wrap · Ctrl+D close"
+const DIFF_PREFS_FILE: str = "diff.json"
+/// Stands for the thread's state before its first turn.
+const NO_CHANGES: str = "No changes"
+
+/// What a cell of the diff view stands for.
+@derive(Eq, Show)
+pub enum DiffHit { Toggle, Pane, Unified, Split, Older, Newer, File(str) }
+
+/// Changes to show. On a server `from` and `to` are turn counts, otherwise trees.
+@derive(Eq, Show)
+struct DiffQuery {
+    session: Option<u64> = .None,
+    thread_id: str,
+    root: str = "",
+    from: str = "",
+    to: str = "",
+    ignore_space: bool,
+}
+
+/// A finished turn, as the ends of a `DiffQuery`.
+@derive(Eq, Show)
+struct DiffTurn { turn_id: str, from: str, to: str }
+
+/// As t1code names it in its `prefs.json`.
+@derive(std.Json)
+struct DiffPrefs { diffView: str = "unified" }
+
+pub struct DiffState {
+    pub open: bool = false,
+    pub split: bool = false,
+    wrap: bool = false,
+    /// t1code's default hides them too.
+    ignore_space: bool = true,
+    /// The turns recorded in local mode, and the ones of the connected server.
+    turns: Vec<TurnSnapshot> = [],
+    checkpoints: Vec<RemoteCheckpoint> = [],
+    /// The turn shown; `.None` shows the whole thread.
+    turn: Option<str> = .None,
+    /// The thread that the fields below are about.
+    thread_id: str = "",
+    asked: Option<DiffQuery> = .None,
+    last_id: u64 = 0,
+    loading: bool = false,
+    /// Shown instead of a patch.
+    message: str = "",
+    patch: Patch = Patch {},
+    /// Paths of folded files.
+    folded: Vec<str> = [],
+    /// The file that Enter folds.
+    file: u64 = 0,
+    layout: DiffLayout = DiffLayout {},
+    /// Where the view is saved, and what is saved there.
+    prefs_path: Option<str> = .None,
+    saved_split: bool = false,
+}
+
+// --- Opening ---
+
+/// Show the diff and load it anew.
+fn AppState.open_diff(mut app: AppState) {
+    app.diff.open = true
+    app.diff.asked = .None
+    app.focus = .Diff
+    app.status = .None
+}
+
+fn AppState.toggle_diff(mut app: AppState) {
+    if !app.diff.open { return app.open_diff() }
+    app.diff.open = false
+    if app.focus == .Diff { app.focus = .Composer }
+}
+
+/// The pane above the composer.
+fn AppState.main_pane(app: AppState) -> FocusArea { if app.diff.open { .Diff } else { .Timeline } }
+
+// --- Turns ---
+
+/// The selected thread's finished turns with known changes, oldest first.
+fn AppState.diff_turns(app: AppState) -> Vec<DiffTurn> {
+    let turns: Vec<DiffTurn> = []
+    let thread_id = app.selected_thread.clone() ?? ""
+    if app.remote.is_on() {
+        let last: u64 = 0
+        for point in app.diff.checkpoints {
+            if point.thread_id != thread_id { continue }
+            turns.push(DiffTurn { turn_id: point.turn_id.clone(), from: "$last", to: "${point.count}" })
+            last = point.count
+        }
+        return turns
+    }
+    for turn in app.diff.turns {
+        if turn.thread_id != thread_id || !turn.problem.is_empty() { continue }
+        turns.push(DiffTurn { turn_id: turn.turn_id.clone(), from: turn.before.clone(), to: turn.after.clone() })
+    }
+    turns
+}
+
+/// The position of the shown turn; `.None` for the whole thread.
+fn AppState.shown_turn(app: AppState, turns: Vec<DiffTurn>) -> Option<u64> {
+    let .Some(id) = app.diff.turn else { return .None }
+    turns.find_index { t => t.turn_id == id }
+}
+
+/// Step through the last turn, the ones before it and, past the first, back to the whole thread.
+fn AppState.step_diff_turn(mut app: AppState, older: bool) {
+    let turns = app.diff_turns()
+    let count = turns.len()
+    if count == 0 { return }
+    // Position 0 is the whole thread, 1 the first turn.
+    let at = if app.shown_turn(turns) is .Some(i) { i + 1 } else { 0 }
+    let next = if older { (at + count) % (count + 1) } else { (at + 1) % (count + 1) }
+    app.diff.turn = if next == 0 { .None } else { .Some(turns[next - 1].turn_id.clone()) }
+    app.diff.layout.scroll = 0
+    app.diff.file = 0
+}
+
+/// What the toolbar says is shown.
+fn AppState.diff_scope(app: AppState) -> str {
+    let turns = app.diff_turns()
+    if app.shown_turn(turns) is .Some(i) { return "Turn ${i + 1} of ${turns.len()}" }
+    if turns.is_empty() { "Whole thread" } else { "Whole thread · ${turns.len()} ${if turns.len() == 1 { "turn" } else { "turns" }}" }
+}
+
+// --- Loading ---
+
+/// What must be shown now, or `.None` with the reason in `diff.message` if there is nothing to ask.
+fn AppState.wanted_diff(mut app: AppState) -> Option<DiffQuery> {
+    let thread_id = app.selected_thread.clone() ?? ""
+    if app.active_thread().is_none() {
+        app.diff.message = "No thread selected."
+        return .None
+    }
+    let online = app.remote.link.phase == .Online && app.remote.link.loaded
+    if app.remote.is_on() && !online {
+        app.diff.message = "Not connected to the server."
+        return .None
+    }
+    let turns = app.diff_turns()
+    if turns.is_empty() {
+        if app.is_streaming() {
+            app.diff.message = "The first turn is still running. Its changes show when it ends."
+            return .None
+        }
+        if app.remote.is_on() {
+            app.diff.message = "No diff yet"
+            return .None
+        }
+        for i in 0..app.diff.turns.len() {
+            let turn = app.diff.turns[app.diff.turns.len() - 1 - i]
+            if turn.thread_id == thread_id {
+                app.diff.message = turn.problem.clone()
+                return .None
+            }
+        }
+    }
+    let query = DiffQuery { thread_id: thread_id.clone(), ignore_space: app.diff.ignore_space }
+    if app.remote.is_on() {
+        query.session = .Some(app.remote.session)
+    } else {
+        query.root = app.thread_cwd(thread_id)
+    }
+    if app.shown_turn(turns) is .Some(i) {
+        query.from = turns[i].from.clone()
+        query.to = turns[i].to.clone()
+    } else if !turns.is_empty() {
+        query.from = turns[0].from.clone()
+        query.to = turns[turns.len() - 1].to.clone()
+    }
+    .Some(query)
+}
+
+/// Take in what the workers found and ask for what is missing. Called for every frame.
+fn AppState.sync_diff(
+    mut app: AppState,
+    jobs: std.sync.Channel<DiffJob>,
+    reports: std.sync.Channel<DiffReport>,
+    remote_jobs: std.sync.Channel<RemoteJob>,
+) {
+    while reports.try_recv() is .Ok(report) { app.apply_diff_report(report) }
+    let .Some((id, query)) = app.next_diff_query() else { return }
+    // Both channels are unbounded and close only after the loop ends.
+    if query.session is .Some(session) {
+        let _ = remote_jobs.try_send(.Ask { session, id, body: wire_diff_request(query) })
+    } else {
+        let _ = jobs.try_send(DiffJob { id, root: query.root, from: query.from, to: query.to, ignore_space: query.ignore_space })
+    }
+}
+
+/// The request to send now, if any, and its id.
+fn AppState.next_diff_query(mut app: AppState) -> Option<(u64, DiffQuery)> {
+    if !app.diff.open { return .None }
+    let thread_id = app.selected_thread.clone() ?? ""
+    if app.diff.thread_id != thread_id {
+        app.diff.thread_id = thread_id
+        app.diff.turn = .None
+        app.diff.folded = []
+        app.diff.show(Patch {})
+        app.diff.layout.scroll = 0
+        app.diff.file = 0
+    }
+    let .Some(query) = app.wanted_diff() else {
+        app.diff.asked = .None
+        app.diff.loading = false
+        // An answer still on its way must not replace the message.
+        app.diff.last_id += 1
+        if !app.diff.patch.files.is_empty() { app.diff.show(Patch {}) }
+        return .None
+    }
+    if app.diff.asked == Option.Some(query.clone()) { return .None }
+    app.diff.asked = .Some(query.clone())
+    app.diff.loading = true
+    app.diff.last_id += 1
+    .Some((app.diff.last_id, query))
+}
+
+/// The body of the request for `query` to a server. The turn counts are numbers.
+fn wire_diff_request(query: DiffQuery) -> str {
+    let o = WireObject {}
+    let whole = query.from == "0"
+    o.put("_tag", if whole { "orchestration.getFullThreadDiff" } else { "orchestration.getTurnDiff" })
+    o.put("threadId", query.thread_id)
+    if !whole { o.raw("fromTurnCount", query.from) }
+    o.raw("toTurnCount", query.to)
+    o.raw("ignoreWhitespace", if query.ignore_space { "true" } else { "false" })
+    o.done()
+}
+
+fn AppState.apply_diff_report(mut app: AppState, move report: DiffReport) {
+    match move report {
+        .Known(turns) => {
+            // A turn may have ended before the file was read, and be in it.
+            let recorded = std.mem.replace(mut app.diff.turns, turns)
+            for turn in recorded {
+                if app.diff.turns.find_index({ t => t.turn_id == turn.turn_id && t.thread_id == turn.thread_id }).is_none() {
+                    app.diff.turns.push(turn.clone())
+                }
+            }
+        }
+        .Recorded(turn) => app.diff.turns.push(turn)
+        .Answer { id, outcome } => app.show_diff_answer(id, outcome)
+    }
+}
+
+/// Show an answer, unless something else was asked for since.
+fn AppState.show_diff_answer(mut app: AppState, id: u64, move outcome: DiffOutcome) {
+    if id != app.diff.last_id || !app.diff.loading { return }
+    app.diff.loading = false
+    match move outcome {
+        .Files(patch) => {
+            app.diff.message = if patch.files.is_empty() { NO_CHANGES } else { "" }
+            app.diff.show(patch)
+        }
+        .Message(text) => {
+            app.diff.message = text
+            app.diff.show(Patch {})
+        }
+    }
+}
+
+fn DiffState.show(mut d: DiffState, move patch: Patch) {
+    d.patch = patch
+    d.layout.key = .None
+    let paths: Vec<str> = []
+    for file in d.patch.files { paths.push(file.path.clone()) }
+    d.folded.retain { path => paths.contains(path) }
+    d.file = std.num.min(d.file, sub_sat(d.patch.files.len(), 1))
+}
+
+// --- Keys and clicks ---
+
+fn AppState.set_diff_split(mut app: AppState, split: bool) {
+    app.diff.split = split
+    app.diff.layout.key = .None
+}
+
+fn DiffState.toggle_file(mut d: DiffState, path: str) {
+    if d.folded.contains(path) { d.folded.retain { p => p != path } } else { d.folded.push(path.clone()) }
+    d.layout.key = .None
+}
+
+/// Fold every file, or unfold them if all are.
+fn DiffState.toggle_all_files(mut d: DiffState) {
+    let all = d.folded.len() == d.patch.files.len()
+    d.folded = []
+    if !all { for file in d.patch.files { d.folded.push(file.path.clone()) } }
+    d.layout.key = .None
+    d.layout.reveal = true
+}
+
+fn DiffState.scroll_by(mut d: DiffState, up: bool, rows: u64) {
+    // Drawing clamps the position.
+    d.layout.scroll = if up { sub_sat(d.layout.scroll, rows) } else { d.layout.scroll + rows }
+    d.layout.moved = true
+}
+
+fn handle_diff(mut app: AppState, key: Key) {
+    if key.ctrl || key.alt || key.super_key { return }
+    let page = std.num.max(sub_sat(app.diff.layout.height, 2), 1)
+    match key.code {
+        .Up | .Char('k') => app.diff.scroll_by(true, 1)
+        .Down | .Char('j') => app.diff.scroll_by(false, 1)
+        .PageUp => app.diff.scroll_by(true, page)
+        .PageDown => app.diff.scroll_by(false, page)
+        .Home => app.diff.scroll_by(true, app.diff.layout.scroll)
+        .End => app.diff.scroll_by(false, app.diff.layout.rows.len())
+        .Left => app.step_diff_turn(true)
+        .Right => app.step_diff_turn(false)
+        .Char('n') | .Char('p') => {
+            let count = app.diff.patch.files.len()
+            if count == 0 { return }
+            app.diff.file = if key.code == .Char('n') { std.num.min(app.diff.file + 1, count - 1) } else { sub_sat(app.diff.file, 1) }
+            app.diff.layout.reveal = true
+        }
+        .Enter | .Char(' ') => {
+            if app.diff.file >= app.diff.patch.files.len() { return }
+            app.diff.toggle_file(app.diff.patch.files[app.diff.file].path.clone())
+            app.diff.layout.reveal = true
+        }
+        .Char('c') => app.diff.toggle_all_files()
+        .Char('v') => app.set_diff_split(!app.diff.split)
+        .Char('w') => { app.diff.ignore_space = !app.diff.ignore_space }
+        .Char('l') => {
+            app.diff.wrap = !app.diff.wrap
+            app.diff.layout.key = .None
+        }
+        _ => ()
+    }
+}
+
+fn click_diff(mut app: AppState, hit: DiffHit) {
+    if hit is .Toggle { return app.toggle_diff() }
+    app.focus = .Diff
+    match hit {
+        .Unified => app.set_diff_split(false)
+        .Split => app.set_diff_split(true)
+        .Older => app.step_diff_turn(true)
+        .Newer => app.step_diff_turn(false)
+        .File(path) => {
+            let .Some(at) = app.diff.patch.files.find_index({ f => f.path == path }) else { return }
+            app.diff.file = at
+            app.diff.toggle_file(path)
+        }
+        _ => ()
+    }
+}
+
+// --- Saving the view ---
+
+/// Read the view used last, and save later changes of it to the same place.
+fn AppState.attach_diff_prefs(mut app: AppState, data_dir: str) needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, DIFF_PREFS_FILE)
+    let text = settings_text(path) catch { _ => "" }
+    let prefs: DiffPrefs = std.json.decode(text) catch { _ => DiffPrefs {} }
+    app.diff.split = prefs.diffView == "split"
+    app.diff.saved_split = app.diff.split
+    app.diff.prefs_path = .Some(path)
+}
+
+fn AppState.save_diff_prefs(mut app: AppState) needs { std.sys.Fs } {
+    let .Some(path) = app.diff.prefs_path.clone() else { return }
+    if app.diff.split == app.diff.saved_split { return }
+    // A failure only costs the preference, and is not tried again for the same choice.
+    app.diff.saved_split = app.diff.split
+    let prefs = DiffPrefs { diffView: if app.diff.split { "split" } else { "unified" } }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode(prefs)}\n")) catch { _ => () }
+}

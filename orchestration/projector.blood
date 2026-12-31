@@ -34,12 +34,13 @@ pub fn project(mut model: ReadModel, event: Event) {
         .ProjectArchived { project_id } => set_project_archived(mut model, project_id, true, at)
         .ProjectUnarchived { project_id } => set_project_archived(mut model, project_id, false, at)
 
-        .ThreadCreated { thread_id, project_id, title, provider, model: model_slug, runtime_mode, interaction_mode } => {
+        .ThreadCreated { thread_id, project_id, title, provider: kind, instance, model: model_slug, runtime_mode, interaction_mode } => {
             model.threads.push(Thread {
                 id: thread_id.clone(),
                 project_id: project_id.clone(),
                 title: title.clone(),
-                provider: provider,
+                provider: kind,
+                instance: provider.instance_or_default(instance, kind),
                 model: model_slug.clone(),
                 runtime_mode: runtime_mode,
                 interaction_mode: interaction_mode,
@@ -93,10 +94,11 @@ pub fn project(mut model: ReadModel, event: Event) {
                 })
             }
         }
-        .ThreadTurnStartRequested { thread_id, turn_id, provider, model: model_slug } => {
+        .ThreadTurnStartRequested { thread_id, turn_id, provider: kind, instance, model: model_slug } => {
             with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
                 // The thread adopts the provider/model actually used for the turn.
-                thread.provider = provider
+                thread.provider = kind
+                thread.instance = provider.instance_or_default(instance, kind)
                 thread.model = model_slug.clone()
                 thread.latest_turn = .Some(LatestTurn {
                     turn_id: turn_id.clone(),
@@ -116,7 +118,8 @@ pub fn project(mut model: ReadModel, event: Event) {
             with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
                 let next = session.clone()
                 next.updated_at = at
-                if next.resume_id.is_none() && thread.session is .Some(last) && last.provider == next.provider {
+                next.instance = provider.instance_or_default(next.instance, next.provider)
+                if next.resume_id.is_none() && thread.session is .Some(last) && last.belongs_to(next.instance, next.home ?? "") {
                     next.resume_id = last.resume_id.clone()
                 }
                 thread.session = .Some(next)

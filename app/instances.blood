@@ -1,0 +1,213 @@
+// Provider instances in the app: which there are, what they are called, and which one the draft and
+// each thread use. In local mode they come from the settings (backend/instances.blood); connected to
+// a server, from the server (remote_instances.blood).
+namespace app
+
+fn AppState.enabled(app: AppState, instance: str) -> bool { app.registry.settings.get(instance).enabled }
+
+/// The provider of an instance.
+fn AppState.instance_kind(app: AppState, instance: str) -> provider.ProviderKind {
+    if app.remote.is_on() && app.remote.link.instance(instance) is .Some(found) { return found.kind }
+    app.registry.settings.kind_of(instance)
+}
+
+/// The name to show for an instance.
+fn AppState.instance_name(app: AppState, instance: str) -> str {
+    if app.remote.is_on() {
+        if app.remote.link.instance(instance) is .Some(found) { return found.name.clone() }
+        if provider.ProviderKind.from_id(instance) is .Some(kind) { return kind.display_name() }
+        return plain(instance)
+    }
+    app.registry.settings.label(instance)
+}
+
+/// An instance's name, saying so if it is gone.
+fn AppState.instance_title(app: AppState, instance: str) -> str {
+    let name = app.instance_name(instance)
+    if app.instance_gone(instance) { "$name (removed)" } else { name }
+}
+
+/// An instance's name with its login.
+fn AppState.instance_login(app: AppState, instance: str) -> str {
+    let name = app.instance_name(instance)
+    if app.remote.is_on() {
+        return if app.remote.link.instance(instance) is .Some(found) { found.login.label(name) } else { name }
+    }
+    app.login(instance).label(name)
+}
+
+/// Whether an instance was removed, here or from the settings file, or is not on the server.
+fn AppState.instance_gone(app: AppState, instance: str) -> bool {
+    if app.remote.is_on() { return !app.remote.link.instances.is_empty() && app.remote.link.instance(instance).is_none() }
+    if app.registry.settings.find(instance) is .Some(found) { return found.removed }
+    provider.ProviderKind.from_id(instance).is_none()
+}
+
+/// Whether the model picker offers an instance.
+fn AppState.offers(app: AppState, instance: str) -> bool {
+    app.catalog().find_index({ entry => entry.instance == instance }).is_some()
+}
+
+/// Why no turn can run on an instance.
+fn AppState.instance_problem(app: AppState, instance: str) -> Option<str> {
+    let name = app.instance_name(instance)
+    if app.remote.is_on() && app.instance_gone(instance) {
+        return .Some("$name was removed from the server. Its threads can still be read")
+    }
+    if app.instance_gone(instance) { return .Some("$name was removed. This thread can still be read; pick another provider to continue it") }
+    if app.remote.is_on() {
+        if app.remote.link.instance(instance) is .Some(found) && !found.usable { return .Some("$name cannot be used on the server") }
+        return .None
+    }
+    if app.registry.settings.find(instance).is_some() && !app.enabled(instance) { return .Some("$name is disabled in /settings") }
+    // Without any CLI (the offline demo) every provider is played by the mock.
+    let any_real = app.registry.settings.instances().find_index({ i => app.registry.is_real(i.id) }).is_some()
+    if any_real && !app.registry.is_real(instance) { return .Some("$name is not installed") }
+    .None
+}
+
+/// The instance named by `text`: an id, a name, or a provider for its default instance.
+fn AppState.find_instance(app: AppState, text: str) -> Option<str> {
+    let wanted = text.trim().lower()
+    let known: Vec<(str, str)> = if app.remote.is_on() {
+        app.remote.link.instances.map { i => (i.id.clone(), i.name.clone()) }
+    } else {
+        app.registry.settings.instances().map { i => (i.id.clone(), i.label()) }
+    }
+    for entry in known { if entry.0.lower() == wanted || entry.1.lower() == wanted { return .Some(entry.0.clone()) } }
+    if provider.ProviderKind.from_id(text.trim().clone()) is .Some(kind) { .Some(kind.id()) } else { .None }
+}
+
+/// `/provider NAME`. Returns false if there is no such instance.
+fn AppState.pick_provider(mut app: AppState, text: str) -> bool {
+    let .Some(instance) = app.find_instance(text) else { return false }
+    let name = app.instance_name(instance)
+    if app.offers(instance) {
+        app.select_instance(instance)
+        app.status = .Some("Provider: $name")
+    } else {
+        app.status = .Some(app.instance_problem(instance) ?? "$name is not installed")
+    }
+    true
+}
+
+/// Use an instance for the next turns, with its default model.
+fn AppState.select_instance(mut app: AppState, instance: str) {
+    app.draft_instance = instance.clone()
+    app.draft_provider = app.instance_kind(instance)
+    let model = app.entry(instance).default_model().slug
+    for entry in app.catalog() { if entry.instance == instance { model = entry.default_model().slug } }
+    app.draft_model = model
+}
+
+/// Point the draft at the instance and model a thread runs on. An instance that cannot run turns is
+/// kept too, and `submit_composer` then says why: another one would be another account.
+fn AppState.follow_thread(mut app: AppState, thread: orchestration.Thread) {
+    if !app.offers(thread.instance) && thread.messages.is_empty() { return }
+    app.draft_instance = thread.instance.clone()
+    app.draft_provider = thread.provider
+    app.draft_model = thread.model.clone()
+    if app.instance_gone(thread.instance) { app.status = app.instance_problem(thread.instance) }
+}
+
+/// Record the config folder of sessions from before it was recorded, once: the settings are still the
+/// ones they ran with, and a later change of the folder must not take them along. Keeps the threads'
+/// times, which order them.
+fn AppState.pin_old_sessions(mut app: AppState) {
+    let threads = app.engine.model().threads.clone()
+    for thread in threads {
+        let .Some(old) = thread.session else { continue }
+        if old.home.is_some() || old.resume_id.is_none() { continue }
+        let session = old.clone()
+        session.home = .Some(app.registry.config_folder(thread.instance))
+        session.instance = provider.instance_for_log(thread.instance, thread.provider)
+        let _ = app.engine.dispatch(.ThreadSessionSet { thread_id: thread.id.clone(), session }, thread.updated_at) catch { _ => [] }
+    }
+}
+
+/// After the user selected another thread. One without messages takes the draft as it is.
+fn AppState.follow_selected(mut app: AppState) {
+    let .Some(found) = app.active_thread() else { return }
+    if found.messages.is_empty() { return }
+    let thread = found.to_owned()
+    app.follow_thread(thread)
+}
+
+/// An instance's catalog entry, with the account's own models where they are known.
+fn AppState.entry(app: AppState, instance: str) -> provider.ProviderCatalogEntry {
+    let entry = provider.catalog_entry(app.registry.settings.kind_of(instance))
+    entry.instance = instance.clone()
+    for known in app.account_models { if known.0 == instance { entry.models = known.1.clone() } }
+    for id in app.registry.settings.get(instance).custom_models {
+        if entry.models.find_index({ m => m.slug == id }) is .None {
+            entry.models.push(provider.ProviderModel { slug: id.clone(), name: id.clone() })
+        }
+    }
+    entry
+}
+
+/// The local instances to offer: those whose CLI is installed. With none (the offline mock) those of
+/// Codex and Claude stand in.
+fn AppState.local_catalog(app: AppState) -> Vec<provider.ProviderCatalogEntry> {
+    let instances = app.registry.settings.instances().filter { i => i.config.enabled }
+    let entries: Vec<provider.ProviderCatalogEntry> = []
+    for i in instances { if app.registry.is_real(i.id) { entries.push(app.entry(i.id)) } }
+    if entries.is_empty() {
+        for i in instances { if i.kind == .Codex || i.kind == .ClaudeAgent { entries.push(app.entry(i.id)) } }
+    }
+    // With those disabled too there is still one entry, but `submit_composer` refuses its turns.
+    if entries.is_empty() { entries.push(app.entry(if instances.is_empty() { "codex" } else { instances[0].id.clone() })) }
+    entries
+}
+
+/// Take an account's model list, moving the draft off a model it does not offer.
+fn AppState.use_models(mut app: AppState, instance: str, models: Vec<provider.ProviderModel>) {
+    if models.is_empty() || app.registry.settings.get(instance).enabled == false { return }
+    app.account_models.retain { known => known.0 != instance }
+    app.account_models.push((instance.clone(), models.clone()))
+    if app.remote.is_on() || app.draft_instance != instance { return }
+    if app.entry(instance).models.find_index({ m => m.slug == app.draft_model }) is .None {
+        app.draft_model = models[0].slug.clone()
+    }
+}
+
+/// Forget what was detected for an instance: it is another CLI or account now.
+fn AppState.forget_account(mut app: AppState, instance: str) {
+    app.account_models.retain { known => known.0 != instance }
+    app.set_login(instance, .Unknown)
+}
+
+/// Replace an instance's settings and bring the draft in line with them.
+fn AppState.configure(mut app: AppState, instance: str, next: backend.CliConfig) {
+    let old = app.registry.settings.get(instance)
+    app.registry.settings.set(instance, next)
+    let moved = old.binary_path != next.binary_path || old.home_dir != next.home_dir
+    if moved { app.forget_account(instance) }
+    if moved || old.enabled != next.enabled { app.settings.recheck = true }
+    // On a server the draft uses the server's instances.
+    if app.remote.is_on() || app.draft_instance != instance { return }
+    if !next.enabled {
+        app.select_instance(app.catalog()[0].instance)
+    } else {
+        let slug = app.draft_model.clone()
+        let removed = old.custom_models.contains(slug) && !next.custom_models.contains(slug)
+        if removed && app.entry(instance).models.find_index({ m => m.slug == slug }).is_none() { app.select_instance(instance) }
+    }
+}
+
+/// Add an instance of `kind`, a copy of the default one, and return its id.
+fn AppState.add_instance(mut app: AppState, kind: provider.ProviderKind) -> str {
+    let id = app.registry.settings.add(kind, app.engine.mint_id("i"))
+    app.settings.recheck = true
+    id
+}
+
+/// Remove an added instance. Its threads stay, but take no more turns on it.
+fn AppState.remove_instance(mut app: AppState, instance: str) {
+    app.registry.settings.remove(instance)
+    app.registry.set_available(instance, false)
+    app.forget_account(instance)
+    if app.remote.is_on() || app.draft_instance != instance { return }
+    if app.active_thread() is .Some(thread) && thread.instance == instance && !thread.messages.is_empty() { return }
+    app.select_instance(app.catalog()[0].instance)
+}

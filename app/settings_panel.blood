@@ -5,8 +5,8 @@ namespace app
 
 /// The panel's selection, and what the event loop has to do for it.
 pub struct SettingsPanel {
-    /// Index into `backend.configurable_providers()`.
-    provider: u64 = 0,
+    /// The id of the provider instance shown.
+    instance: str = "codex",
     row: u64 = 0,
     /// The model whose options are shown.
     model: u64 = 0,
@@ -15,6 +15,8 @@ pub struct SettingsPanel {
     /// The text being typed into the selected row.
     editing: Option<str> = .None,
     error: Option<str> = .None,
+    /// Enter was pressed once on "Remove"; again removes the instance.
+    removing: bool = false,
     /// The CLIs and logins must be looked up again.
     recheck: bool = false,
     store: Option<SettingsStore> = .None,
@@ -22,32 +24,46 @@ pub struct SettingsPanel {
 
 /// One line of the panel that can be selected.
 @derive(Copy, Eq, Show)
-enum SettingsRow { Enabled, Binary, Home, Custom(u64), AddModel, Model, Option(u64) }
+enum SettingsRow { Enabled, Name, Binary, Home, Custom(u64), AddModel, Model, Option(u64), AddInstance, Remove }
 
 pub fn AppState.open_settings(mut app: AppState) {
-    let kind = app.draft_provider
-    app.settings.provider = backend.configurable_providers().find_index({ k => k == kind }) ?? 0
+    app.settings.instance = app.draft_instance.clone()
     app.settings.editing = .None
     app.focus_settings_provider()
     let slug = app.draft_model.clone()
-    app.settings.model = app.entry(app.settings_kind()).models.find_index({ m => m.slug == slug }) ?? 0
+    app.settings.model = app.entry(app.settings_instance()).models.find_index({ m => m.slug == slug }) ?? 0
     app.overlay = .Settings
 }
 
-/// Go to the first row of the provider just chosen.
+/// Go to the first row of the instance just chosen.
 fn AppState.focus_settings_provider(mut app: AppState) {
     app.settings.row = 0
     app.settings.model = 0
     app.settings.error = .None
+    app.settings.removing = false
+}
+
+/// The position of the instance shown among all of them. One that is gone gives way to the first.
+fn AppState.settings_tab(app: AppState) -> u64 {
+    app.registry.settings.instances().find_index({ i => i.id == app.settings.instance }) ?? 0
+}
+
+fn AppState.settings_instance(app: AppState) -> str { app.registry.settings.instances()[app.settings_tab()].id.clone() }
+
+fn AppState.select_settings_tab(mut app: AppState, index: u64) {
+    let instances = app.registry.settings.instances()
+    if index >= instances.len() { return }
+    app.settings.instance = instances[index].id.clone()
+    app.focus_settings_provider()
 }
 
 fn AppState.settings_kind(app: AppState) -> provider.ProviderKind {
-    backend.configurable_providers()[app.settings.provider]
+    app.registry.settings.kind_of(app.settings_instance())
 }
 
 /// The model whose options are shown.
 fn AppState.settings_model(app: AppState) -> provider.ProviderModel {
-    let models = app.entry(app.settings_kind()).models
+    let models = app.entry(app.settings_instance()).models
     models[std.num.min(app.settings.model, models.len() - 1)].clone()
 }
 
@@ -56,7 +72,7 @@ fn AppState.settings_options(app: AppState) -> Vec<backend.OptionDescriptor> {
     let efforts = app.settings_model().efforts
     if efforts.is_empty() {
         // A custom model is not in the account's list: offer every level that list knows.
-        for model in app.entry(kind).models {
+        for model in app.entry(app.settings_instance()).models {
             for level in model.efforts {
                 if !efforts.contains(level) { efforts.push(level.clone()) }
             }
@@ -67,43 +83,22 @@ fn AppState.settings_options(app: AppState) -> Vec<backend.OptionDescriptor> {
 
 fn AppState.settings_rows(app: AppState) -> Vec<SettingsRow> {
     let kind = app.settings_kind()
-    let rows: Vec<SettingsRow> = [.Enabled, .Binary]
+    let rows: Vec<SettingsRow> = [.Enabled, .Name, .Binary]
     if backend.home_variable(kind).is_some() { rows.push(.Home) }
     if backend.takes_model(kind) {
-        for i in 0..app.registry.settings.get(kind).custom_models.len() { rows.push(.Custom(i)) }
+        for i in 0..app.registry.settings.get(app.settings_instance()).custom_models.len() { rows.push(.Custom(i)) }
         rows.push(.AddModel)
         rows.push(.Model)
         for i in 0..app.settings_options().len() { rows.push(.Option(i)) }
     }
+    rows.push(.AddInstance)
+    if app.settings_instance() != kind.id() { rows.push(.Remove) }
     rows
 }
 
-fn AppState.enabled(app: AppState, kind: provider.ProviderKind) -> bool { app.registry.settings.get(kind).enabled }
-
-fn AppState.set_login(mut app: AppState, kind: provider.ProviderKind, status: backend.LoginStatus) {
-    app.logins.retain({ entry => entry.0 != kind })
-    app.logins.push((kind, status.clone()))
-}
-
-/// Replace a provider's settings and bring the draft in line with them.
-fn AppState.configure(mut app: AppState, kind: provider.ProviderKind, next: backend.CliConfig) {
-    let old = app.registry.settings.get(kind)
-    app.registry.settings.set(kind, next)
-    let moved = old.binary_path != next.binary_path || old.home_dir != next.home_dir
-    if moved {
-        // Another CLI or account: what was detected no longer holds.
-        if kind == .Codex { app.codex_models = [] }
-        app.set_login(kind, .Unknown)
-    }
-    if moved || old.enabled != next.enabled { app.settings.recheck = true }
-    if app.draft_provider != kind { return }
-    if !next.enabled {
-        app.select_provider(app.catalog()[0].kind)
-    } else {
-        let slug = app.draft_model.clone()
-        let removed = old.custom_models.contains(slug) && !next.custom_models.contains(slug)
-        if removed && app.entry(kind).models.find_index({ m => m.slug == slug }).is_none() { app.select_provider(kind) }
-    }
+fn AppState.set_login(mut app: AppState, instance: str, status: backend.LoginStatus) {
+    app.logins.retain({ entry => entry.0 != instance })
+    app.logins.push((instance.clone(), status.clone()))
 }
 
 /// A key press while the panel is open.
@@ -116,16 +111,15 @@ fn handle_settings(mut app: AppState, key: Key) {
     let rows = app.settings_rows()
     app.settings.row = std.num.min(app.settings.row, rows.len() - 1)
     let row = rows[app.settings.row]
-    let kinds = backend.configurable_providers().len()
+    let count = app.registry.settings.instances().len()
+    if row != .Remove || key.code != .Enter { app.settings.removing = false }
     match key.code {
         .Esc => { app.overlay = .None }
         .Tab => {
-            app.settings.provider = (app.settings.provider + 1) % kinds
-            app.focus_settings_provider()
+            app.select_settings_tab((app.settings_tab() + 1) % count)
         }
         .BackTab => {
-            app.settings.provider = (app.settings.provider + kinds - 1) % kinds
-            app.focus_settings_provider()
+            app.select_settings_tab((app.settings_tab() + count - 1) % count)
         }
         .Up => { app.settings.row = sub_sat(app.settings.row, 1) }
         .Down => { app.settings.row = std.num.min(app.settings.row + 1, rows.len() - 1) }
@@ -139,26 +133,53 @@ fn handle_settings(mut app: AppState, key: Key) {
 }
 
 fn AppState.activate_setting(mut app: AppState, row: SettingsRow) {
-    let config = app.registry.settings.get(app.settings_kind())
+    let config = app.registry.settings.get(app.settings_instance())
     match row {
         .Enabled | .Model | .Option(_) => app.step_setting(row, true)
+        .Name => { app.settings.editing = .Some(app.registry.settings.label(app.settings_instance())) }
         .Binary => { app.settings.editing = .Some(config.binary_path.clone()) }
         .Home => { app.settings.editing = .Some(config.home_dir.clone()) }
         .AddModel => { app.settings.editing = .Some("") }
         .Custom(_) => { app.settings.error = .Some("Delete removes this model") }
+        .AddInstance => {
+            // It starts as a copy of the default one, with its name open to edit.
+            app.settings.instance = app.add_instance(app.settings_kind())
+            app.focus_settings_provider()
+            app.settings.row = 1
+            app.activate_setting(.Name)
+        }
+        .Remove => app.remove_shown_instance()
     }
+}
+
+/// Remove the instance shown, once asked twice.
+fn AppState.remove_shown_instance(mut app: AppState) {
+    let instance = app.settings_instance()
+    if app.active_turn is .Some(turn) && turn.instance == instance {
+        app.settings.error = .Some("Wait for its running turn")
+        return
+    }
+    if !app.settings.removing {
+        app.settings.removing = true
+        app.settings.error = .Some("Enter again removes ${app.registry.settings.label(instance)}; its threads stay readable")
+        return
+    }
+    let kind = app.settings_kind()
+    app.remove_instance(instance)
+    app.settings.instance = kind.id()
+    app.focus_settings_provider()
 }
 
 /// Step a row's value. Options cycle through the CLI's default and each choice.
 fn AppState.step_setting(mut app: AppState, row: SettingsRow, forward: bool) {
     let kind = app.settings_kind()
-    let config = app.registry.settings.get(kind)
+    let config = app.registry.settings.get(app.settings_instance())
     match row {
         .Enabled => {
             config.enabled = !config.enabled
-            app.configure(kind, config)
+            app.configure(app.settings_instance(), config)
         }
-        .Model => { app.settings.model = cycle(app.settings.model, app.entry(kind).models.len(), forward) }
+        .Model => { app.settings.model = cycle(app.settings.model, app.entry(app.settings_instance()).models.len(), forward) }
         .Option(i) => {
             let d = app.settings_options()[i].clone()
             let model = app.settings_model().slug
@@ -169,9 +190,9 @@ fn AppState.step_setting(mut app: AppState, row: SettingsRow, forward: bool) {
             }
             let next = cycle(at, d.choices.len() + 1, forward)
             config.set_option(model, d.id, if next == 0 { .None } else { .Some(d.choices[next - 1].clone()) })
-            app.configure(kind, config)
+            app.configure(app.settings_instance(), config)
         }
-        .Binary | .Home | .Custom(_) | .AddModel => ()
+        .Name | .Binary | .Home | .Custom(_) | .AddModel | .AddInstance | .Remove => ()
     }
 }
 
@@ -184,7 +205,7 @@ fn cycle(at: u64, count: u64, forward: bool) -> u64 {
 /// Put a row back to its default, or remove a custom model with its options.
 fn AppState.clear_setting(mut app: AppState, row: SettingsRow) {
     let kind = app.settings_kind()
-    let config = app.registry.settings.get(kind)
+    let config = app.registry.settings.get(app.settings_instance())
     match row {
         .Binary => { config.binary_path = "" }
         .Home => { config.home_dir = "" }
@@ -197,9 +218,13 @@ fn AppState.clear_setting(mut app: AppState, row: SettingsRow) {
             let id = app.settings_options()[i].id.clone()
             config.set_option(app.settings_model().slug, id, .None)
         }
-        .Enabled | .AddModel | .Model => return
+        .Name => {
+            app.registry.settings.rename(app.settings_instance(), "")
+            return
+        }
+        .Enabled | .AddModel | .Model | .AddInstance | .Remove => return
     }
-    app.configure(kind, config)
+    app.configure(app.settings_instance(), config)
 }
 
 fn handle_settings_edit(mut app: AppState, key: Key) {
@@ -229,13 +254,21 @@ fn AppState.paste_setting(mut app: AppState, text: str) {
 /// Take the typed text into the selected row, or say why not and keep editing.
 fn AppState.commit_setting(mut app: AppState, typed: str) {
     let kind = app.settings_kind()
-    let config = app.registry.settings.get(kind)
+    let config = app.registry.settings.get(app.settings_instance())
     let row = app.settings_rows()[app.settings.row]
     // Windows' "Copy as path" puts quotes around a path.
     let text = typed.trim()
     if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") { text = text[1..text.len() - 1].clone() }
     let error: Option<str> = .None
     match row {
+        .Name => {
+            let instance = app.settings_instance()
+            // Its provider's name is what a default instance is called without one of its own.
+            if instance == kind.id() && (text.is_empty() || text == kind.display_name()) { text = "" } else {
+                error = app.registry.settings.name_problem(instance, text)
+            }
+            if error.is_none() { app.registry.settings.rename(instance, text) }
+        }
         .Binary => {
             if text.is_empty() || backend.is_binary_path(text) { config.binary_path = text } else {
                 error = .Some("Use a full path, or a program name to find on PATH")
@@ -253,7 +286,7 @@ fn AppState.commit_setting(mut app: AppState, typed: str) {
             }
             if !backend.is_custom_model_id(text) {
                 error = .Some("Not a model id")
-            } else if app.entry(kind).models.find_index({ m => m.slug == text }).is_some() {
+            } else if app.entry(app.settings_instance()).models.find_index({ m => m.slug == text }).is_some() {
                 error = .Some("$text is already in the list")
             } else {
                 config.custom_models.push(text)
@@ -261,17 +294,19 @@ fn AppState.commit_setting(mut app: AppState, typed: str) {
                 app.settings.row += 1
             }
         }
-        .Enabled | .Custom(_) | .Model | .Option(_) => ()
+        .Enabled | .Custom(_) | .Model | .Option(_) | .AddInstance | .Remove => ()
     }
     app.settings.error = error.clone()
     if error.is_some() { return }
     app.settings.editing = .None
-    app.configure(kind, config)
+    app.configure(app.settings_instance(), config)
 }
 
 // --- Drawing ---
 
 const SETTINGS_LABEL_COLUMNS: u64 = 20
+
+fn settings_tab_text(instance: backend.Instance) -> str { " ${provider_icon(instance.kind)} ${plain(instance.label())} " }
 
 fn draw_settings(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
     let palette = app.palette
@@ -281,10 +316,20 @@ fn draw_settings(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, scre
     let height = std.num.min(rows.len() + 7, screen_height)
 
     let tabs: Vec<Span> = []
-    let kinds = backend.configurable_providers()
-    for i in 0..kinds.len() {
-        let text = " ${provider_icon(kinds[i])} ${kinds[i].display_name()} "
-        tabs.push(if i == app.settings.provider {
+    let instances = app.registry.settings.instances()
+    let shown_tab = app.settings_tab()
+    // More tabs than fit are cut at the start, as far as the selected one needs.
+    let used: u64 = 0
+    let from = shown_tab
+    for back in 0..shown_tab + 1 {
+        used += cells(settings_tab_text(instances[shown_tab - back]))
+        if back > 0 && used + 2 > inner { break }
+        from = shown_tab - back
+    }
+    if from > 0 { tabs.push(Span { text: "‹ ", fg: palette.muted, hit: .SettingsTab(from - 1) }) }
+    for i in from..instances.len() {
+        let text = settings_tab_text(instances[i])
+        tabs.push(if i == shown_tab {
             Span { text, fg: palette.selected_text, bg: palette.selection, bold: true, hit: .SettingsTab(i) }
         } else {
             Span { text, fg: palette.muted, hit: .SettingsTab(i) }
@@ -325,19 +370,21 @@ fn draw_settings(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, scre
     draw_popup(mut v, "settings", popup, x, y, width)
 }
 
-/// The provider's detected state.
+/// The instance's detected state.
 fn AppState.settings_note(app: AppState) -> str {
-    let kind = app.settings_kind()
-    if !app.registry.settings.get(kind).enabled { return "${kind.display_name()} is disabled" }
-    app.login(kind).describe(kind)
+    let instance = app.settings_instance()
+    let name = app.registry.settings.label(instance)
+    if !app.registry.settings.get(app.settings_instance()).enabled { return "$name is disabled" }
+    app.login(instance).describe(name)
 }
 
 fn AppState.setting_line(app: AppState, row: SettingsRow, selected: bool, width: u64) -> Line {
     let palette = app.palette
     let kind = app.settings_kind()
-    let config = app.registry.settings.get(kind)
+    let config = app.registry.settings.get(app.settings_instance())
     let (label, value) = match row {
         .Enabled => ("Enabled", if config.enabled { "on" } else { "off" })
+        .Name => ("Name", app.registry.settings.label(app.settings_instance()))
         .Binary => ("CLI path", if config.binary_path.is_empty() { "${backend.default_binary(kind)} (from PATH)" } else { config.binary_path.clone() })
         .Home => ("Config folder", if config.home_dir.is_empty() { "default" } else { config.home_dir.clone() })
         .Custom(i) => ("Custom model", config.custom_models[i].clone())
@@ -347,6 +394,8 @@ fn AppState.setting_line(app: AppState, row: SettingsRow, selected: bool, width:
             let d = app.settings_options()[i].clone()
             ("  ${d.label}", config.option(app.settings_model().slug, d.id) ?? "default")
         }
+        .AddInstance => ("Add setup", "another ${kind.display_name()} with its own account and settings")
+        .Remove => ("Remove setup", if app.settings.removing { "Enter again to remove" } else { "its threads stay readable" })
     }
     let room = sub_sat(width, SETTINGS_LABEL_COLUMNS + 2)
     let name = take_cells(label, SETTINGS_LABEL_COLUMNS)

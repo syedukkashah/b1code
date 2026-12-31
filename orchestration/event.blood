@@ -41,6 +41,8 @@ pub enum EventPayload {
         project_id: str,
         title: str,
         provider: provider.ProviderKind,
+        /// The provider instance; empty for the default one, and in logs from before instances.
+        @std.Json(omit_empty) instance: str = "",
         model: str,
         runtime_mode: provider.RuntimeMode,
         interaction_mode: provider.InteractionMode,
@@ -73,6 +75,8 @@ pub enum EventPayload {
         thread_id: str,
         turn_id: str,
         provider: provider.ProviderKind,
+        /// The provider instance; empty for the default one, and in logs from before instances.
+        @std.Json(omit_empty) instance: str = "",
         model: str,
     },
     ThreadTurnInterruptRequested {

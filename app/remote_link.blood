@@ -22,6 +22,8 @@ enum RemoteJob {
     Connect { session: u64, url: str },
     /// Commands to send in order. After one fails the others are not sent.
     Send { batch: u64, commands: Vec<str> },
+    /// A request for a diff.
+    Ask { session: u64, id: u64, body: str },
     Disconnect,
 }
 
@@ -37,13 +39,19 @@ enum RemoteNews {
     /// The server's state, which includes the effects of the batches in `done`.
     Snapshot { snapshot: RemoteSnapshot, done: Vec<u64> },
     Message { thread_id: str, message: orchestration.Message },
+    /// The provider instances the server has.
+    Instances(Vec<RemoteInstance>),
     BatchFailed { batch: u64, reason: str },
+    /// The answer to an `Ask`.
+    Diff { id: u64, outcome: DiffOutcome },
 }
 
 /// Why a connection or an attempt at one is over.
 enum LinkEnd { Lost { reason: str }, Refused { reason: str }, Job(RemoteJob), Quit }
 
 struct LinkBatch { id: u64, commands: Vec<str>, next: u64 = 0 }
+
+struct LinkQuestion { id: u64, body: str }
 
 struct EarlyMessage { sequence: u64, thread_id: str, message: orchestration.Message }
 
@@ -55,9 +63,14 @@ struct Traffic {
     command: Option<(str, u64)> = .None,
     /// The snapshot being answered, and when it was asked for.
     snapshot: Option<(str, u64)> = .None,
+    /// Diffs to ask for, and the one being answered with the time it was asked for.
+    questions: Vec<LinkQuestion> = [],
+    question: Option<(str, u64, u64)> = .None,
     /// Something happened that the last snapshot does not have.
     stale: bool = true,
     last_snapshot: u64 = 0,
+    /// The id of the request for the server's provider instances, once made.
+    config: Option<str> = .None,
     /// Batches the server has carried out, and those of them the snapshot on its way includes.
     carried_out: Vec<u64> = [],
     included: Vec<u64> = [],
@@ -102,6 +115,7 @@ fn run_remote(jobs: std.sync.Channel<RemoteJob>, reports: std.sync.Channel<Remot
 } {
     loop {
         let job = jobs.recv() catch { _ => return }
+        if job is .Ask { session, id, .. } { tell_unanswered(reports, session, id, "Not connected to the server.") }
         while job is .Connect { session, url } {
             match keep_connected(session, url, jobs, reports) {
                 .Job(next) => job = next
@@ -151,6 +165,7 @@ fn keep_connected(session: u64, url: str, jobs: std.sync.Channel<RemoteJob>, rep
             if now >= until { break }
             match jobs.recv_timeout(until - now) {
                 .Ok(.Send { batch, .. }) => tell(reports, session, .BatchFailed { batch, reason: "not connected" })
+                .Ok(.Ask { id, .. }) => tell_unanswered(reports, session, id, "Not connected to the server.")
                 .Ok(job) => return .Job(job)
                 .Err(.Timeout) => break
                 .Err(_) => return .Quit
@@ -172,6 +187,8 @@ fn talk(
     for batch in traffic.batches {
         tell(reports, session, .BatchFailed { batch: batch.id, reason: "the connection ended before the server confirmed it" })
     }
+    if traffic.question is .Some(asked) { tell_unanswered(reports, session, asked.1, "The connection ended before the diff arrived.") }
+    for waiting in traffic.questions { tell_unanswered(reports, session, waiting.id, "The connection ended before the diff arrived.") }
     // Reported with the first snapshot after reconnecting.
     for id in traffic.included { carried_out.push(id) }
     for id in traffic.carried_out { carried_out.push(id) }
@@ -191,6 +208,8 @@ fn exchange(
         loop {
             match jobs.try_recv() {
                 .Ok(.Send { batch, commands }) => traffic.batches.push(LinkBatch { id: batch, commands: commands.clone() })
+                // Only the newest answer would be shown.
+                .Ok(.Ask { id, body, .. }) => traffic.questions = [LinkQuestion { id, body: body.clone() }]
                 .Ok(job) => return .Job(job)
                 .Err(.Empty) => break
                 .Err(_) => return .Quit
@@ -198,6 +217,7 @@ fn exchange(
         }
         let now = std.sys.Clock.now()
         if sub_sat(now, heard) > SILENCE_NS || traffic.overdue(now) { return .Lost { reason: "the server stopped answering" } }
+        traffic.give_up_question(now, session, reports)
         try {
             while traffic.next_request(now) is .Some(text) { conn.send_text(text, now + SEND_NS)? }
             if sub_sat(now, pinged) > PING_NS {
@@ -229,12 +249,40 @@ fn Traffic.overdue(t: Traffic, now: u64) -> bool {
     false
 }
 
+/// A diff takes the server longer than anything else, so a late one does not end the connection.
+fn Traffic.give_up_question(mut t: Traffic, now: u64, session: u64, reports: std.sync.Channel<RemoteReport>) {
+    let .Some(asked) = t.question else { return }
+    if sub_sat(now, asked.2) <= ANSWER_NS { return }
+    let id = asked.1
+    t.question = .None
+    tell_unanswered(reports, session, id, "The server did not send the diff in time.")
+}
+
+fn tell_unanswered(reports: std.sync.Channel<RemoteReport>, session: u64, id: u64, reason: str) {
+    tell(reports, session, .Diff { id, outcome: .Message(reason.clone()) })
+}
+
+/// The changes in the server's answer, or its `error`.
+fn read_diff_answer(text: str, error: Option<str>) -> DiffOutcome {
+    if error is .Some(reason) { return .Message(reason.clone()) }
+    let answer: DiffAnswer = std.json.decode(text) catch { _ => return .Message("The server's diff was not understood.") }
+    let patch = answer.result.diff
+    if patch.len() <= PATCH_BYTES { return .Files(parse_patch(patch, false)) }
+    .Files(parse_patch(patch[0..std.text.floor_char_boundary(patch, PATCH_BYTES)].clone(), true))
+}
+
 /// The next request to send, if one is due.
 fn Traffic.next_request(mut t: Traffic, now: u64) -> Option<str> {
     if t.command.is_none() && !t.batches.is_empty() {
         t.last_id = t.last_id + 1
         t.command = .Some(("${t.last_id}", now))
         return .Some(wire_command_request(t.last_id, t.batches[0].commands[t.batches[0].next]))
+    }
+    if t.question.is_none() && !t.questions.is_empty() {
+        let next = std.mem.take(mut t.questions)[0].clone()
+        t.last_id = t.last_id + 1
+        t.question = .Some(("${t.last_id}", next.id, now))
+        return .Some(wire_request(t.last_id, next.body))
     }
     if t.stale && t.snapshot.is_none() && (t.last_snapshot == 0 || sub_sat(now, t.last_snapshot) >= SNAPSHOT_GAP_NS) {
         t.last_id = t.last_id + 1
@@ -243,6 +291,11 @@ fn Traffic.next_request(mut t: Traffic, now: u64) -> Option<str> {
         t.early = []
         t.included.append_move(std.mem.take(mut t.carried_out))
         return .Some(wire_request(t.last_id, REQUEST_SNAPSHOT))
+    }
+    if t.config.is_none() && t.last_snapshot != 0 {
+        t.last_id = t.last_id + 1
+        t.config = .Some("${t.last_id}")
+        return .Some(wire_request(t.last_id, REQUEST_CONFIG))
     }
     .None
 }
@@ -255,6 +308,10 @@ fn Traffic.receive(mut t: Traffic, text: str, now: u64, session: u64, reports: s
         if t.command is .Some(sent) && sent.0 == id {
             t.command = .None
             t.command_answered(error, session, reports)
+        } else if t.question is .Some(asked) && asked.0 == id {
+            let diff_id = asked.1
+            t.question = .None
+            tell(reports, session, .Diff { id: diff_id, outcome: read_diff_answer(text, error) })
         } else if t.snapshot is .Some(sent) && sent.0 == id {
             t.snapshot = .None
             t.last_snapshot = now
@@ -266,7 +323,14 @@ fn Traffic.receive(mut t: Traffic, text: str, now: u64, session: u64, reports: s
                 if late.sequence > sequence { tell(reports, session, .Message { thread_id: late.thread_id.clone(), message: late.message.clone() }) }
             }
             t.early = []
+        } else if t.config == Option.Some(id.clone()) {
+            // A server that does not know the request answers with an error and has only the default ones.
+            if read_instances(text, "result") is .Some(instances) { tell(reports, session, .Instances(instances)) }
         }
+        return .None
+    }
+    if envelope.channel == Option.Some(CONFIG_CHANNEL.clone()) && t.last_snapshot != 0 {
+        if read_instances(text, "data") is .Some(instances) { tell(reports, session, .Instances(instances)) }
         return .None
     }
     if envelope.channel != Option.Some(DOMAIN_EVENT_CHANNEL.clone()) { return .None }

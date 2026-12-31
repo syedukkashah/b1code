@@ -60,12 +60,12 @@ pub enum ProviderEvent {
     Completed,
     /// The turn failed; the string is a human-readable reason.
     Failed(str),
-    /// Whether a provider's CLI can be used, after a change of settings. Not part of any turn.
-    CliDetected { kind: provider.ProviderKind, available: bool },
-    /// A provider's login was detected. Not part of any turn.
-    LoginDetected { kind: provider.ProviderKind, status: LoginStatus },
+    /// Whether a provider instance's CLI can be used, after a change of settings. Not part of any turn.
+    CliDetected { instance: str, available: bool },
+    /// A provider instance's login was detected. Not part of any turn.
+    LoginDetected { instance: str, status: LoginStatus },
     /// The models the logged-in account offers, its default first.
-    ModelsDetected { kind: provider.ProviderKind, models: Vec<provider.ProviderModel> },
+    ModelsDetected { instance: str, models: Vec<provider.ProviderModel> },
 }
 
 /// The user's answer to an `ApprovalRequested` event.
@@ -265,9 +265,9 @@ fn str_field(value: std.json.Value, key: str) -> Option<str> {
     if value.get_view(key) is .Some(found) { found.as_str() } else { .None }
 }
 
-/// A registry mapping provider kinds to their adapters.
+/// A registry mapping the ids of provider instances to their adapters.
 pub struct AdapterRegistry {
-    priv adapters: Vec<ProviderAdapter>,
+    priv adapters: Vec<(str, ProviderAdapter)>,
     /// False for a mock registry, which must never start a CLI.
     priv uses_clis: bool,
     /// The user's settings, and the environment the CLIs get (see settings.blood).
@@ -287,15 +287,15 @@ pub fn AdapterRegistry.all_fallback() -> AdapterRegistry {
     AdapterRegistry { adapters: [], uses_clis: false, settings: CliSettings.default(), env: [] }
 }
 
-/// The adapter for a provider kind (always present).
-pub fn AdapterRegistry.adapter(r: AdapterRegistry, kind: provider.ProviderKind) -> ProviderAdapter {
-    for adapter in r.adapters {
-        if adapter.kind() == kind { return adapter }
+/// The adapter for a provider instance (always present).
+pub fn AdapterRegistry.adapter(r: AdapterRegistry, instance: str) -> ProviderAdapter {
+    for entry in r.adapters {
+        if entry.0 == instance { return entry.1 }
     }
-    .Fallback { kind }
+    .Fallback { kind: r.settings.kind_of(instance) }
 }
 
-/// Whether the given provider is backed by a real CLI.
-pub fn AdapterRegistry.is_real(r: AdapterRegistry, kind: provider.ProviderKind) -> bool {
-    r.adapter(kind).available()
+/// Whether the given provider instance is backed by a real CLI.
+pub fn AdapterRegistry.is_real(r: AdapterRegistry, instance: str) -> bool {
+    r.adapter(instance).available()
 }

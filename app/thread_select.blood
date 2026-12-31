@@ -1,0 +1,222 @@
+// Selecting several threads in the sidebar, and what a menu then does to all of them. Ported from
+// t1code `sidebarContextMenu.ts` and the click and key handling of its `ui.tsx`.
+//
+// Ctrl+click toggles a thread and Shift+click adds a range, if the terminal passes the click on: most
+// keep Shift+click for selecting text, and some keep Ctrl+click for links or a menu of their own. No
+// event arrives then, so asking for the held keys (held_keys.blood) cannot bring it back. The keys
+// always work: Shift+Up and Shift+Down extend the selection as in t1code. Space, which t1code does
+// not have, toggles the current thread and needs no modifier at all.
+namespace app
+
+/// How many titles the delete confirmation lists.
+const CONFIRM_TITLES: u64 = 5
+
+/// The threads picked for a common action. Ids may be stale: read them with `selected_threads`.
+pub struct ThreadSelection {
+    ids: Vec<str> = [],
+    /// Where a range starts.
+    anchor: Option<str> = .None,
+}
+
+/// The modifiers held during a click.
+@derive(Copy, Eq, Show)
+pub struct ClickMods { pub shift: bool = false, pub ctrl: bool = false }
+
+/// The modifiers of a mouse report, or those physically down, in case a console dropped them.
+fn click_mods(mods: u8, shift: bool, ctrl: bool) -> ClickMods {
+    ClickMods { shift: shift || (mods & terminal.MOD_SHIFT) != 0, ctrl: ctrl || (mods & terminal.MOD_CTRL) != 0 }
+}
+
+fn ThreadSelection.add(mut s: ThreadSelection, id: str) {
+    if !s.ids.contains(id) { s.ids.push(id.clone()) }
+}
+
+fn ThreadSelection.toggle(mut s: ThreadSelection, id: str) {
+    if s.ids.contains(id) {
+        s.ids.retain { other => other != id }
+    } else {
+        s.ids.push(id.clone())
+        s.anchor = .Some(id.clone())
+    }
+}
+
+/// Add everything from the anchor to `id`. Without an anchor in `ordered` only `id` is added, and
+/// the next range starts there.
+fn ThreadSelection.extend_to(mut s: ThreadSelection, id: str, ordered: Vec<str>) {
+    let anchor = s.anchor.clone() ?? ""
+    if ordered.find_index({ other => other == anchor }) is .Some(a) && ordered.find_index({ other => other == id }) is .Some(b) {
+        for i in std.num.min(a, b)..=std.num.max(a, b) { s.add(ordered[i]) }
+    } else {
+        s.add(id)
+        s.anchor = .Some(id.clone())
+    }
+}
+
+/// The selected threads that the sidebar can show, in its order.
+fn selected_threads(app: AppState) -> Vec<str> {
+    let found: Vec<str> = []
+    if app.sidebar.selection.ids.is_empty() { return found }
+    let model = app.engine.model()
+    for project in model.projects {
+        if project.archived { continue }
+        for thread in model.threads_for_project(project.id) {
+            if app.sidebar.selection.ids.contains(thread.id) { found.push(thread.id.clone()) }
+        }
+    }
+    found
+}
+
+/// What a menu for several threads is about; one thread keeps its own, longer menu.
+fn threads_item(ids: Vec<str>) -> Option<SidebarItem> {
+    if ids.is_empty() { return .None }
+    if ids.len() == 1 { return .Some(.Thread(ids[0].clone())) }
+    .Some(.Threads(ids.clone()))
+}
+
+/// Drop the selection. Returns whether there was one.
+fn AppState.clear_thread_selection(mut app: AppState) -> bool {
+    let any = !selected_threads(app).is_empty()
+    app.sidebar.selection = ThreadSelection {}
+    if any { app.status = .None }
+    any
+}
+
+/// Say how many threads are selected and what can be done with them.
+fn AppState.report_selection(mut app: AppState) {
+    let count = selected_threads(app).len()
+    app.status = if count == 0 { .None } else {
+        .Some("${count_threads(count)} selected · M menu · Del delete · Esc clears")
+    }
+}
+
+fn count_threads(count: u64) -> str { if count == 1 { "1 thread" } else { "$count threads" } }
+
+/// A click with Ctrl or Shift on a thread. Returns false for anything else.
+fn AppState.click_select(mut app: AppState, hit: Hit, mods: ClickMods) -> bool {
+    if !mods.ctrl && !mods.shift { return false }
+    if app.sidebar.popup != SidebarPopup.None || app.overlay != .None { return false }
+    let .Item(.Thread(id)) = hit else { return false }
+    if mods.ctrl {
+        app.sidebar.selection.toggle(id)
+    } else {
+        let model = app.engine.model()
+        let .Some(thread) = model.thread(id) else { return false }
+        let ordered: Vec<str> = []
+        for other in model.threads_for_project(thread.project_id) { ordered.push(other.id.clone()) }
+        app.sidebar.selection.extend_to(id, ordered)
+    }
+    app.focus = .Threads
+    app.report_selection()
+    true
+}
+
+/// A plain click on a thread or project ends the selection; the next range starts at the thread.
+fn AppState.click_unselects(mut app: AppState, item: SidebarItem) {
+    app.clear_thread_selection()
+    if item is .Thread(id) { app.sidebar.selection.anchor = .Some(id.clone()) }
+}
+
+/// The item a right click on `item` opens the menu for: the selection, if `item` is part of it.
+/// Otherwise the selection ends.
+fn AppState.right_clicked(mut app: AppState, item: SidebarItem) -> SidebarItem {
+    if item is .Thread(id) {
+        let ids = selected_threads(app)
+        if ids.contains(id) && threads_item(ids) is .Some(all) { return all }
+    }
+    app.clear_thread_selection()
+    item.clone()
+}
+
+/// Space, Shift+Up and Shift+Down in the thread list. Returns false for other keys.
+fn AppState.select_with_key(mut app: AppState, key: Key) -> bool {
+    if app.focus != .Threads { return false }
+    if key.code == .Char(' ') {
+        let threads = app.project_threads()
+        let current = app.selected_thread.clone() ?? ""
+        if threads.contains(current) {
+            app.sidebar.selection.toggle(current)
+            app.report_selection()
+        } else {
+            app.status = .Some("No thread selected")
+        }
+        return true
+    }
+    if !key.shift || (key.code != .Up && key.code != .Down) { return false }
+    let threads = app.project_threads()
+    if threads.is_empty() { return true }
+    let current = app.selected_thread.clone() ?? ""
+    let at = threads.find_index({ id => id == current }) ?? 0
+    // Unlike the plain arrows this does not wrap: the range would take in everything between.
+    let next = if key.code == .Up { sub_sat(at, 1) } else { std.num.min(at + 1, threads.len() - 1) }
+    if selected_threads(app).is_empty() {
+        app.sidebar.selection = ThreadSelection { ids: [threads[at].clone()], anchor: .Some(threads[at].clone()) }
+    }
+    app.sidebar.selection.extend_to(threads[next], threads)
+    app.selected_thread = .Some(threads[next].clone())
+    app.follow_selected()
+    app.timeline_scroll = SCROLL_BOTTOM
+    app.report_selection()
+    true
+}
+
+// --- Actions on several threads ---
+
+/// How many of `ids` still exist, without and with a running turn.
+fn count_idle(app: AppState, ids: Vec<str>) -> (u64, u64) {
+    let model = app.engine.model()
+    let idle: u64 = 0
+    let running: u64 = 0
+    for id in ids {
+        if model.thread(id) is .Some(thread) {
+            if thread.is_running() { running += 1 } else { idle += 1 }
+        }
+    }
+    (idle, running)
+}
+
+/// Delete or archive several threads. One that is running by now stays, and stays selected.
+fn AppState.remove_threads(mut app: AppState, ids: Vec<str>, action: SidebarAction) needs { std.sys.Clock } {
+    let done: u64 = 0
+    let kept: u64 = 0
+    let failed = false
+    for id in ids {
+        let (idle, running) = count_idle(app, [id.clone()])
+        kept += running
+        if idle == 0 { continue }
+        let events = if action == .Delete {
+            app.dispatch(.ThreadDelete { thread_id: id.clone() })
+        } else {
+            app.dispatch(.ThreadArchive { thread_id: id.clone() })
+        }
+        // No event: dispatch failed and set the status, and the rest would fail like it.
+        if events.is_empty() {
+            failed = true
+            break
+        }
+        done += 1
+        app.sidebar.selection.ids.retain { other => other != id }
+        if action == .Delete { app.set_unread(id, false) }
+    }
+    app.leave_hidden_items()
+    app.focus = .Threads
+    if failed { return }
+    let verb = if action == .Delete { "Deleted" } else { "Archived" }
+    let note = if kept == 0 { "" } else { "; ${count_threads(kept)} still running, not touched" }
+    app.status = .Some("$verb ${count_threads(done)}$note")
+}
+
+/// The question, the rows below it and the verb of the delete confirmation.
+fn confirm_threads_text(app: AppState, ids: Vec<str>) -> (str, Vec<str>) {
+    let (idle, running) = count_idle(app, ids)
+    let rows: Vec<str> = []
+    let more: u64 = 0
+    let model = app.engine.model()
+    for id in ids {
+        let .Some(thread) = model.thread(id) else { continue }
+        if thread.is_running() { continue }
+        if rows.len() == CONFIRM_TITLES { more += 1 } else { rows.push("· ${one_row(thread.title)}") }
+    }
+    if more > 0 { rows.push("and $more more") }
+    if running > 0 { rows.push("${count_threads(running)} still running will be kept.") }
+    ("Delete ${count_threads(idle)}?", rows)
+}

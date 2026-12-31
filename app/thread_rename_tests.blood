@@ -1,0 +1,199 @@
+namespace app
+
+/// Pick a row of the open menu by its label.
+fn pick(mut app: AppState, label: str) needs { std.sys.Clock } { click(mut app, label) }
+
+fn renaming(app: AppState) -> str {
+    if app.sidebar.popup is .Rename { before, after, .. } { "$before|$after" } else { "" }
+}
+
+test "rename from the menu edits the old title in place" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.focus = .Threads
+        press(mut app, .Char('m'))
+        press(mut app, .Down)
+        press(mut app, .Enter)
+        assert renaming(app) == "Alpha|"
+        press(mut app, .Backspace)
+        press(mut app, .Home)
+        press(mut app, .Delete)
+        type_text(mut app, "é")
+        press(mut app, .Right)
+        press(mut app, .Left)
+        press(mut app, .Left)
+        assert renaming(app) == "|élph"
+        press(mut app, .End)
+        press_ctrl(mut app, 'j')
+        handle_paste(mut app, "\nx")
+        assert renaming(app) == "élph x|"
+        assert render_text(mut app, COLS, ROWS).contains("élph x▏")
+        press(mut app, .Enter)
+        assert active_title(app) == "élph x"
+        assert app.status == Option.Some("Thread renamed")
+        assert app.composer.is_empty()
+    }
+}
+
+test "an empty title is refused and escape changes nothing" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.open_rename(app.selected_thread.clone() ?? "")
+        for _ in 0..8 { press(mut app, .Backspace) }
+        type_text(mut app, "  ")
+        press(mut app, .Enter)
+        assert app.status == Option.Some("Thread title required")
+        assert renaming(app) == "  |"
+        click(mut app, "Enter rename")
+        assert renaming(app) == "  |"
+        click(mut app, "Esc cancel")
+        assert app.sidebar.popup == .None
+        assert active_title(app) == "Alpha"
+    }
+}
+
+test "a long title keeps the cursor in view" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.open_rename(app.selected_thread.clone() ?? "")
+        for _ in 0..30 { type_text(mut app, "日本") }
+        type_text(mut app, "end")
+        assert render_text(mut app, COLS, ROWS).contains("end▏")
+    }
+}
+
+test "a renamed new thread keeps its title at the first prompt" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        let id = app.create_thread(app.selected_project.clone() ?? "") ?? ""
+        app.submit_rename(id, " Mine ")
+        app.composer = "first prompt"
+        app.submit_composer()
+        assert active_title(app) == "Mine"
+    }
+}
+
+test "a server gets the new title" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        app.submit_rename("t0", "Renamed")
+        assert app.remote.link.queued.len() == 1
+        assert app.remote.link.queued[0].contains("thread.meta.update")
+        assert app.remote.link.queued[0].contains("\"title\":\"Renamed\"")
+        assert !app.remote.link.queued[0].contains("\"model\"")
+    }
+}
+
+test "a title and unread marks survive a restart" {
+    provide { std.sys.Host, NoProcess, MockProvider, backend.DenyApprovals } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("data")?
+        let work = temp.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        let first = launch(dir, work)
+        first.attach_unread(dir)
+        send(mut first, "hello")
+        first.drain_turn()
+        let id = first.selected_thread.clone() ?? ""
+        first.submit_rename(id, "Kept name")
+        first.mark_unread([id.clone()])
+        first.save()
+        first.save_unread()
+
+        let second = launch(dir, work)
+        second.attach_unread(dir)
+        assert second.status.is_none()
+        assert item_title(second, .Thread(id.clone())) == Option.Some("Kept name")
+        assert is_unread(second, id)
+
+        // Another instance's mark stays when this one saves.
+        first.set_unread("other", true)
+        first.save_unread()
+        second.select_thread(id)
+        second.save_unread()
+        assert read_marks(std.path.join(dir, UNREAD_FILE)) == ["other"]
+
+        std.sys.Fs.write(std.path.join(dir, UNREAD_FILE), b"{broken")?
+        assert read_marks(std.path.join(dir, UNREAD_FILE)).is_empty()
+    }
+}
+
+test "mark unread needs a finished turn and ends when the thread is opened" {
+    provide { std.sys.Clock.Fixed, NoProcess, MockProvider, backend.DenyApprovals } {
+        let app = two_threads()
+        let id = app.selected_thread.clone() ?? ""
+        app.mark_unread([id.clone()])
+        assert app.status == Option.Some("Nothing to mark: no finished turn")
+        app.composer = "go"
+        app.submit_composer()
+        app.drain_turn()
+        right_click(mut app, "● Alpha")
+        pick(mut app, "Mark unread")
+        assert is_unread(app, id)
+        assert app.status == Option.Some("Marked unread")
+        click(mut app, "Beta")
+        assert is_unread(app, id)
+        press(mut app, .Up)
+        assert !is_unread(app, id)
+        app.mark_unread([id.clone()])
+        app.delete_item(.Thread(id.clone()))
+        assert !is_unread(app, id)
+    }
+}
+
+test "copy path and thread id queue one line of plain text" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        let id = app.selected_thread.clone() ?? ""
+        right_click(mut app, "· Alpha")
+        pick(mut app, "Copy path")
+        app.last_press = .None
+        right_click(mut app, "· Alpha")
+        pick(mut app, "Copy thread ID")
+        assert app.sidebar.copies == [
+            CopyJob { text: "/work/demo", done: "Path copied" },
+            CopyJob { text: id, done: "Thread ID copied" },
+        ]
+        app.sidebar.copies = []
+        app.copy_thread_path("gone")
+        assert app.sidebar.copies.is_empty()
+        assert app.status == Option.Some("Path unavailable")
+        assert one_row("/a\nrm -rf x") == "/a rm -rf x"
+    }
+}
+
+test "the Windows helper reads the text as UTF-8 from stdin" {
+    if std.os.target() != .Windows { return }
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let out = temp.join("copied")?
+        let helper = copy_helpers(.Windows, env_or("SystemRoot", "C:\\Windows"))[0].clone()
+        // The real script, except that it leaves the user's clipboard alone.
+        let last = helper.1.len() - 1
+        let script = helper.1[last].replace("Set-Clipboard -Value ", "[IO.File]::WriteAllText('$out', ")
+        assert script != helper.1[last]
+        helper.1[last] = "$script)"
+        let text = "D:\\dév\\日本 'x' \"y\" (z)"
+        assert copy_with(helper.0, helper.1, text)?
+        assert std.sys.Fs.read_text(out)? == text
+        helper.1[last] = "exit 3"
+        assert !copy_with(helper.0, helper.1, text)?
+    }
+}
+
+test "a missing clipboard helper is reported with the text" {
+    provide { std.sys.Host } {
+        let jobs = std.sync.Channel.new<CopyJob>(0)
+        let reports = std.sync.Channel.new<str>(0)
+        let _ = jobs.try_send(CopyJob { text: "/x", done: "Path copied" })
+        std.sync.Channel.close(jobs)
+        run_copies([("b1code-no-such-helper", [])], jobs, reports)
+        let app = AppState.new(backend.AdapterRegistry.all_fallback())
+        app.drain_copies(reports)
+        assert app.status == Option.Some("⚠ Clipboard copy failed: /x")
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move reports)
+    }
+}

@@ -1,0 +1,87 @@
+namespace orchestration
+
+fn an_engine(instance: str) -> Engine fails { InvariantError } {
+    let e = Engine.new()
+    e.dispatch(.ProjectCreate { project_id: "p", title: "P", workspace_root: "/p" }, 1)?
+    e.dispatch(.ThreadCreate {
+        thread_id: "t", project_id: "p", title: "T", provider: .Codex, instance: instance.clone(), model: "m",
+        runtime_mode: .FullAccess, interaction_mode: .Default,
+    }, 2)?
+    e
+}
+
+/// Run one turn that ends with the session `resume`.
+fn turn(mut e: Engine, instance: str, home: str, resume: Option<str>) fails { InvariantError } {
+    e.dispatch(.ThreadTurnStart {
+        thread_id: "t", message_id: e.mint_id("msg"), text: "hi", provider: .Codex, instance: instance.clone(), model: "m",
+        runtime_mode: .FullAccess, interaction_mode: .Default, home: home.clone(),
+    }, 3)?
+    e.dispatch(.ThreadSessionSet { thread_id: "t", session: Session {
+        status: .Running, provider: .Codex, runtime_mode: .FullAccess, active_turn_id: .None, last_error: .None,
+        updated_at: 0, resume_id: resume.clone(), instance: instance.clone(), home: .Some(home.clone()),
+    } }, 4)?
+    let turn_id = if e.model().threads[0].latest_turn is .Some(latest) { latest.turn_id.clone() } else { "" }
+    let _ = e.dispatch(.ThreadTurnComplete { thread_id: "t", turn_id }, 5)?
+}
+
+fn resume_of(e: Engine) -> Option<str> {
+    if e.model().threads[0].session is .Some(session) { session.resume_id.clone() } else { .None }
+}
+
+test "a thread takes the instance of its last turn" {
+    let e = an_engine("codex_a")?
+    assert e.model().threads[0].instance == "codex_a"
+    turn(mut e, "codex_b", "/b", .Some("s1"))?
+    assert e.model().threads[0].instance == "codex_b"
+    assert e.model().threads[0].provider == .Codex
+}
+
+test "a session is kept only for the same instance and config folder" {
+    let e = an_engine("codex_a")?
+    turn(mut e, "codex_a", "/a", .Some("s1"))?
+    turn(mut e, "codex_a", "/a", .None)?
+    assert resume_of(e) == .Some("s1")
+    turn(mut e, "codex_b", "/a", .None)?
+    assert resume_of(e) == .None
+    turn(mut e, "codex_b", "/a", .Some("s2"))?
+    turn(mut e, "codex_b", "/other", .None)?
+    assert resume_of(e) == .None
+}
+
+test "instances survive the log, and the default one writes none" {
+    let e = an_engine("codex_a")?
+    turn(mut e, "codex_a", "/a", .Some("s1"))?
+    let events: Vec<Event> = []
+    for event in e.events() {
+        let .Some(read) = decode_event(encode_event(event), event.sequence) else { assert false; return }
+        events.push(read)
+    }
+    let again = Engine.restore(events, "r")
+    assert again.model().threads[0].instance == "codex_a"
+    assert again.model().threads[0].session == e.model().threads[0].session
+
+    let plain = an_engine("codex")?
+    assert plain.model().threads[0].instance == "codex"
+    for event in plain.events() { assert !encode_event(event).contains("instance") }
+}
+
+// Lines as they were written before instances existed.
+test "an old log loads as the default instance and keeps its session" {
+    let lines: Vec<str> = [
+        r#"{"v":1,"at":1,"event":{"ProjectCreated":{"project_id":"p","title":"P","workspace_root":"/p"}}}"#,
+        r#"{"v":1,"at":5,"event":{"ThreadCreated":{"thread_id":"t","project_id":"p","title":"T","provider":"ClaudeAgent","model":"m","runtime_mode":"FullAccess","interaction_mode":"Default"}}}"#,
+        r#"{"v":1,"at":6,"event":{"ThreadTurnStartRequested":{"thread_id":"t","turn_id":"u","provider":"ClaudeAgent","model":"m"}}}"#,
+        r#"{"v":1,"at":7,"event":{"ThreadSessionSet":{"thread_id":"t","session":{"status":"Ready","provider":"ClaudeAgent","runtime_mode":"FullAccess","active_turn_id":null,"last_error":null,"updated_at":0,"resume_id":"s1"}}}}"#,
+    ]
+    let events: Vec<Event> = []
+    for line in lines {
+        let .Some(event) = decode_event(line, events.len() + 1) else { assert false; return }
+        assert encode_event(event) == line
+        events.push(event)
+    }
+    let e = Engine.restore(events, "r")
+    assert e.model().threads[0].instance == "claudeAgent"
+    let .Some(session) = e.model().threads[0].session else { assert false; return }
+    assert session.belongs_to("claudeAgent", "")
+    assert !session.belongs_to("claudeAgent_x", "")
+}

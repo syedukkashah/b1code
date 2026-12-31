@@ -1,0 +1,327 @@
+// Records what a turn changes: a snapshot of the project before and after it, and the patch between
+// two snapshots. After t1code `apps/server/src/checkpointing/Layers/CheckpointStore.ts`.
+//
+// t1code keeps checkpoints in the user's repository, as commits under `refs/t3`. Here a snapshot is
+// only a git tree. Its objects and the index it is made from are in the data directory, under
+// `snapshots/<hash of the project folder>`; git reads the repository's own objects but writes none there.
+// So the user's index, branches, refs, stash and files stay as they are. Which snapshots belong to
+// which turn is saved in `snapshots/turns.jsonl`.
+//
+// Ignored files are not recorded. Outside a git repository nothing is, and the diff view says so.
+namespace app
+
+const SNAPSHOTS_DIR: str = "snapshots"
+const TURNS_FILE: str = "turns.jsonl"
+const GIT_QUESTION_NS: u64 = 10_000_000_000
+/// A turn waits for its first snapshot, so a project that takes longer goes without.
+const SNAPSHOT_NS: u64 = 20_000_000_000
+const GIT_DIFF_NS: u64 = 30_000_000_000
+/// How long to wait for another instance that takes a snapshot of the same project.
+const SNAPSHOT_WAIT_NS: i64 = 5_000_000_000
+const GIT_TEXT_BYTES: u64 = 262_144
+/// A patch larger than this is shown up to here.
+const PATCH_BYTES: u64 = 8_388_608
+
+/// Variables that would point git at another repository than the project's.
+const GIT_PLACES: [str; 6] = [
+    "GIT_DIR=", "GIT_WORK_TREE=", "GIT_INDEX_FILE=", "GIT_OBJECT_DIRECTORY=", "GIT_COMMON_DIR=", "GIT_NAMESPACE=",
+]
+
+/// Where snapshots go and how to run git.
+struct SnapshotSetup {
+    dir: str,
+    base: str,
+    home: str,
+    env: Vec<str>,
+    /// Whether to remember the turns after a restart. Demo threads have the same ids in every run.
+    keep: bool,
+}
+
+/// The snapshots of a finished turn.
+@derive(Eq, Show, std.Json)
+struct TurnSnapshot {
+    thread_id: str,
+    turn_id: str,
+    before: str = "",
+    after: str = "",
+    /// Why the snapshots are missing.
+    problem: str = "",
+}
+
+struct SnapshotError { message: str }
+
+/// The user's repository around a project folder.
+struct Repository { root: str, objects: str, index: str }
+
+fn snapshot_setup(projects: ProjectSetup, data_dir: str, keep: bool) -> SnapshotSetup {
+    let env: Vec<str> = []
+    for entry in projects.env {
+        let upper = entry.upper()
+        let places = false
+        for name in GIT_PLACES { places = places || upper.starts_with(name) }
+        if !places { env.push(entry.clone()) }
+    }
+    // Git's messages are looked at below.
+    env.push("LC_ALL=C")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    SnapshotSetup {
+        dir: std.path.join(data_dir, SNAPSHOTS_DIR),
+        base: projects.base.clone(),
+        home: projects.home.clone(),
+        env,
+        keep,
+    }
+}
+
+/// Run git in `folder`. Returns its output and whether it succeeded; it may have been cut at `limit`.
+fn run_git(
+    setup: SnapshotSetup, folder: str, more_env: Vec<str>, args: Vec<str>, timeout_ns: u64, limit: u64,
+) -> std.sys.BytesOutput needs { std.sys.Process } fails { SnapshotError } {
+    let command = std.sys.command("git")
+    command.args = args.clone()
+    command.cwd = folder.clone()
+    command.timeout_ns = timeout_ns
+    let env = setup.env.clone()
+    for entry in more_env { env.push(entry.clone()) }
+    command.env = .Some(env)
+    std.sys.run_bytes(command, limit) catch {
+        e => {
+            if e.kind == .TimedOut { fail SnapshotError { message: "git took longer than ${timeout_ns / 1_000_000_000} seconds" } }
+            fail SnapshotError { message: "Could not run git in ${plain(folder)}: ${e.kind.message()}" }
+        }
+    }
+}
+
+fn git_succeeded(output: std.sys.BytesOutput) -> bool { output.truncated || output.status is .Code { code: 0 } }
+
+fn git_failure(output: std.sys.BytesOutput) -> SnapshotError {
+    let said = clone_error(std.text.from_utf8_lossy(output.stderr))
+    SnapshotError { message: if said.is_empty() { "git failed" } else { said } }
+}
+
+/// The repository that has `root`.
+fn find_repository(setup: SnapshotSetup, root: str) -> Repository needs { std.sys.Process } fails { SnapshotError } {
+    let output = run_git(setup, root, [], [
+        "rev-parse", "--path-format=absolute", "--is-inside-work-tree", "--git-path", "objects", "--git-path", "index",
+    ], GIT_QUESTION_NS, GIT_TEXT_BYTES)?
+    let lines = std.text.from_utf8_lossy(output.stdout).replace("\r", "").split("\n")
+    if !git_succeeded(output) {
+        let error = git_failure(output)
+        if !error.message.contains("not a git repository") { fail error }
+    } else if lines.len() >= 3 && lines[0] == "true" {
+        return Repository { root: root.clone(), objects: lines[1].clone(), index: lines[2].clone() }
+    }
+    fail SnapshotError { message: "${plain(root)} is not in a git repository, so its changes are not recorded" }
+}
+
+/// The folder with the snapshots of a project.
+fn store_dir(setup: SnapshotSetup, root: str) -> str {
+    let name = std.path.normalize_in(std.path.host_flavor(), root).replace("\\", "/")
+    if std.os.target() == .Windows { name = name.lower() }
+    let hash = std.hash.blake3(std.bytes.of_str(name))
+    let key = ""
+    std.enc.push_hex(mut key, hash, 12)
+    std.path.join(setup.dir, key)
+}
+
+fn store_env(store: str) -> Vec<str> {
+    ["GIT_OBJECT_DIRECTORY=${std.path.join(store, "objects")}", "GIT_INDEX_FILE=${std.path.join(store, "index")}"]
+}
+
+/// `args` with settings that keep git from running hooks or helpers, or from writing to the repository.
+fn quiet_git(store: str, args: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    for setting in [
+        "core.hooksPath=${std.path.join(store, "hooks")}", "core.fsmonitor=false", "core.splitIndex=false",
+        "core.untrackedCache=false", "core.safecrlf=false", "core.quotePath=false", "advice.addEmbeddedRepo=false",
+        // Git LFS would copy changed files into the repository.
+        "filter.lfs.clean=", "filter.lfs.process=", "filter.lfs.required=false",
+    ] {
+        all.push("-c")
+        all.push(setting.clone())
+    }
+    for arg in args { all.push(arg.clone()) }
+    all
+}
+
+/// Record the files of the project as they are. Returns the id of the tree.
+fn take_snapshot(setup: SnapshotSetup, root: str) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} fails { SnapshotError } {
+    let repository = find_repository(setup, root)?
+    let store = store_dir(setup, root)
+    let index = std.path.join(store, "index")
+    try {
+        let info = std.path.join(std.path.join(store, "objects"), "info")
+        std.sys.Fs.make_dir_all(info)?
+        let lock = std.sys.Fs.lock_path_within(std.path.join(store, "store"), std.time.Duration { ns: SNAPSHOT_WAIT_NS })?
+        defer std.sys.Fs.Lock.release(move lock)
+        // Left by a git that was stopped; the lock above shows that none is running.
+        if std.sys.Fs.exists("$index.lock")? { std.sys.Fs.remove("$index.lock")? }
+        std.sys.Fs.write_atomic(std.path.join(info, "alternates"), std.bytes.of_str("${repository.objects}\n"))?
+        if !std.sys.Fs.exists(index)? && std.sys.Fs.exists(repository.index)? {
+            // Git skips the files that the user's index already knows, which makes the first
+            // snapshot of a large project quick.
+            let _ = std.sys.Fs.copy_file(repository.index, index)?
+        }
+        let first: Option<str> = try { .Some(write_snapshot(setup, root, store)?) } catch {
+            e => {
+                if e.message.contains("took longer") { fail e }
+                .None
+            }
+        }
+        if first is .Some(tree) { return tree.clone() }
+        // The index may be damaged or in a form this git cannot use. Read every file instead.
+        if std.sys.Fs.exists(index)? { std.sys.Fs.remove(index)? }
+        write_snapshot(setup, root, store)?
+    } catch {
+        SnapshotError { message } => fail SnapshotError { message: message.clone() }
+        std.sys.IoError { kind, path } => fail SnapshotError { message: "Cannot write $path: ${kind.message()}" }
+    }
+}
+
+fn write_snapshot(setup: SnapshotSetup, root: str, store: str) -> str needs { std.sys.Process } fails { SnapshotError } {
+    // A file that cannot be read is left out and makes git fail in the end, without `fatal`.
+    let added = run_git(setup, root, store_env(store), quiet_git(store, ["add", "-A", "--ignore-errors", "--", "."]), SNAPSHOT_NS, GIT_TEXT_BYTES)?
+    if !git_succeeded(added) && std.text.from_utf8_lossy(added.stderr).contains("fatal: ") { fail git_failure(added) }
+    // `--missing-ok`: a partial clone does not have every object, and must not fetch them for this.
+    let written = run_git(setup, root, store_env(store), quiet_git(store, ["write-tree", "--missing-ok"]), GIT_QUESTION_NS, GIT_TEXT_BYTES)?
+    let tree = std.text.from_utf8_lossy(written.stdout).trim().clone()
+    if !git_succeeded(written) || tree.is_empty() { fail git_failure(written) }
+    tree
+}
+
+/// The changes between two snapshots of a project.
+fn diff_snapshots(setup: SnapshotSetup, root: str, from: str, to: str, ignore_space: bool) -> Patch needs {
+    std.sys.Process,
+} fails { SnapshotError } {
+    if from == to { return Patch {} }
+    let store = store_dir(setup, root)
+    let args: Vec<str> = [
+        "diff-tree", "-r", "-p", "-M", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+    ]
+    if ignore_space { args.push("--ignore-all-space") }
+    for arg in [from.clone(), to.clone(), "--", "."] { args.push(arg.clone()) }
+    let output = run_git(setup, root, store_env(store), quiet_git(store, args), GIT_DIFF_NS, PATCH_BYTES)?
+    if !git_succeeded(output) {
+        let error = git_failure(output)
+        if error.message.contains("bad object") || error.message.contains("unable to read") {
+            fail SnapshotError { message: "The snapshots of this turn are gone" }
+        }
+        fail error
+    }
+    parse_patch(std.text.from_utf8_lossy(output.stdout), output.truncated)
+}
+
+// --- Turns ---
+
+/// Takes the snapshots around each turn. Belongs to the worker that runs the turns.
+struct TurnRecorder {
+    setup: SnapshotSetup,
+    /// Projects whose snapshot took too long, which are not tried again in this run.
+    slow: Vec<str> = [],
+}
+
+fn TurnRecorder.snapshot(mut r: TurnRecorder, root: str) -> Result<str, SnapshotError> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    if r.slow.contains(root) { return .Err(SnapshotError { message: "This project is too large to record its changes" }) }
+    let taken: Result<str, SnapshotError> = try { .Ok(take_snapshot(r.setup, root)?) } catch { e => .Err(e) }
+    if taken is .Err(e) && e.message.contains("took longer") { r.slow.push(root.clone()) }
+    taken
+}
+
+/// Call before the turn starts.
+fn TurnRecorder.before(mut r: TurnRecorder, turn: PendingTurn) -> Result<str, SnapshotError> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    let root = absolute_path(turn.request.cwd, r.setup.base, r.setup.home)
+    r.snapshot(root)
+}
+
+/// Call after the turn, with what `before` returned. Saves the turn's snapshots and reports them.
+fn TurnRecorder.after(
+    mut r: TurnRecorder, turn: PendingTurn, before: Result<str, SnapshotError>, reports: std.sync.Channel<DiffReport>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let record = TurnSnapshot { thread_id: turn.thread_id.clone(), turn_id: turn.turn_id.clone() }
+    match before {
+        .Err(e) => record.problem = e.message.clone()
+        .Ok(tree) => {
+            let root = absolute_path(turn.request.cwd, r.setup.base, r.setup.home)
+            match r.snapshot(root) {
+                .Err(e) => record.problem = e.message.clone()
+                .Ok(after) => {
+                    record.before = tree.clone()
+                    record.after = after.clone()
+                    // A failure to save costs the diff after a restart, not now.
+                    if r.setup.keep { append_turn(r.setup.dir, record) catch { _ => () } }
+                }
+            }
+        }
+    }
+    let _ = reports.try_send(.Recorded(record))
+}
+
+fn append_turn(dir: str, record: TurnSnapshot) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = std.path.join(dir, TURNS_FILE)
+    let lock = std.sys.Fs.lock_path_within(path, std.time.Duration { ns: SNAPSHOT_WAIT_NS })?
+    defer std.sys.Fs.Lock.release(move lock)
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    // A line cut off by a killed process must not spoil this one.
+    let text = "${if size > 0 { "\n" } else { "" }}${std.json.encode(record)}\n"
+    let bytes = std.bytes.of_str(text)
+    let done: u64 = 0
+    while done < bytes.len() { done += std.sys.Fs.write_at(fd, size + done, bytes[done..bytes.len()])? }
+}
+
+/// The saved turns, oldest first. Unreadable lines are skipped.
+fn read_turns(dir: str) -> Vec<TurnSnapshot> needs { std.sys.Fs } {
+    let turns: Vec<TurnSnapshot> = []
+    let bytes = std.sys.Fs.read(std.path.join(dir, TURNS_FILE)) catch { _ => return turns }
+    for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") {
+        if line.is_empty() { continue }
+        let turn: TurnSnapshot = std.json.decode(line) catch { _ => continue }
+        turns.push(turn)
+    }
+    turns
+}
+
+// --- The worker of the diff view ---
+
+/// Asks for the changes between two snapshots. Without snapshots it asks why there are none.
+struct DiffJob { id: u64, root: str, from: str, to: str, ignore_space: bool }
+
+enum DiffOutcome { Files(Patch), Message(str) }
+
+enum DiffReport {
+    /// The turns of earlier runs.
+    Known(Vec<TurnSnapshot>),
+    Recorded(TurnSnapshot),
+    Answer { id: u64, outcome: DiffOutcome },
+}
+
+/// Answer jobs until `jobs` closes.
+fn run_diffs(setup: SnapshotSetup, jobs: std.sync.Channel<DiffJob>, reports: std.sync.Channel<DiffReport>) needs {
+    std.sys.Process, std.sys.Fs,
+} {
+    if setup.keep { let _ = reports.try_send(.Known(read_turns(setup.dir))) }
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        // Only the newest matters.
+        while jobs.try_recv() is .Ok(newer) { job = newer }
+        let _ = reports.try_send(.Answer { id: job.id, outcome: answer_diff(setup, job) })
+    }
+}
+
+fn answer_diff(setup: SnapshotSetup, job: DiffJob) -> DiffOutcome needs { std.sys.Process } {
+    let root = absolute_path(job.root, setup.base, setup.home)
+    try {
+        if job.from.is_empty() {
+            let _ = find_repository(setup, root)?
+            return .Message("No diff yet. Changes are recorded from the next turn on")
+        }
+        .Files(diff_snapshots(setup, root, job.from, job.to, job.ignore_space)?)
+    } catch { SnapshotError { message } => .Message(message.clone()) }
+}

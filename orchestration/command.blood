@@ -27,6 +27,8 @@ pub enum Command {
         project_id: str,
         title: str,
         provider: provider.ProviderKind,
+        /// The provider instance; empty for the default one.
+        instance: str = "",
         model: str,
         runtime_mode: provider.RuntimeMode,
         interaction_mode: provider.InteractionMode,
@@ -55,11 +57,15 @@ pub enum Command {
         message_id: str,
         text: str,
         provider: provider.ProviderKind,
+        /// The provider instance; empty for the default one.
+        instance: str = "",
         model: str,
         runtime_mode: provider.RuntimeMode,
         interaction_mode: provider.InteractionMode,
         /// Paths of the images that go with `text`, which may then be empty.
         images: Vec<str> = [],
+        /// The config folder the instance uses; empty for the CLI's own default.
+        home: str = "",
     },
     ThreadTurnInterrupt { thread_id: str },
 

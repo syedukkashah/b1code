@@ -77,7 +77,12 @@ pub struct ProviderModel {
 
 /// A provider entry in the catalog.
 @derive(Show)
-pub struct ProviderCatalogEntry { pub kind: ProviderKind, pub models: Vec<ProviderModel> }
+pub struct ProviderCatalogEntry {
+    pub kind: ProviderKind,
+    pub models: Vec<ProviderModel>,
+    /// The instance the models are offered for (instance.blood).
+    pub instance: str,
+}
 
 /// The default (first) model for this provider.
 pub fn ProviderCatalogEntry.default_model(e: ProviderCatalogEntry) -> ProviderModel {
@@ -105,7 +110,7 @@ pub fn catalog_entry(kind: ProviderKind) -> ProviderCatalogEntry {
         .Cursor => [model("cursor-fast", "Cursor Fast"), model("cursor-max", "Cursor Max")]
         .OpenCode => [model("opencode-default", "OpenCode Default")]
     }
-    ProviderCatalogEntry { kind, models }
+    ProviderCatalogEntry { kind, models, instance: kind.id() }
 }
 
 /// The built-in provider catalog.

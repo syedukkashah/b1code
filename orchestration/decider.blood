@@ -69,7 +69,7 @@ pub fn decide<I: IdSource>(
             [EventPayload.ProjectUnarchived { project_id: project_id.clone() }]
         }
 
-        .ThreadCreate { thread_id, project_id, title, provider, model: model_slug, runtime_mode, interaction_mode } => {
+        .ThreadCreate { thread_id, project_id, title, provider: kind, instance, model: model_slug, runtime_mode, interaction_mode } => {
             require_project(model, project_id)?
             if model.thread(thread_id).is_some() {
                 fail invariant("thread.exists", "thread already exists")
@@ -78,7 +78,8 @@ pub fn decide<I: IdSource>(
                 thread_id: thread_id.clone(),
                 project_id: project_id.clone(),
                 title: title.clone(),
-                provider: provider,
+                provider: kind,
+                instance: provider.instance_for_log(instance, kind),
                 model: model_slug.clone(),
                 runtime_mode: runtime_mode,
                 interaction_mode: interaction_mode,
@@ -116,7 +117,7 @@ pub fn decide<I: IdSource>(
             }]
         }
 
-        .ThreadTurnStart { thread_id, message_id, text, provider, model: model_slug, runtime_mode, images, .. } => {
+        .ThreadTurnStart { thread_id, message_id, text, provider: kind, instance, model: model_slug, runtime_mode, images, home, .. } => {
             let thread = require_thread(model, thread_id)?
             if thread.is_running() {
                 fail invariant("thread.turn.running", "thread already has a running turn")
@@ -135,19 +136,22 @@ pub fn decide<I: IdSource>(
                 EventPayload.ThreadTurnStartRequested {
                     thread_id: thread_id.clone(),
                     turn_id: turn_id.clone(),
-                    provider: provider,
+                    provider: kind,
+                    instance: provider.instance_for_log(instance, kind),
                     model: model_slug.clone(),
                 },
                 EventPayload.ThreadSessionSet {
                     thread_id: thread_id.clone(),
                     session: Session {
                         status: .Starting,
-                        provider: provider,
+                        provider: kind,
                         runtime_mode: runtime_mode,
                         active_turn_id: .Some(turn_id),
                         last_error: .None,
                         updated_at: 0,
                         resume_id: .None,
+                        instance: provider.instance_for_log(instance, kind),
+                        home: .Some(home.clone()),
                     },
                 },
             ]

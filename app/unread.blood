@@ -1,0 +1,80 @@
+// Threads marked unread. As in t1code this is a note of this computer, not of the thread: it is kept
+// in `unread.json` in the data directory and works the same for the threads of a server.
+namespace app
+
+const UNREAD_FILE: str = "unread.json"
+
+@derive(std.Json)
+struct UnreadFile { threads: Vec<str> }
+
+pub struct UnreadThreads {
+    ids: Vec<str> = [],
+    /// Marks set (true) or removed that are not in the file yet.
+    changes: Vec<(str, bool)> = [],
+    /// Where they are saved; `.None` in tests.
+    path: Option<str> = .None,
+}
+
+fn is_unread(app: AppState, thread_id: str) -> bool { app.sidebar.unread.ids.contains(thread_id) }
+
+fn AppState.set_unread(mut app: AppState, thread_id: str, unread: bool) {
+    if is_unread(app, thread_id) == unread { return }
+    app.sidebar.unread.ids = changed_marks(app.sidebar.unread.ids, thread_id, unread)
+    app.sidebar.unread.changes.push((thread_id.clone(), unread))
+}
+
+/// Mark threads unread. Only a thread with a finished turn has something to read.
+fn AppState.mark_unread(mut app: AppState, thread_ids: Vec<str>) {
+    let marked: u64 = 0
+    for id in thread_ids {
+        let finished = if app.engine.model().thread(id) is .Some(thread) && thread.latest_turn is .Some(turn) {
+            turn.completed_at.is_some()
+        } else { false }
+        if !finished { continue }
+        app.set_unread(id, true)
+        marked += 1
+    }
+    app.clear_thread_selection()
+    app.status = .Some(if marked == 0 { "Nothing to mark: no finished turn" } else { "Marked unread" })
+}
+
+fn changed_marks(ids: Vec<str>, thread_id: str, unread: bool) -> Vec<str> {
+    let next = ids.clone()
+    next.retain { id => id != thread_id }
+    if unread { next.push(thread_id.clone()) }
+    next
+}
+
+/// A missing or damaged file means no marks.
+fn read_marks(path: str) -> Vec<str> needs { std.sys.Fs } {
+    try {
+        let file: UnreadFile = std.json.decode(settings_text(path)?)?
+        file.threads
+    } catch { _ => [] }
+}
+
+fn AppState.attach_unread(mut app: AppState, data_dir: str) needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, UNREAD_FILE)
+    app.sidebar.unread.ids = read_marks(path)
+    app.sidebar.unread.path = .Some(path)
+}
+
+/// Write the changes since the last call into the file as it is now, so that the marks of another
+/// running b1code stay.
+fn AppState.save_unread(mut app: AppState) needs { std.sys.Clock, std.sys.Fs } {
+    if app.sidebar.unread.changes.is_empty() { return }
+    let changes = std.mem.take(mut app.sidebar.unread.changes)
+    let .Some(path) = app.sidebar.unread.path.clone() else { return }
+    try { write_marks(path, changes)? } catch {
+        e => app.status = .Some("⚠ Unread marks could not be saved ($e)")
+    }
+}
+
+fn write_marks(path: str, changes: Vec<(str, bool)>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { _ => "." })?
+    let lock = std.sys.Fs.lock_path_within(path, std.time.Duration { ns: SAVE_WAIT_NS })?
+    defer std.sys.Fs.Lock.release(move lock)
+    let marks = read_marks(path)
+    for change in changes { marks = changed_marks(marks, change.0, change.1) }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode(UnreadFile { threads: marks })}\n"))?
+}

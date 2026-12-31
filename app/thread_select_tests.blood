@@ -1,0 +1,229 @@
+namespace app
+
+/// Three threads in the demo's first project, in this order: Alpha (selected), Beta, Gamma.
+fn three_threads() -> AppState needs { std.sys.Clock } {
+    let app = two_threads()
+    let first = app.selected_thread.clone() ?? ""
+    let third = app.create_thread(app.selected_project.clone() ?? "") ?? ""
+    app.dispatch(.ThreadMetaUpdate { thread_id: third, title: .Some("Gamma"), model: .None })
+    app.select_thread(first)
+    app
+}
+
+fn press_shift(mut app: AppState, code: KeyCode) needs { std.sys.Clock } { handle_key(mut app, Key { code, shift: true }) }
+
+fn selected_titles(app: AppState) -> str {
+    std.text.join(selected_threads(app).map { id => item_title(app, .Thread(id.clone())) ?? "?" }, ",")
+}
+
+/// Send a mouse report through the terminal's parser, with the modifiers it carries.
+fn click_with(mut app: AppState, cb: u64, needle: str) needs { std.sys.Clock } {
+    let at = cell_of(mut app, needle)
+    let screen = tui.TestApp.new<backend.ProviderEvent>(COLS, ROWS)
+    let seen = false
+    for event in screen.feed_bytes(std.bytes.of_str("\u{1b}[<$cb;${at.0 + 1};${at.1 + 1}M")) {
+        if event is .Mouse { kind, button, col, row, mods, .. } {
+            seen = handle_mouse_with(mut app, kind, button, col.to_u64(), row.to_u64(), click_mods(mods, false, false))
+        }
+    }
+    assert seen
+}
+
+/// Start a turn in the current thread that does not end.
+fn start_turn(mut app: AppState) needs { std.sys.Clock } {
+    app.composer = "go"
+    app.submit_composer()
+    assert app.is_streaming()
+}
+
+test "shift and arrows select a range without wrapping, escape clears it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = three_threads()
+        press_shift(mut app, .Up)
+        assert selected_titles(app) == "Alpha"
+        press_shift(mut app, .Down)
+        press_shift(mut app, .Down)
+        press_shift(mut app, .Down)
+        assert selected_titles(app) == "Alpha,Beta,Gamma"
+        assert active_title(app) == "Gamma"
+        assert render_text(mut app, COLS, ROWS).contains("3 threads selected")
+        press(mut app, .Esc)
+        assert selected_titles(app) == ""
+        assert app.focus == .Threads
+        press(mut app, .Esc)
+        assert app.focus == .Composer
+    }
+}
+
+test "space selects threads that are not neighbors" {
+    provide { std.sys.Clock.Fixed } {
+        let app = three_threads()
+        press(mut app, .Char(' '))
+        press(mut app, .Down)
+        press(mut app, .Down)
+        press(mut app, .Char(' '))
+        assert selected_titles(app) == "Alpha,Gamma"
+        assert render_text(mut app, COLS, ROWS).contains("✓ ")
+        press(mut app, .Char(' '))
+        assert selected_titles(app) == "Alpha"
+        // In the composer it is a space.
+        app.focus = .Composer
+        press(mut app, .Char(' '))
+        assert app.composer == " "
+        assert selected_titles(app) == "Alpha"
+    }
+}
+
+test "ctrl click toggles, shift click adds a range, a plain click ends it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = three_threads()
+        click_with(mut app, 16, "Beta")
+        assert selected_titles(app) == "Beta"
+        assert active_title(app) == "Alpha"
+        click_with(mut app, 16, "Beta")
+        assert selected_titles(app) == ""
+        click_with(mut app, 0, "· Alpha")
+        click_with(mut app, 4, "Gamma")
+        assert selected_titles(app) == "Alpha,Beta,Gamma"
+        click_with(mut app, 0, "Beta")
+        assert selected_titles(app) == ""
+        assert active_title(app) == "Beta"
+    }
+}
+
+test "a console that drops the modifiers is corrected by the held keys" {
+    assert click_mods(0, false, true) == ClickMods { ctrl: true }
+    assert click_mods(terminal.MOD_SHIFT, false, false) == ClickMods { shift: true }
+    assert click_mods(0, false, false) == ClickMods {}
+}
+
+test "a right click on the selection opens its menu, elsewhere it ends the selection" {
+    provide { std.sys.Clock.Fixed } {
+        let app = three_threads()
+        press_shift(mut app, .Down)
+        right_click(mut app, "Alpha")
+        let text = render_text(mut app, COLS, ROWS)
+        assert text.contains("Mark unread (2)")
+        assert text.contains("Archive (2)")
+        assert text.contains("Delete (2)")
+        assert !text.contains("Rename")
+        press(mut app, .Esc)
+        assert selected_titles(app) == "Alpha,Beta"
+        right_click(mut app, "Gamma")
+        assert selected_titles(app) == ""
+        assert render_text(mut app, COLS, ROWS).contains("Rename thread")
+    }
+}
+
+test "deleting the selection asks once and names the count" {
+    provide { std.sys.Clock.Fixed } {
+        let app = three_threads()
+        press_shift(mut app, .Down)
+        press(mut app, .Delete)
+        let text = render_text(mut app, COLS, ROWS)
+        assert text.contains("Delete 2 threads?")
+        assert text.contains("· Alpha")
+        assert text.contains("· Beta")
+        // Cancel is the default answer.
+        press(mut app, .Enter)
+        assert app.engine.model().threads.len() == 3
+        assert selected_titles(app) == "Alpha,Beta"
+        press(mut app, .Delete)
+        press(mut app, .Char('y'))
+        assert app.sidebar.popup == .None
+        assert app.engine.model().threads.len() == 1
+        assert app.engine.model().threads[0].title == "Gamma"
+        assert app.selected_thread.is_none()
+        assert app.status == Option.Some("Deleted 2 threads")
+    }
+}
+
+test "a running thread is kept when the selection is deleted or archived" {
+    provide { std.sys.Clock.Fixed } {
+        let app = three_threads()
+        start_turn(mut app)
+        app.focus = .Threads
+        // Only the running thread: there is nothing to ask.
+        app.confirm_delete(.Threads([app.selected_thread.clone() ?? ""]))
+        assert app.sidebar.popup == .None
+        assert app.status == Option.Some("Running threads cannot be deleted")
+
+        press_shift(mut app, .Down)
+        press(mut app, .Delete)
+        let text = render_text(mut app, COLS, ROWS)
+        assert text.contains("Delete 1 thread?")
+        assert text.contains("1 thread still running will be kept.")
+        press(mut app, .Char('y'))
+        assert app.status == Option.Some("Deleted 1 thread; 1 thread still running, not touched")
+        assert app.engine.model().threads.len() == 2
+        assert app.engine.model().threads[0].is_running()
+        assert selected_titles(app) == app.engine.model().threads[0].title
+    }
+}
+
+test "a thread that starts running after the question is kept too" {
+    provide { std.sys.Clock.Fixed } {
+        let app = three_threads()
+        press_shift(mut app, .Down)
+        press(mut app, .Delete)
+        start_turn(mut app)
+        app.answer_delete(.Threads(app.sidebar.selection.ids.clone()), true)
+        assert app.engine.model().threads.len() == 2
+        assert app.engine.model().threads.find_index({ t => t.is_running() }).is_some()
+    }
+}
+
+test "archiving the selection hides it and forgets the selection" {
+    provide { std.sys.Clock.Fixed } {
+        let app = three_threads()
+        press_shift(mut app, .Down)
+        press(mut app, .Char('m'))
+        press(mut app, .Down)
+        press(mut app, .Enter)
+        assert app.status == Option.Some("Archived 2 threads")
+        assert archived_items(app).len() == 2
+        app.unarchive_item(archived_items(app)[0])
+        assert selected_titles(app) == ""
+    }
+}
+
+test "the selection's popups render at tiny sizes" {
+    provide { std.sys.Clock.Fixed } {
+        let app = three_threads()
+        press_shift(mut app, .Down)
+        let sizes: Vec<(u16, u16)> = [(1, 1), (2, 2), (5, 3), (10, 6), (40, 15)]
+        for size in sizes {
+            app.open_current_menu(false)
+            render(mut app, size.0, size.1)
+            app.confirm_delete(.Threads(selected_threads(app)))
+            render(mut app, size.0, size.1)
+            app.open_rename(app.selected_thread.clone() ?? "")
+            render(mut app, size.0, size.1)
+        }
+    }
+}
+
+test "a server gets one command per selected thread, and never one for a running thread" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        // t1 is running on the server, t0 is not.
+        app.remove_threads(["t0", "t1"], .Delete)
+        assert app.remote.link.queued.len() == 1
+        assert app.remote.link.queued[0].contains("thread.delete")
+        assert app.remote.link.queued[0].contains("\"t0\"")
+        assert app.status == Option.Some("Deleted 1 thread; 1 thread still running, not touched")
+    }
+}
+
+test "nothing is changed while the server is away" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        feed(mut app, .Waiting { reason: "gone" })
+        app.remove_threads(["t0"], .Archive)
+        app.submit_rename("t0", "New")
+        assert app.remote.link.queued.is_empty()
+        assert (app.status.clone() ?? "").starts_with("⚠ Not connected")
+        assert app.engine.model().threads.len() == 2
+        assert app.engine.model().threads[0].title == "Older"
+    }
+}
