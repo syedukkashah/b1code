@@ -44,9 +44,15 @@ blood check
 blood test <package>
 ```
 
+## Saved data
+
+Projects and threads are saved in `events.jsonl` in `~/.b1` (on Linux `~/.local/share/b1code`, or
+`$XDG_DATA_HOME/b1code`). Set `B1CODE_HOME` to use another folder. If the file is damaged, b1code keeps a
+copy named `events.jsonl.corrupt-<time>` and loads what it can read. `B1CODE_MOCK`, `B1CODE_DUMP` and
+`B1CODE_HEADLESS` runs neither read nor write it.
+
 ## Not done yet
 
-- Saving threads to disk
 - Real `codex`, `claude` and `opencode` turns have not been tested
 - Over SSH, without kitty keyboard protocol support, chords can lose modifiers: Shift+Enter and
   Ctrl+Shift+M act as Enter and submit the draft

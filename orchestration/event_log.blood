@@ -1,0 +1,30 @@
+// The saved form of the event log: one JSON object per line,
+//   {"v":1,"at":<unix ms>,"event":{"<EventPayload variant>":{...}}}
+// Sequence numbers, event ids and aggregates are not stored. They follow from a line's position and
+// payload, and two instances appending to one file would repeat them.
+namespace orchestration
+
+const LOG_VERSION: u64 = 1
+
+@derive(std.Json)
+priv struct LogLine { v: u64, at: u64, event: EventPayload }
+
+/// One event as a line, without the newline.
+pub fn encode_event(event: Event) -> str {
+    std.json.encode(LogLine { v: LOG_VERSION, at: event.occurred_at, event: event.payload.clone() })
+}
+
+/// Read a line back as event number `sequence`. `.None` when it is damaged or of another version.
+pub fn decode_event(line: str, sequence: u64) -> Option<Event> {
+    let decoded: LogLine = std.json.decode(line) catch { _ => return .None }
+    if decoded.v != LOG_VERSION { return .None }
+    let (aggregate_kind, aggregate_id) = decoded.event.aggregate()
+    .Some(Event {
+        sequence,
+        event_id: "evt-$sequence",
+        aggregate_kind,
+        aggregate_id,
+        occurred_at: decoded.at,
+        payload: decoded.event.clone(),
+    })
+}

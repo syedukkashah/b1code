@@ -103,6 +103,8 @@ pub struct AppState {
     pub approval_answer: Option<ApprovalAnswer>,
     registry: backend.AdapterRegistry,
     active_turn: Option<ActiveTurn>,
+    /// Where the event log is saved; `.None` for demos and tests (see persist.blood).
+    store: Option<EventStore>,
 }
 
 /// Create an empty app with default drafts and keybindings, backed by `registry`.
@@ -140,6 +142,7 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         approval_answer: .None,
         registry,
         active_turn: .None,
+        store: .None,
     }
 }
 

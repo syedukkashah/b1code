@@ -4,13 +4,14 @@
 // projection, collapsed into a single engine suitable for the TUI.
 namespace orchestration
 
+/// `run` tells apart the ids of different runs that share one saved log.
 @derive(Show)
-priv struct IdCounter { n: u64 = 0 }
+priv struct IdCounter { n: u64 = 0, run: str = "" }
 
 impl IdSource for IdCounter {
     fn next(mut ids: IdCounter, prefix: str) -> str {
         ids.n = ids.n + 1
-        "$prefix-${ids.n}"
+        if ids.run.is_empty() { "$prefix-${ids.n}" } else { "$prefix-${ids.run}-${ids.n}" }
     }
 }
 
@@ -25,6 +26,25 @@ pub struct Engine {
 
 /// Create an empty engine.
 pub fn Engine.new() -> Engine { Engine {} }
+
+/// Rebuild an engine from a saved log. `run` must differ between runs, so that ids minted here
+/// never repeat ones in the log or ones another running instance is adding to it.
+pub fn Engine.restore(move log: Vec<Event>, run: str) -> Engine {
+    let model = Engine.replay(log)
+    Engine { sequence: model.snapshot_sequence, model, log, ids: IdCounter { run: run.clone() } }
+}
+
+/// Mark every turn that was still running as interrupted, dated at the thread's last event.
+pub fn Engine.interrupt_running(mut e: Engine) {
+    let running: Vec<(str, u64)> = []
+    for thread in e.model.threads {
+        if thread.is_running() { running.push((thread.id.clone(), thread.updated_at)) }
+    }
+    for entry in running {
+        // The thread exists and is running, so this cannot be rejected.
+        let _ = try e.dispatch(.ThreadTurnInterrupt { thread_id: entry.0.clone() }, entry.1)
+    }
+}
 
 /// The current projected read model.
 pub fn Engine.model(e: Engine) -> view ReadModel { e.model }

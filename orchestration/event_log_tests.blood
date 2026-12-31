@@ -1,0 +1,52 @@
+namespace orchestration
+
+fn round_trips(payload: EventPayload) -> bool {
+    let (aggregate_kind, aggregate_id) = payload.aggregate()
+    let event = Event { sequence: 7, event_id: "evt-7", aggregate_kind, aggregate_id, occurred_at: 42, payload: payload.clone() }
+    let line = encode_event(event)
+    !line.contains("\n") && decode_event(line, 7) == Option.Some(event)
+}
+
+test "every kind of event round-trips on one line" {
+    let session = Session {
+        status: .Running,
+        provider: .ClaudeAgent,
+        runtime_mode: .ApprovalRequired,
+        active_turn_id: .Some("turn"),
+        last_error: .None,
+        updated_at: 3,
+        resume_id: .Some("resume"),
+    }
+    let payloads: Vec<EventPayload> = [
+        .ProjectCreated { project_id: "p", title: "a\nb", workspace_root: "C:\\x \"y\"" },
+        .ProjectMetaUpdated { project_id: "p", title: .None, workspace_root: .Some("ü") },
+        .ProjectDeleted { project_id: "p" },
+        .ThreadCreated {
+            thread_id: "t", project_id: "p", title: "", provider: .OpenCode, model: "m",
+            runtime_mode: .FullAccess, interaction_mode: .Plan,
+        },
+        .ThreadDeleted { thread_id: "t" },
+        .ThreadArchived { thread_id: "t" },
+        .ThreadUnarchived { thread_id: "t" },
+        .ThreadMetaUpdated { thread_id: "t", title: .Some("x"), model: .None },
+        .ThreadRuntimeModeSet { thread_id: "t", runtime_mode: .ApprovalRequired },
+        .ThreadInteractionModeSet { thread_id: "t", interaction_mode: .Default },
+        .ThreadMessageSent { thread_id: "t", message_id: "m", text: "\u{1f600}\r\n\t\u{0}" },
+        .ThreadTurnStartRequested { thread_id: "t", turn_id: "u", provider: .Codex, model: "m" },
+        .ThreadTurnInterruptRequested { thread_id: "t", turn_id: "u" },
+        .ThreadSessionSet { thread_id: "t", session },
+        .ThreadAssistantMessageDelta { thread_id: "t", message_id: "m", turn_id: "u", delta: "d" },
+        .ThreadAssistantMessageCompleted { thread_id: "t", message_id: "m", turn_id: "u" },
+        .ThreadActivityAppended { thread_id: "t", activity_id: "a", tone: "tool", summary: "s", turn_id: .None },
+        .ThreadTurnCompleted { thread_id: "t", turn_id: "u" },
+        .ThreadTurnErrored { thread_id: "t", turn_id: "u", message: "e" },
+    ]
+    for payload in payloads { assert round_trips(payload) }
+}
+
+// Lines already on users' disks. If this fails, the format changed: keep reading the old one.
+test "the saved format is stable" {
+    let line = r#"{"v":1,"at":5,"event":{"ThreadCreated":{"thread_id":"t","project_id":"p","title":"T","provider":"ClaudeAgent","model":"m","runtime_mode":"FullAccess","interaction_mode":"Default"}}}"#
+    let .Some(event) = decode_event(line, 1) else { assert false; return }
+    assert encode_event(event) == line
+}

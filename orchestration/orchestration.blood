@@ -11,5 +11,6 @@
 //   decider.blood        `decide`, `InvariantError`, `IdSource`
 //   projector.blood      `project`
 //   engine.blood         `Engine`
+//   event_log.blood      `encode_event`, `decode_event` (the saved form)
 //   mock_provider.blood  `compose_reply`, `chunk_text`, `plan_turn`
 namespace orchestration
