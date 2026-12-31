@@ -1,73 +1,155 @@
 # b1code
 
-A terminal UI for coding agents (Codex, Claude, OpenCode), written in
-[Blood](https://github.com/anomalyco/blood).
+**Run Codex, Claude and OpenCode from one terminal UI, with threads that survive a restart.** For
+developers who use more than one coding-agent CLI and want their conversations in one place.
 
-Lineage: [T3 Code](https://github.com/pingdotgg/t3code) →
-[t1code](https://github.com/maria-rcks/t1code) →
-[r1code](https://github.com/maria-rcks/r1code) (Rust) → b1code. MIT, see [LICENSE](LICENSE).
+b1code is an early-stage terminal UI, written in [Blood](https://github.com/anomalyco/blood), that
+starts the agent CLIs you already have installed and logged in, and streams their output into threads
+grouped by project directory. In approval-required mode, a Claude or Codex action that needs approval
+runs only after you press `y`.
 
-> Early. Blood is pre-alpha, and b1code has only been built on Windows x86-64.
+## Quickstart
 
-## Requirements
+You need Windows x86-64, plus:
 
 - Blood 0.0.28
 - Clang 16+ and Visual Studio Build Tools with the Windows SDK
-- At least one of the `codex`, `claude` or `opencode` CLIs as a `.exe`, or use the offline mock
+- For real turns: `codex`, `claude` or `opencode` installed as an `.exe`. An npm `.cmd` shim is not detected.
 
-## Build and run
+Build it, then try the offline mock, which starts no agent CLI (PowerShell):
 
 ```powershell
+git clone https://github.com/syedukkashah/b1code.git
+cd b1code
 blood build app.main -o ./b1code.exe
+$env:B1CODE_MOCK = "1"
 ./b1code.exe
 ```
 
-**Prompts go to the installed agent CLI, and the default runtime mode is full access:** the agent
-can run commands and change files without asking. Set `B1CODE_MOCK=1` to stay offline.
+Type a prompt and press Enter. Quit with Ctrl+C twice (if you have a draft, the first press only clears it).
 
-In approval-required mode (`/runtime approval-required`, or "Switch runtime mode" in the Ctrl+K
-palette) Claude and Codex ask first: `y` allows one action, `n` or Esc denies it. Codex runs allowed
-actions in its workspace sandbox, so writes outside the project and network access still fail. Tools
-of MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
+> [!WARNING]
+> **The default runtime mode is full access:** prompts go to the installed agent CLI, which can run
+> commands and change files without asking. To be asked first, enter `/runtime approval-required`
+> before your first prompt, or pick "Switch runtime mode" in the Ctrl+K palette.
+
+To use your real CLIs, start b1code in the project you want to work on:
+
+```powershell
+$b1code = "$PWD/b1code.exe"
+Remove-Item Env:B1CODE_MOCK
+cd C:\path\to\your\project
+& $b1code
+```
+
+## What It Guarantees
+
+- **Approvals fail closed** — in approval-required mode, `y` allows one action; `n`, Esc or quitting
+  denies it. `y` is ignored until the end of the request has been on screen and the keyboard has
+  rested for 0.4 s, so typing ahead approves nothing. Requests b1code cannot show are refused.
+- **Shell commands and edits ask first in approval-required mode** — b1code adds `ask` rules for Claude's
+  shell and file-editing tools, which win over your own allow rules, and starts Codex with the `untrusted` policy, which
+  asks for every file change and every command Codex does not know to be a plain read.
+- **Follow-ups continue the same agent session** — the provider's session ID is saved with the thread
+  and passed back on the next prompt, also after a restart, as long as you stay on the same provider.
+  If the CLI cannot resume it, the turn fails with an error and your next prompt starts a new session.
+- **Damaged history is copied before repair** — b1code keeps the original as
+  `events.jsonl.corrupt-<time>` and loads the lines it can read. If the copy fails, the file is left as it is.
+- **Prompts never pass through a shell** — only `.exe` and `.com` programs are started, never `.cmd` shims.
+
+## Scope and Non-Goals
+
+> [!IMPORTANT]
+> Blood is pre-alpha, and b1code has only been built on Windows x86-64. OpenCode support has not been
+> run against a real CLI.
+
+- **Approval mode is not a full sandbox.** Codex runs allowed actions in its workspace sandbox, so
+  writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
+  MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
+- **Some inherited commands do nothing yet.** Only `/provider`, `/runtime`, `/plan` and `/default` are
+  handled. The `/` menu also lists others, such as `/clone` and `/publish`: these are sent to the agent
+  as ordinary prompts, and so is a misspelled `/runtime` value. `/plan` changes the label only and is not passed to the CLI. There is no diff view.
+- **One turn runs at a time**, and only quitting stops a running turn.
+- **Some symbols and emoji are lost on input** in terminals that send text as plain UTF-8
+  (Alacritty-based ones, for example): typed or pasted `✓`, `€`, `→` and emoji vanish. Blood's
+  `terminal` library drops them.
+- **Over SSH, chords can lose modifiers** without kitty keyboard protocol support: Shift+Enter and
+  Ctrl+Shift+M act as Enter and submit the draft.
+
+## How It Works
+
+```text
+prompt -> provider adapter -> agent CLI (child process) -> JSON lines -> events -> UI + events.jsonl
+```
+
+| Mode | Codex | Claude | OpenCode |
+|---|---|---|---|
+| full-access | `codex exec --json` | `claude -p` | `opencode run --format json` |
+| approval-required | `codex app-server` | `claude -p` with a stdio permission prompt | turn fails |
+
+```text
+app/            UI, keyboard, event loop, saved data, terminal drawer
+backend/        CLI adapters, approvals, login detection
+orchestration/  event-sourced projects and threads, offline mock replies
+input/          keybindings, slash commands, data paths
+present/        theme, markdown, layout
+provider/       provider kinds, runtime modes, model lists
+```
+
+## Reference
+
+### Environment variables
 
 | Variable | Effect |
 |---|---|
 | `B1CODE_MOCK=1` | Use the offline mock instead of real CLIs |
-| `B1CODE_HEADLESS=1` | Print one turn without the UI |
+| `B1CODE_HOME=<dir>` | Save data in this folder |
+| `B1CODE_DUMP=1` | Print one 120x40 frame using the mock |
+| `B1CODE_HEADLESS=1` | Print one turn without the UI. **Uses the real CLI, with full access, unless you change it below or set `B1CODE_MOCK=1`** |
+| `B1CODE_PROMPT=…` | Headless and dump: the prompt |
 | `B1CODE_FOLLOW_UP=…` | Headless: send this second prompt in the same thread |
-| `B1CODE_DUMP=1` | Print one frame using the mock |
+| `B1CODE_PROVIDER=…`, `B1CODE_MODEL=…` | Headless: provider (`codex`, `claude`, `opencode`) and model |
+| `B1CODE_RUNTIME=approval-required` | Headless: nobody can answer, so every approval request is denied |
 
-## Test
+### Saved data
 
-```powershell
-blood check
-blood test <package>
-```
+Projects and threads are saved as plain JSON lines in `events.jsonl` in `~/.b1` (on Linux
+`~/.local/share/b1code`, or `$XDG_DATA_HOME/b1code`). `B1CODE_MOCK`, `B1CODE_DUMP` and
+`B1CODE_HEADLESS` runs neither read nor write it. Several instances can share the file, but do not see
+each other's changes until they restart. If the data folder cannot be used, b1code starts empty and
+says that the session is not saved.
 
-## Saved data
+### Provider logins and models
 
-Projects and threads are saved in `events.jsonl` in `~/.b1` (on Linux `~/.local/share/b1code`, or
-`$XDG_DATA_HOME/b1code`). Set `B1CODE_HOME` to use another folder. If the file is damaged, b1code keeps a
-copy named `events.jsonl.corrupt-<time>` and loads what it can read. `B1CODE_MOCK`, `B1CODE_DUMP` and
-`B1CODE_HEADLESS` runs neither read nor write it.
+At startup b1code reads `claude auth status` and Codex `account/read`, and shows the plan next to the
+provider, e.g. `Claude Pro`. It keeps only the login state and plan name. When at least one CLI is
+installed, only installed providers are offered; with none, Codex and Claude answer from the offline
+mock. Codex models come from your account (`model/list`); the Claude list is typed into
+[`provider/provider.blood`](provider/provider.blood). For OpenCode, the model choice is not passed on.
 
-## Terminal drawer
+### Terminal drawer
 
-Ctrl+J opens a drawer that runs one command line at a time in `cmd.exe` (Windows only), starting in
-the thread's project directory. `cd` lasts between commands; `set` does not. Up, Down, PageUp,
-PageDown, Home and End scroll. Ctrl+C stops the running command and its child processes.
+Ctrl+J opens a drawer that runs one command line at a time in `cmd.exe` (Windows only), starting in the
+thread's project directory. `cd` lasts between commands; `set` does not. Up, Down, PageUp, PageDown,
+Home and End scroll. Ctrl+C stops the running command and its child processes.
 
 It is not a full terminal: interactive programs (editors, REPLs, password prompts, pagers) are not
 supported. They get no input.
 
-## Not done yet
+## Development
 
-- OpenCode has not been run against a real CLI
-- Over SSH, without kitty keyboard protocol support, chords can lose modifiers: Shift+Enter and
-  Ctrl+Shift+M act as Enter and submit the draft
+```powershell
+blood check
+blood test <package>   # app, backend, input, orchestration, present or provider
+```
 
-## Provider logins
+- [PORTING.md](PORTING.md): package layout, porting rules and Blood traps
+- [AGENTS.md](AGENTS.md): instructions for coding agents
+- Internals: [approvals](backend/approvals.blood), [saved data](app/persist.blood),
+  [event loop](app/run.blood), [keybindings](input/keybindings.blood)
 
-At startup b1code reads `claude auth status` and Codex `account/read` and shows the plan next to the provider, e.g. `Claude Pro`. Only the login state and plan name are kept. Only providers whose CLI is installed are offered. Codex models come from the account (`model/list`); the Claude list is typed into `provider/provider.blood`.
+## Lineage and License
 
-`B1CODE_RUNTIME=approval-required` applies to headless mode (`B1CODE_HEADLESS=1`).
+[T3 Code](https://github.com/pingdotgg/t3code) → [t1code](https://github.com/maria-rcks/t1code) →
+[r1code](https://github.com/maria-rcks/r1code) (Rust) → b1code. MIT, Copyright (c) 2026 T3 Tools Inc.;
+see [LICENSE](LICENSE).
