@@ -49,6 +49,10 @@ layer StatusProcess(account: Account): AgentProcess {
         assert answered(reply)
         .Exited { success: true, stderr: "" }
     }
+
+    fn converse(command: std.sys.Command, input: str, on_line: |str| -> Step) -> StreamResult {
+        .StartFailed { reason: "not used by this test" }
+    }
 }
 
 fn detected(account: Account) -> Vec<str> {

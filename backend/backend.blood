@@ -17,6 +17,8 @@ pub struct TurnRequest {
     pub model: str,
     pub runtime_mode: provider.RuntimeMode,
     pub interaction_mode: provider.InteractionMode,
+    /// The provider session to continue, from an earlier turn's `SessionReady`.
+    pub resume: Option<str>,
 }
 
 /// An event streamed back from a running provider turn.
@@ -28,6 +30,8 @@ pub enum ProviderEvent {
     Activity { tone: str, summary: str },
     /// A chunk of assistant output text.
     AssistantDelta(str),
+    /// The provider wants permission before acting. The adapter then waits in `Approvals.wait`.
+    ApprovalRequested { id: str, summary: str },
     /// The turn finished successfully.
     Completed,
     /// The turn failed; the string is a human-readable reason.
@@ -36,6 +40,17 @@ pub enum ProviderEvent {
     LoginDetected { kind: provider.ProviderKind, status: LoginStatus },
     /// The models the logged-in account offers, its default first.
     ModelsDetected { kind: provider.ProviderKind, models: Vec<provider.ProviderModel> },
+}
+
+/// The user's answer to an `ApprovalRequested` event.
+pub service Approvals default DenyApprovals {
+    /// Block until the request `id` is answered. True allows it.
+    fn wait(id: str) -> bool
+}
+
+/// Refuses everything: for runs with nobody to ask.
+pub layer DenyApprovals: Approvals {
+    fn wait(id: str) -> bool { false }
 }
 
 /// Runs a turn for a provider that has no installed CLI.
@@ -80,7 +95,7 @@ pub fn ProviderAdapter.run(
     a: ProviderAdapter,
     request: TurnRequest,
     emit: |ProviderEvent| -> (),
-) needs { AgentProcess, FallbackProvider } {
+) needs { AgentProcess, Approvals, FallbackProvider } {
     match a {
         .Codex { .. } => run_streaming(codex_command(request), .Codex(CodexState.new()), emit)
         .Claude { .. } => run_streaming(claude_command(request), .Claude(ClaudeState.new()), emit)
@@ -97,7 +112,7 @@ pub fn ProviderAdapter.start(
     a: ProviderAdapter,
     request: TurnRequest,
     sink: std.sync.Sink<ProviderEvent>,
-) needs { AgentProcess, FallbackProvider } {
+) needs { AgentProcess, Approvals, FallbackProvider } {
     a.run(request) { event =>
         // A closed channel means nobody is listening; r1code ignores it too.
         let _ = sink.send(event.clone())

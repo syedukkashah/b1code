@@ -113,6 +113,9 @@ pub fn project(mut model: ReadModel, event: Event) {
             with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
                 let next = session.clone()
                 next.updated_at = at
+                if next.resume_id.is_none() && thread.session is .Some(last) && last.provider == next.provider {
+                    next.resume_id = last.resume_id.clone()
+                }
                 thread.session = .Some(next)
             }
         }

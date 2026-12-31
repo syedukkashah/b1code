@@ -45,6 +45,9 @@ pub struct Session {
     pub active_turn_id: Option<str>,
     pub last_error: Option<str>,
     pub updated_at: u64,
+    /// The provider's own session id, to continue the conversation. The projector keeps it
+    /// across session updates for the same provider.
+    pub resume_id: Option<str>,
 }
 
 /// A work-log activity entry appended during a turn.

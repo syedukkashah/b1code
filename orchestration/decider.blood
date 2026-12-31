@@ -136,6 +136,7 @@ pub fn decide<I: IdSource>(
                         active_turn_id: .Some(turn_id),
                         last_error: .None,
                         updated_at: 0,
+                        resume_id: .None,
                     },
                 },
             ]

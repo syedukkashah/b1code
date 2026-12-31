@@ -31,6 +31,7 @@ fn sample_request(runtime_mode: provider.RuntimeMode) -> TurnRequest {
         model: "the-model",
         runtime_mode,
         interaction_mode: .Default,
+        resume: .None,
     }
 }
 
@@ -61,6 +62,10 @@ layer ScriptedProcess(script: Script): AgentProcess {
     fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> StreamResult {
         .StartFailed { reason: "not scripted" }
     }
+
+    fn converse(command: std.sys.Command, input: str, on_line: |str| -> Step) -> StreamResult {
+        .StartFailed { reason: "not used by this test" }
+    }
 }
 /// Stands in for r1code's mock adapter.
 layer ScriptedFallback: FallbackProvider {
@@ -73,7 +78,7 @@ layer ScriptedFallback: FallbackProvider {
 
 fn run_scripted(adapter: ProviderAdapter, script: Script) -> Vec<ProviderEvent> {
     let events: Vec<ProviderEvent> = []
-    provide { ScriptedProcess(script), ScriptedFallback } {
+    provide { ScriptedProcess(script), ScriptedFallback, DenyApprovals } {
         adapter.run(sample_request(.FullAccess)) { event => events.push(event.clone()) }
     }
     events

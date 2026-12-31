@@ -251,6 +251,14 @@ pub fn AppState.login(app: AppState, kind: provider.ProviderKind) -> backend.Log
     .Unknown
 }
 
+/// The session to continue: the thread's last one, if the same provider made it.
+fn AppState.resume_id(app: AppState, thread_id: str, kind: provider.ProviderKind) -> Option<str> {
+    let model = app.engine.model()
+    let .Some(thread) = model.thread(thread_id) else { return .None }
+    let .Some(session) = thread.session else { return .None }
+    if session.provider == kind { session.resume_id.clone() } else { .None }
+}
+
 /// The working directory for a thread's project.
 fn AppState.thread_cwd(app: AppState, thread_id: str) -> str {
     let model = app.engine.model()
@@ -326,6 +334,7 @@ pub fn AppState.submit_composer(mut app: AppState) needs { std.sys.Clock } {
             model: app.draft_model.clone(),
             runtime_mode: app.draft_runtime,
             interaction_mode: app.draft_interaction,
+            resume: app.resume_id(thread_id, kind),
         },
     })
     app.active_turn = .Some(ActiveTurn {
@@ -359,7 +368,7 @@ pub fn AppState.apply_provider_event(mut app: AppState, event: backend.ProviderE
     let .Some(active) = std.mem.take(mut app.active_turn) else { return }
     match event {
         .LoginDetected { .. } | .ModelsDetected { .. } => ()
-        .SessionReady { .. } => {
+        .SessionReady { session_id } => {
             app.dispatch(.ThreadSessionSet {
                 thread_id: active.thread_id.clone(),
                 session: orchestration.Session {
@@ -369,6 +378,7 @@ pub fn AppState.apply_provider_event(mut app: AppState, event: backend.ProviderE
                     active_turn_id: .Some(active.turn_id.clone()),
                     last_error: .None,
                     updated_at: 0,
+                    resume_id: session_id.clone(),
                 },
             })
         }
@@ -393,6 +403,8 @@ pub fn AppState.apply_provider_event(mut app: AppState, event: backend.ProviderE
             active.assistant_started = true
             app.timeline_scroll = SCROLL_BOTTOM
         }
+        // The approval UI replaces this arm.
+        .ApprovalRequested { .. } => ()
         .Completed => {
             app.finish_turn(active)
             return
@@ -427,7 +439,7 @@ fn AppState.finish_turn(mut app: AppState, active: ActiveTurn) needs { std.sys.C
 
 /// Run the pending turn in place, applying every event before returning. Used by
 /// the headless runner and tests; with a real CLI it blocks on the subprocess.
-pub fn AppState.drain_turn(mut app: AppState) needs { std.sys.Clock, backend.AgentProcess, backend.FallbackProvider } {
+pub fn AppState.drain_turn(mut app: AppState) needs { std.sys.Clock, backend.AgentProcess, backend.Approvals, backend.FallbackProvider } {
     let .Some(turn) = app.take_pending() else { return }
     turn.adapter.run(turn.request) { event => app.apply_provider_event(event) }
 }

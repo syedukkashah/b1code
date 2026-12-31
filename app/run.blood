@@ -24,7 +24,7 @@ fn demo_app(move registry: backend.AdapterRegistry) -> AppState needs { std.sys.
 fn run_turns(
     turns: std.sync.Channel<PendingTurn>,
     events: std.sync.Channel<backend.ProviderEvent>,
-) needs { backend.AgentProcess, backend.FallbackProvider } {
+) needs { backend.AgentProcess, backend.Approvals, backend.FallbackProvider } {
     let sink = events.sink()
     loop {
         let turn = turns.recv() catch { _ => break }
@@ -52,7 +52,7 @@ fn report_logins(
 /// task the same way. Quitting cancels both.
 pub fn run_interactive() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
-    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.FallbackProvider, HeldKeys,
+    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.Approvals, backend.FallbackProvider, HeldKeys,
 } {
     let registry = registry_from_env()
     let app = demo_app(registry.clone())
@@ -115,7 +115,7 @@ fn on_terminal_event(
 /// return the detected logins and the resulting conversation. `B1CODE_PROVIDER`, `B1CODE_MODEL` and
 /// `B1CODE_RUNTIME` pick the draft.
 pub fn run_headless(prompt: str) -> str needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, backend.AgentProcess, backend.FallbackProvider,
+    std.sys.Clock, std.sys.Env, std.sys.Fs, backend.AgentProcess, backend.Approvals, backend.FallbackProvider,
 } {
     let registry = registry_from_env()
     let app = demo_app(registry.clone())
@@ -163,7 +163,7 @@ fn headless_runtime(value: str) -> provider.RuntimeMode {
 /// Draw one frame of a finished demo conversation in memory and return it as text. Always uses
 /// the offline mock.
 pub fn dump_frame(prompt: str, cols: u16, rows: u16) -> str needs {
-    std.sys.Clock, std.sys.Fs, backend.AgentProcess, backend.FallbackProvider,
+    std.sys.Clock, std.sys.Fs, backend.AgentProcess, backend.Approvals, backend.FallbackProvider,
 } {
     let app = demo_app(backend.AdapterRegistry.all_fallback())
     app.composer = prompt.clone()

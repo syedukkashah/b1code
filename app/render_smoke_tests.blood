@@ -43,7 +43,7 @@ test "renders tiny sizes without trapping" {
 }
 
 test "renders mid stream conversation" {
-    provide { std.sys.Clock.Fixed, NoProcess, MockProvider } {
+    provide { std.sys.Clock.Fixed, NoProcess, MockProvider, backend.DenyApprovals } {
         let app = demo()
         app.composer = "explain the projector"
         app.submit_composer()

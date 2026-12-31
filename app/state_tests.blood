@@ -9,6 +9,10 @@ layer NoProcess: backend.AgentProcess {
     fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> backend.StreamResult {
         .StartFailed { reason: "tests start no process" }
     }
+
+    fn converse(command: std.sys.Command, input: str, on_line: |str| -> backend.Step) -> backend.StreamResult {
+        .StartFailed { reason: "not used by this test" }
+    }
 }
 
 fn demo() -> AppState needs { std.sys.Clock } {
@@ -28,7 +32,7 @@ test "demo data seeds a selected project and thread" {
 }
 
 test "submitting streams a full assistant reply" {
-    provide { std.sys.Clock.Fixed, NoProcess, MockProvider } {
+    provide { std.sys.Clock.Fixed, NoProcess, MockProvider, backend.DenyApprovals } {
         let app = demo()
         app.composer = "add a feature flag"
         app.submit_composer()
