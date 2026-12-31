@@ -147,6 +147,9 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
         .None => ()
     }
 
+    // The open view comes before the shortcuts: it may be recording one, or have a text input.
+    if app.focus == .View && app.view_key(key) { return }
+
     // Resolve a global shortcut. Terminal uses Ctrl as its mod, so match with the
     // `Other` platform regardless of the host OS.
     let context = input.ShortcutContext {
@@ -159,12 +162,13 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
         return
     }
 
-    if app.focus != .Terminal && is_image_paste_key(key) { return app.paste_image() }
+    if app.focus != .Terminal && app.focus != .View && is_image_paste_key(key) { return app.paste_image() }
     if app.focus == .Composer && app.file_menu_key(key) { return }
 
     // Esc: close/blur back to the composer.
     if key.code == .Esc {
         if app.focus == .Threads && app.clear_thread_selection() { return }
+        if app.in_view() { return app.return_to_thread_view() }
         // On a server, Escape in the composer interrupts the turn.
         if app.focus == .Composer { app.interrupt_remote() }
         app.focus = .Composer
@@ -187,6 +191,7 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
         .Projects | .Threads => handle_sidebar(mut app, key)
         .Timeline => handle_timeline(mut app, key)
         .Diff => handle_diff(mut app, key)
+        .View => ()
     }
 }
 
@@ -213,6 +218,8 @@ pub fn handle_paste(mut app: AppState, text: str) {
         app.slash_menu_index = 0
     } else if app.overlay == .None && app.focus == .Terminal {
         app.terminal_input.push(one_line)
+    } else if app.overlay == .None && app.focus == .View {
+        app.view_paste(one_line)
     }
 }
 
@@ -235,8 +242,8 @@ fn handle_ctrl_c(mut app: AppState) {
 }
 
 fn cycle_focus(mut app: AppState, backward: bool) {
-    let order: Vec<FocusArea> = [.Projects, .Threads, app.main_pane(), .Composer]
-    if app.terminal_open { order.push(.Terminal) }
+    let order: Vec<FocusArea> = if app.in_view() { [.Projects, .View] } else { [.Projects, .Threads, app.main_pane(), .Composer] }
+    if app.terminal_open && !app.in_view() { order.push(.Terminal) }
     let count = order.len()
     let focus = app.focus
     let current = order.find_index { area => area == focus } ?? (count - 1)

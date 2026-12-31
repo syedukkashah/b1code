@@ -28,6 +28,8 @@ pub enum Hit {
     Suggestion(str), FileItem(str),
     /// A key named in a panel's hint, with its text: the same key can mean something else next.
     HintKey(KeyCode, str),
+    /// A sidebar footer entry, and a cell of the open view (main_view.blood).
+    ViewLink(MainView), View(ViewHit),
 }
 
 struct HitArea { x: u64, y: u64, width: u64, height: u64, hit: Hit }
@@ -156,6 +158,7 @@ fn handle_wheel(mut app: AppState, up: bool, hit: Hit) needs { std.sys.Clock } {
         }
         .Timeline => if up { app.timeline_scroll = sub_sat(app.timeline_scroll, WHEEL_ROWS) } else { scroll_down(mut app, WHEEL_ROWS) }
         .Diff(_) => app.diff.scroll_by(up, WHEEL_ROWS)
+        .View(_) => app.view_wheel(up)
         .FileItem(_) => { let _ = app.file_menu_key(key) }
         .Terminal => {
             app.terminal.scroll = if up { app.terminal.scroll + WHEEL_ROWS } else { sub_sat(app.terminal.scroll, WHEEL_ROWS) }
@@ -203,6 +206,7 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
                     let active = app.selected_project == Option.Some(id.clone())
                     app.expanded_projects = present.resolve_project_expansion_on_row_press(app.expanded_projects, id, active)
                     app.selected_project = .Some(id.clone())
+                    app.show_thread_view()
                     app.focus = .Projects
                 }
                 .Threads(_) => ()
@@ -212,6 +216,9 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         .Composer => { app.focus = .Composer }
         .Terminal => { app.focus = .Terminal }
         .Diff(part) => click_diff(mut app, part)
+        // The open view's own entry closes it.
+        .ViewLink(target) => app.open_main_view(if app.views.current == target { .Thread } else { target })
+        .View(part) => app.view_click(part)
         .Model => app.run_command("modelPicker.toggle")
         .Runtime => app.run_command("runtime.toggle")
         .Image(i) => app.remove_image(i)

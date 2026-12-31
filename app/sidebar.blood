@@ -91,7 +91,7 @@ fn archived_items(app: AppState) -> Vec<SidebarItem> {
 /// Clamp the scroll offset to the list and bring a changed selection into view.
 fn AppState.scroll_sidebar(mut app: AppState, height: u64) {
     let rows = sidebar_rows(app)
-    let room = sub_sat(height, SIDEBAR_HEADER_ROWS)
+    let room = sub_sat(height, SIDEBAR_HEADER_ROWS + footer_rows(height))
     let target: Option<SidebarItem> = .None
     if app.selected_project != app.sidebar.shown_project && app.selected_project is .Some(id) {
         target = .Some(.Project(id.clone()))
@@ -113,6 +113,7 @@ fn AppState.scroll_sidebar(mut app: AppState, height: u64) {
 fn AppState.select_thread(mut app: AppState, thread_id: str) {
     let .Some(thread) = app.engine.model().thread(thread_id) else { return }
     let project_id = thread.project_id.clone()
+    app.show_thread_view()
     app.expanded_projects.insert(project_id.clone())
     app.selected_project = .Some(project_id)
     app.selected_thread = .Some(thread_id.clone())
@@ -134,6 +135,7 @@ fn AppState.step_project(mut app: AppState, forward: bool) {
         .Some(at) => if forward { std.num.min(at + 1, ids.len() - 1) } else { sub_sat(at, 1) }
         .None => 0
     }
+    app.show_thread_view()
     app.selected_project = .Some(ids[next].clone())
 }
 

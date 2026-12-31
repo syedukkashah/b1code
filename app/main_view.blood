@@ -1,0 +1,233 @@
+// The main area's views and the router between them. The thread view is the timeline and composer
+// (ui.blood); every other view is one `<name>_view.blood` file with its own state, hits and handlers.
+// Ported from t1code `MainView`, `SETTINGS_NAV_ITEMS`, `openMainView` and `returnToThreadView`.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum MainView { Thread, Settings, Keybindings, Providers, SourceControl, Scripts, Connections, Diagnostics, Archive }
+
+/// A view other than the thread: its sidebar footer entry, its title and the command that opens it.
+struct MainViewEntry { view: MainView, icon: str, label: str, title: str, command: str }
+
+/// In the order of the sidebar footer.
+const MAIN_VIEWS: [MainViewEntry; 8] = [
+    MainViewEntry { view: .Settings, icon: "\u{f0493}", label: "General", title: "Settings", command: "view.settings" },
+    MainViewEntry { view: .Keybindings, icon: "\u{f030c}", label: "Keybindings", title: "Keybindings", command: "view.keybindings" },
+    MainViewEntry { view: .Providers, icon: "\u{f16a3}", label: "Providers", title: "Providers", command: "view.providers" },
+    MainViewEntry { view: .SourceControl, icon: "\u{e725}", label: "Source Control", title: "Source Control", command: "view.source-control" },
+    MainViewEntry { view: .Scripts, icon: "\u{f0bc3}", label: "Scripts", title: "Scripts", command: "view.scripts" },
+    MainViewEntry { view: .Connections, icon: "\u{f0318}", label: "Connections", title: "Connections", command: "view.connections" },
+    MainViewEntry { view: .Diagnostics, icon: "\u{f04a1}", label: "Diagnostics", title: "Diagnostics", command: "view.diagnostics" },
+    MainViewEntry { view: .Archive, icon: "\u{f0256}", label: "Archive", title: "Archive", command: "view.archive" },
+]
+
+const VIEW_STATUS: str = "Esc back to thread · Tab focus · Ctrl+K palette · Ctrl+C quit"
+const VIEW_HEADER_ROWS: u64 = 3
+/// Cells left and right of a view, and its greatest width.
+const VIEW_PADDING: u64 = 2
+const VIEW_MAX_WIDTH: u64 = 104
+
+/// The open view and the state of each.
+pub struct MainViews {
+    pub current: MainView = .Thread,
+    pub settings: SettingsView = SettingsView {},
+    pub keybindings: KeybindingsView = KeybindingsView {},
+    pub providers: ProvidersView = ProvidersView {},
+    pub source_control: SourceControlView = SourceControlView {},
+    pub scripts: ScriptsView = ScriptsView {},
+    pub connections: ConnectionsView = ConnectionsView {},
+    pub diagnostics: DiagnosticsView = DiagnosticsView {},
+    pub archive: ArchiveView = ArchiveView {},
+}
+
+/// What a cell of the open view stands for. `Pane` is every cell without a meaning of its own.
+@derive(Eq, Show)
+pub enum ViewHit {
+    Pane,
+    Settings(SettingsViewHit), Keybindings(KeybindingsViewHit), Providers(ProvidersViewHit),
+    SourceControl(SourceControlViewHit), Scripts(ScriptsViewHit), Connections(ConnectionsViewHit),
+    Diagnostics(DiagnosticsViewHit), Archive(ArchiveViewHit),
+}
+
+// --- Switching ---
+
+fn AppState.in_view(app: AppState) -> bool { app.views.current != .Thread }
+
+fn AppState.open_main_view(mut app: AppState, view: MainView) needs { std.sys.Clock } {
+    if view == .Thread { return app.return_to_thread_view() }
+    app.sidebar.popup = .None
+    app.overlay = .None
+    app.views.current = view
+    app.focus = .View
+    app.status = .None
+    match view {
+        .Thread => ()
+        .Settings => app.open_settings_view()
+        .Keybindings => app.open_keybindings_view()
+        .Providers => app.open_providers_view()
+        .SourceControl => app.open_source_control_view()
+        .Scripts => app.open_scripts_view()
+        .Connections => app.open_connections_view()
+        .Diagnostics => app.open_diagnostics_view()
+        .Archive => app.open_archive_view()
+    }
+}
+
+/// Close the open view, as Esc does.
+fn AppState.return_to_thread_view(mut app: AppState) {
+    app.sidebar.popup = .None
+    app.overlay = .None
+    app.views.current = .Thread
+    app.status = .None
+    app.focus = if app.selected_thread.is_some() { .Timeline } else if app.selected_project.is_some() { .Threads } else { .Projects }
+}
+
+/// Show the thread view because a thread or project was chosen.
+fn AppState.show_thread_view(mut app: AppState) {
+    app.views.current = .Thread
+    if app.focus == .View { app.focus = .Threads }
+}
+
+/// Focus on a pane of the thread view, such as the composer after "New thread", shows that view.
+fn AppState.settle_main_view(mut app: AppState) {
+    if app.focus != .View && app.focus != .Projects && app.focus != .Threads { app.views.current = .Thread }
+}
+
+/// Run a view's palette command. Returns whether `command` was one.
+fn AppState.run_view_command(mut app: AppState, command: str) -> bool needs { std.sys.Clock } {
+    for entry in MAIN_VIEWS {
+        if entry.command == command {
+            app.open_main_view(entry.view)
+            return true
+        }
+    }
+    false
+}
+
+fn view_palette_actions() -> Vec<PaletteAction> {
+    let actions: Vec<PaletteAction> = [PaletteAction { label: "Current thread", command: "view.thread", keywords: "chat conversation timeline" }]
+    for entry in MAIN_VIEWS {
+        actions.push(PaletteAction { label: entry.label.clone(), command: entry.command.clone(), keywords: "${entry.title} settings panel" })
+    }
+    actions
+}
+
+// --- Routing ---
+
+/// A key for the open view. False leaves it to the global shortcuts, Esc and Tab.
+fn AppState.view_key(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    match app.views.current {
+        .Thread => false
+        .Settings => app.key_settings_view(key)
+        .Keybindings => app.key_keybindings_view(key)
+        .Providers => app.key_providers_view(key)
+        .SourceControl => app.key_source_control_view(key)
+        .Scripts => app.key_scripts_view(key)
+        .Connections => app.key_connections_view(key)
+        .Diagnostics => app.key_diagnostics_view(key)
+        .Archive => app.key_archive_view(key)
+    }
+}
+
+/// Pasted text, as one line.
+fn AppState.view_paste(mut app: AppState, text: str) {
+    match app.views.current {
+        .Thread => ()
+        .Settings => app.paste_settings_view(text)
+        .Keybindings => app.paste_keybindings_view(text)
+        .Providers => app.paste_providers_view(text)
+        .SourceControl => app.paste_source_control_view(text)
+        .Scripts => app.paste_scripts_view(text)
+        .Connections => app.paste_connections_view(text)
+        .Diagnostics => app.paste_diagnostics_view(text)
+        .Archive => app.paste_archive_view(text)
+    }
+}
+
+fn AppState.view_click(mut app: AppState, hit: ViewHit) needs { std.sys.Clock } {
+    app.focus = .View
+    match hit {
+        .Pane => ()
+        .Settings(part) => app.click_settings_view(part)
+        .Keybindings(part) => app.click_keybindings_view(part)
+        .Providers(part) => app.click_providers_view(part)
+        .SourceControl(part) => app.click_source_control_view(part)
+        .Scripts(part) => app.click_scripts_view(part)
+        .Connections(part) => app.click_connections_view(part)
+        .Diagnostics(part) => app.click_diagnostics_view(part)
+        .Archive(part) => app.click_archive_view(part)
+    }
+}
+
+fn AppState.view_wheel(mut app: AppState, up: bool) {
+    match app.views.current {
+        .Thread => ()
+        .Settings => app.wheel_settings_view(up)
+        .Keybindings => app.wheel_keybindings_view(up)
+        .Providers => app.wheel_providers_view(up)
+        .SourceControl => app.wheel_source_control_view(up)
+        .Scripts => app.wheel_scripts_view(up)
+        .Connections => app.wheel_connections_view(up)
+        .Diagnostics => app.wheel_diagnostics_view(up)
+        .Archive => app.wheel_archive_view(up)
+    }
+}
+
+// --- Drawing ---
+
+/// The open view with its header, as exactly `width` by `height` cells.
+fn view_lines(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
+    let palette = app.palette
+    let view = app.views.current
+    let title = ""
+    for entry in MAIN_VIEWS { if entry.view == view { title = entry.title.clone() } }
+    let lines: Vec<Line> = [
+        blank_line(),
+        line_of(span("  $title", palette.text)),
+        line_of(span(std.text.repeat("─", width), palette.divider)),
+        blank_line(),
+    ]
+    // One more cell on the right, and a blank row above and below.
+    let inner = std.num.min(sub_sat(width, 2 * VIEW_PADDING + 1), VIEW_MAX_WIDTH)
+    let rows = sub_sat(height, VIEW_HEADER_ROWS + 2)
+    let body = match view {
+        .Thread => []
+        .Settings => app.draw_settings_view(inner, rows)
+        .Keybindings => app.draw_keybindings_view(inner, rows)
+        .Providers => app.draw_providers_view(inner, rows)
+        .SourceControl => app.draw_source_control_view(inner, rows)
+        .Scripts => app.draw_scripts_view(inner, rows)
+        .Connections => app.draw_connections_view(inner, rows)
+        .Diagnostics => app.draw_diagnostics_view(inner, rows)
+        .Archive => app.draw_archive_view(inner, rows)
+    }
+    for line in fit_block(body, inner, rows, palette.main) {
+        let spans: Vec<Span> = [span(std.text.repeat(" ", VIEW_PADDING), palette.text)]
+        for s in line.spans { spans.push(s.clone()) }
+        lines.push(Line { spans })
+    }
+    fit_block(lines, width, height, palette.main)
+}
+
+/// Rows of the sidebar footer. t1code's flex layout shrinks it, which cuts the last entries: measured
+/// 9, 10, 11, 12 and 13 rows at terminal heights 24, 32, 40, 50 and 60.
+fn footer_rows(sidebar_height: u64) -> u64 {
+    let full = MAIN_VIEWS.len() * 2 + 2
+    let screen = sidebar_height + 1
+    full * screen / (screen + 23)
+}
+
+/// The sidebar's entries for the views, two rows each, below a blank row.
+fn footer_lines(app: AppState) -> Vec<Line> {
+    let palette = app.palette
+    let archived: u64 = 0
+    for item in archived_items(app) { if item is .Thread(_) { archived += 1 } }
+    let lines: Vec<Line> = [blank_line()]
+    for entry in MAIN_VIEWS {
+        let label = if entry.view == .Archive && archived > 0 { "${entry.label} ($archived)" } else { entry.label.clone() }
+        let color = if app.views.current == entry.view { palette.text } else { palette.muted }
+        lines.push(Line { spans: [span("  ${entry.icon} $label", color)], hit: .ViewLink(entry.view) })
+        lines.push(Line { spans: [], hit: .ViewLink(entry.view) })
+    }
+    lines
+}

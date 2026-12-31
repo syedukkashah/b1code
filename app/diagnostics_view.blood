@@ -1,0 +1,32 @@
+// The Diagnostics view. A stub: main_view.blood routes to these functions, the contents are still to come.
+namespace app
+
+pub struct DiagnosticsView {
+    /// The first body row shown.
+    pub scroll: u64 = 0,
+}
+
+/// What a cell of this view stands for; draw it as `hit: .View(.Diagnostics(..))`.
+@derive(Eq, Show)
+pub enum DiagnosticsViewHit { Row(u64) }
+
+/// Called each time the view opens.
+fn AppState.open_diagnostics_view(mut app: AppState) needs { std.sys.Clock } { app.views.diagnostics.scroll = 0 }
+
+/// The view's rows; the router cuts or pads them to `width` by `height` cells.
+fn AppState.draw_diagnostics_view(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
+    [line_of(span("Diagnostics is not available yet.", app.palette.subtle))]
+}
+
+/// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
+fn AppState.key_diagnostics_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } { false }
+
+fn AppState.click_diagnostics_view(mut app: AppState, hit: DiagnosticsViewHit) needs { std.sys.Clock } {}
+
+/// Drawing must clamp the position.
+fn AppState.wheel_diagnostics_view(mut app: AppState, up: bool) {
+    app.views.diagnostics.scroll = if up { sub_sat(app.views.diagnostics.scroll, WHEEL_ROWS) } else { app.views.diagnostics.scroll + WHEEL_ROWS }
+}
+
+/// Pasted text without line breaks.
+fn AppState.paste_diagnostics_view(mut app: AppState, text: str) {}

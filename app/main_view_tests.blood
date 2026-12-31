@@ -1,0 +1,88 @@
+namespace app
+
+test "every view opens by palette and Esc returns to the thread" {
+    provide { std.sys.Clock.Fixed } {
+        for entry in MAIN_VIEWS {
+            let app = demo()
+            app.run_command("commandPalette.toggle")
+            let actions = filtered_palette_for("")
+            let at = actions.find_index({ a => a.command == entry.command }) ?? 0
+            for _ in 0..at { press(mut app, .Down) }
+            press(mut app, .Enter)
+            assert app.views.current == entry.view
+            assert app.focus == .View
+            let text = render_text(mut app, COLS, ROWS)
+            assert text.contains("${entry.title} is not available yet.")
+            assert !text.contains(COMPOSER_PLACEHOLDER)
+            press(mut app, .Esc)
+            assert app.views.current == .Thread
+            assert app.focus == .Timeline
+            assert render_text(mut app, COLS, ROWS).contains(COMPOSER_PLACEHOLDER)
+        }
+    }
+}
+
+test "a footer entry opens its view and a second click closes it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        click(mut app, "\u{f16a3} Providers")
+        assert app.views.current == .Providers
+        app.last_press = .None
+        click(mut app, "\u{f0bc3} Scripts")
+        assert app.views.current == .Scripts
+        app.last_press = .None
+        click(mut app, "\u{f0bc3} Scripts")
+        assert app.views.current == .Thread
+    }
+}
+
+test "the footer is as tall as in t1code" {
+    assert footer_rows(23) == 9
+    assert footer_rows(31) == 10
+    assert footer_rows(39) == 11
+    assert footer_rows(49) == 12
+    assert footer_rows(59) == 13
+}
+
+test "the wheel goes to the open view and Tab swaps it with the sidebar" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.run_command("view.scripts")
+        let at = cell_of(mut app, "Scripts is not available")
+        assert report(mut app, 65, at)
+        assert app.views.scripts.scroll == WHEEL_ROWS
+        press(mut app, .Tab)
+        assert app.focus == .Projects
+        press(mut app, .Tab)
+        assert app.focus == .View
+        press(mut app, .Tab)
+        press(mut app, .Esc)
+        assert app.views.current == .Thread
+    }
+}
+
+test "choosing a thread or starting one leaves the view" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.run_command("view.archive")
+        click(mut app, "Beta")
+        assert app.views.current == .Thread
+        app.run_command("view.archive")
+        app.run_command("thread.next")
+        assert app.views.current == .Thread
+        app.run_command("view.archive")
+        app.run_command("chat.new")
+        render_text(mut app, COLS, ROWS)
+        assert app.views.current == .Thread
+        assert app.focus == .Composer
+    }
+}
+
+test "the palette scrolls to the selected command" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.run_command("commandPalette.toggle")
+        for _ in 0..filtered_palette_for("").len() { press(mut app, .Down) }
+        assert render_text(mut app, 120, 20).contains("  Archive ")
+    }
+}

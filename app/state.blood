@@ -12,44 +12,49 @@ pub const SCROLL_BOTTOM: u64 = std.u64.MAX
 
 /// Which pane currently owns keyboard focus.
 @derive(Copy, Eq, Show)
-pub enum FocusArea { Projects, Threads, Composer, Timeline, Diff, Terminal }
+pub enum FocusArea { Projects, Threads, Composer, Timeline, Diff, Terminal, View }
 
 /// The active modal overlay, if any.
 @derive(Copy, Eq, Show)
 pub enum Overlay { None, CommandPalette, ModelPicker, ProjectEntry, Settings, Connections }
 
-/// A command-palette action.
+/// A command-palette action. `keywords` are found by a search but not shown.
 @derive(Eq, Show)
-pub struct PaletteAction { pub label: str, pub command: str }
+pub struct PaletteAction { pub label: str, pub command: str, pub keywords: str = "" }
 
-/// The list of command-palette actions.
-pub const PALETTE_ACTIONS: [PaletteAction; 18] = [
-    PaletteAction { label: "New thread", command: "chat.new" },
-    PaletteAction { label: "New thread (new env)", command: "chat.newLocal" },
-    PaletteAction { label: "Add project", command: "project.add" },
-    PaletteAction { label: "Clone repository", command: "project.clone" },
-    PaletteAction { label: "Attach image from clipboard", command: "image.paste" },
-    PaletteAction { label: "Toggle terminal drawer", command: "terminal.toggle" },
-    PaletteAction { label: "Toggle diff view", command: "diff.toggle" },
-    PaletteAction { label: "Open model picker", command: "modelPicker.toggle" },
-    PaletteAction { label: "Switch runtime mode (full-access / approval-required)", command: "runtime.toggle" },
-    PaletteAction { label: "Next thread", command: "thread.next" },
-    PaletteAction { label: "Previous thread", command: "thread.previous" },
-    PaletteAction { label: "Thread menu (rename, copy, archive, delete)", command: "thread.menu" },
-    PaletteAction { label: "Project menu (archive, remove)", command: "project.menu" },
-    PaletteAction { label: "Show archived threads and projects", command: "archived.show" },
-    PaletteAction { label: "Provider settings", command: "settings.open" },
-    PaletteAction { label: "Connect to a server", command: "connections.open" },
-    PaletteAction { label: "Interrupt the server's turn", command: "turn.interrupt" },
-    PaletteAction { label: "Quit b1code", command: "app.quit" },
-]
+/// The command-palette actions, followed by the views' (main_view.blood).
+fn palette_actions() -> Vec<PaletteAction> {
+    let actions: Vec<PaletteAction> = [
+        PaletteAction { label: "New thread", command: "chat.new" },
+        PaletteAction { label: "New thread (new env)", command: "chat.newLocal" },
+        PaletteAction { label: "Add project", command: "project.add" },
+        PaletteAction { label: "Clone repository", command: "project.clone" },
+        PaletteAction { label: "Attach image from clipboard", command: "image.paste" },
+        PaletteAction { label: "Toggle terminal drawer", command: "terminal.toggle" },
+        PaletteAction { label: "Toggle diff view", command: "diff.toggle" },
+        PaletteAction { label: "Open model picker", command: "modelPicker.toggle" },
+        PaletteAction { label: "Switch runtime mode (full-access / approval-required)", command: "runtime.toggle" },
+        PaletteAction { label: "Next thread", command: "thread.next" },
+        PaletteAction { label: "Previous thread", command: "thread.previous" },
+        PaletteAction { label: "Thread menu (rename, copy, archive, delete)", command: "thread.menu" },
+        PaletteAction { label: "Project menu (archive, remove)", command: "project.menu" },
+        PaletteAction { label: "Show archived threads and projects", command: "archived.show" },
+        PaletteAction { label: "Provider settings", command: "settings.open" },
+        PaletteAction { label: "Connect to a server", command: "connections.open" },
+        PaletteAction { label: "Interrupt the server's turn", command: "turn.interrupt" },
+        PaletteAction { label: "Quit b1code", command: "app.quit" },
+    ]
+    for action in view_palette_actions() { actions.push(action.clone()) }
+    actions
+}
 
 /// Command-palette actions filtered by a case-insensitive substring query.
 pub fn filtered_palette_for(query: str) -> Vec<PaletteAction> {
     let needle = query.lower()
     let found: Vec<PaletteAction> = []
-    for action in PALETTE_ACTIONS {
-        if needle.is_empty() || action.label.lower().contains(needle) { found.push(action.clone()) }
+    for action in palette_actions() {
+        let matches = action.label.lower().contains(needle) || action.keywords.lower().contains(needle)
+        if needle.is_empty() || matches { found.push(action.clone()) }
     }
     found
 }
@@ -138,6 +143,8 @@ pub struct AppState {
     remote: RemoteState = RemoteState {},
     /// The diff view and the recorded turns (diff.blood).
     diff: DiffState = DiffState {},
+    /// The view in the main area and each view's state (main_view.blood).
+    pub views: MainViews = MainViews {},
 }
 
 /// Create an empty app with default drafts and keybindings, backed by `registry`.
@@ -574,6 +581,7 @@ pub fn AppState.step_thread(mut app: AppState, forward: bool) {
         // The selected thread was deleted, or is in another project.
         .None => if forward { 0 } else { count - 1 }
     }
+    app.show_thread_view()
     app.selected_thread = .Some(threads[next].clone())
     app.follow_selected()
     app.set_unread(threads[next], false)
@@ -584,6 +592,7 @@ pub fn AppState.step_thread(mut app: AppState, forward: bool) {
 pub fn AppState.jump_thread(mut app: AppState, index: u64) {
     let threads = app.project_threads()
     if index >= threads.len() { return }
+    app.show_thread_view()
     app.selected_thread = .Some(threads[index].clone())
     app.follow_selected()
     app.set_unread(threads[index], false)
@@ -632,7 +641,9 @@ pub fn AppState.run_command(mut app: AppState, command: str) needs { std.sys.Clo
         "connections.open" => app.open_connections()
         "turn.interrupt" => { let _ = app.apply_inline_command("/stop") }
         "app.quit" => { app.should_quit = true }
+        "view.thread" => app.return_to_thread_view()
         _ => {
+            if app.run_view_command(command) { return }
             if input.thread_jump_index_from_command(command) is .Some(index) { app.jump_thread(index) }
             if input.model_picker_jump_index_from_command(command) is .Some(index) { app.model_picker_jump(index) }
         }

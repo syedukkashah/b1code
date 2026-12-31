@@ -68,19 +68,26 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
     app.scroll_sidebar(body_rows)
     let sidebar = if sidebar_width > 0 { sidebar_lines(app, sidebar_width, body_rows, now) } else { [] }
 
-    let composer_rows = std.num.min(composer_height(app, main_width), body_rows)
-    let terminal_rows = if app.terminal_open { std.num.min(std.num.max(TERMINAL_ROWS, std.num.min(TERMINAL_MAX_ROWS, body_rows / 3)), body_rows - composer_rows) } else { 0 }
+    app.settle_main_view()
+    let in_view = app.in_view()
+    let composer_rows = if in_view { 0 } else { std.num.min(composer_height(app, main_width), body_rows) }
+    let terminal_rows = if app.terminal_open && !in_view { std.num.min(std.num.max(TERMINAL_ROWS, std.num.min(TERMINAL_MAX_ROWS, body_rows / 3)), body_rows - composer_rows) } else { 0 }
     let header_rows = std.num.min(HEADER_ROWS, body_rows - composer_rows - terminal_rows)
     let timeline_rows = body_rows - composer_rows - terminal_rows - header_rows
 
-    let main = header_lines(app, main_width, header_rows)
-    main.append_cloned(if app.diff.open { diff_block(mut app, main_width, timeline_rows) } else { timeline_block(mut app, main_width, timeline_rows, now) })
-    if terminal_rows > 0 { main.append_cloned(terminal_lines(mut app, main_width, terminal_rows)) }
-    main.append_cloned(composer_lines(app, main_width, composer_rows))
+    let main: Vec<Line> = []
+    if in_view {
+        main = view_lines(mut app, main_width, body_rows)
+    } else {
+        main = header_lines(app, main_width, header_rows)
+        main.append_cloned(if app.diff.open { diff_block(mut app, main_width, timeline_rows) } else { timeline_block(mut app, main_width, timeline_rows, now) })
+        if terminal_rows > 0 { main.append_cloned(terminal_lines(mut app, main_width, terminal_rows)) }
+        main.append_cloned(composer_lines(app, main_width, composer_rows))
+    }
 
     app.hits = HitMap {}
     app.hits.add_area(0, 0, sidebar_width, body_rows, .Sidebar)
-    app.hits.add_area(sidebar_width, header_rows, main_width, timeline_rows, if app.diff.open { .Diff(.Pane) } else { .Timeline })
+    app.hits.add_area(sidebar_width, header_rows, main_width, timeline_rows, if in_view { .View(.Pane) } else if app.diff.open { .Diff(.Pane) } else { .Timeline })
     app.hits.add_area(sidebar_width, header_rows + timeline_rows, main_width, terminal_rows, .Terminal)
     app.hits.add_area(sidebar_width, body_rows - composer_rows, main_width, composer_rows, .Composer)
     app.hits.add_lines(sidebar, 0, 0)
@@ -100,8 +107,10 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
         draw_lines(mut v, [status_line(app, width)], cols)
     }
 
-    draw_slash_menu(mut app, mut v, sidebar_width, body_rows - composer_rows, main_width)
-    draw_file_menu(mut app, mut v, sidebar_width, body_rows - composer_rows, main_width)
+    if !in_view {
+        draw_slash_menu(mut app, mut v, sidebar_width, body_rows - composer_rows, main_width)
+        draw_file_menu(mut app, mut v, sidebar_width, body_rows - composer_rows, main_width)
+    }
     match app.overlay {
         .CommandPalette => draw_command_palette(mut app, mut v, width, height)
         .ModelPicker => draw_model_picker(mut app, mut v, width, height)
@@ -163,9 +172,13 @@ fn sidebar_lines(app: AppState, width: u64, height: u64, now: u64) -> Vec<Line> 
         }
     }
 
+    let footer = footer_rows(height)
+    let filled = fit_block(lines, inner, height - footer, palette.sidebar)
+    filled.append_cloned(fit_block(footer_lines(app), inner, footer, palette.sidebar))
+
     // The right border.
     let block: Vec<Line> = []
-    for line in fit_block(lines, inner, height, palette.sidebar) {
+    for line in filled {
         let spans: Vec<Span> = []
         for s in line.spans { spans.push(s.clone()) }
         spans.push(span("│", palette.divider))
@@ -516,10 +529,11 @@ fn status_line(app: AppState, width: u64) -> Line {
         .Timeline => "timeline"
         .Diff => "diff"
         .Terminal => "terminal"
+        .View => "view"
     }
     let source = if app.provider_is_real() { "live" } else { "demo" }
     // A failure reason can span lines; the bar has one row.
-    let left = plain(app.status.clone() ?? (if app.focus == .Projects || app.focus == .Threads { SIDEBAR_STATUS } else if app.focus == .Diff { DIFF_STATUS } else { DEFAULT_STATUS })).replace("\n", " ")
+    let left = plain(app.status.clone() ?? (if app.focus == .Projects || app.focus == .Threads { SIDEBAR_STATUS } else if app.focus == .Diff { DIFF_STATUS } else if app.focus == .View { VIEW_STATUS } else { DEFAULT_STATUS })).replace("\n", " ")
     let login = app.instance_login(app.draft_instance)
     let right = if app.remote.describe() is .Some(server) { "  server $server · $focus " } else { "  $login · $source · $focus " }
     // The hint or message gives way to the provider part, but keeps at least half of the bar.
@@ -549,7 +563,10 @@ fn draw_command_palette(mut app: AppState, mut v: tui.View<backend.ProviderEvent
         },
         blank_line(),
     ]
-    for i in 0..actions.len() {
+    // Keep the selected action on screen: the border and the input take four rows.
+    let room = sub_sat(height, 4)
+    let first = sub_sat(app.command_palette_index + 1, room)
+    for i in first..actions.len() {
         let text = "  ${actions[i].label}"
         let row = line_of(if i == app.command_palette_index {
             Span { text, fg: palette.selected_text, bg: palette.selection, bold: true }
