@@ -112,6 +112,18 @@ test "the end of a wrapped reply stays in view" {
     }
 }
 
+test "shrinking the window keeps a followed timeline at the bottom" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "go"
+        app.submit_composer()
+        app.apply_provider_event(.AssistantDelta("${std.text.repeat("word ", 600)}LAST"))
+        assert render(mut app, 80, 40).contains("LAST")
+        assert render(mut app, 80, 20).contains("LAST")
+        assert render(mut app, 80, 40).contains("LAST")
+    }
+}
+
 test "control sequences in a reply are not drawn" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()

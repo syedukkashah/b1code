@@ -149,6 +149,10 @@ test "chords get back the modifiers held on the keyboard" {
     assert restore_modifiers(Key { code: .Char('1') }, false, true, false) == Key { code: .Char('1'), ctrl: true }
     assert restore_modifiers(Key { code: .Char('o'), ctrl: true }, true, true, false) == Key { code: .Char('o'), ctrl: true, shift: true }
     assert restore_modifiers(Key { code: .Esc }, true, true, false) == Key { code: .Char('['), ctrl: true, shift: true }
+    assert restore_modifiers(Key { code: .Char('{') }, true, true, false) == Key { code: .Char('['), ctrl: true, shift: true }
+    assert restore_modifiers(Key { code: .Char('}') }, true, true, false) == Key { code: .Char(']'), ctrl: true, shift: true }
+    // Typing a brace stays typing.
+    assert restore_modifiers(Key { code: .Char('{') }, true, false, false) == Key { code: .Char('{') }
     // Typed text, AltGr characters and other keys are left alone.
     assert restore_modifiers(Key { code: .Char('1') }, false, false, false) == Key { code: .Char('1') }
     assert restore_modifiers(Key { code: .Char('[') }, false, true, true) == Key { code: .Char('[') }

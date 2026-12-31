@@ -81,6 +81,8 @@ pub struct AppState {
 
     pub status: Option<str>,
     pub timeline_scroll: u64,
+    /// The bottom-most scroll position at the last draw: a view there stays at the bottom.
+    timeline_bottom: u64,
     pub viewport_columns: u16,
 
     pub command_palette_query: str,
@@ -129,6 +131,7 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         terminal: TerminalDrawer {},
         status: .None,
         timeline_scroll: 0,
+        timeline_bottom: 0,
         viewport_columns: 120,
         command_palette_query: "",
         command_palette_index: 0,

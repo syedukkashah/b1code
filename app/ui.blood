@@ -356,7 +356,10 @@ fn timeline_block(mut app: AppState, width: u64, height: u64, now: u64) -> Vec<L
         }
         .None => empty_lines("No thread selected.", inner, height, palette)
     }
-    app.timeline_scroll = std.num.min(app.timeline_scroll, sub_sat(lines.len(), height))
+    let bottom = sub_sat(lines.len(), height)
+    let following = app.timeline_scroll >= app.timeline_bottom
+    app.timeline_scroll = if following { bottom } else { std.num.min(app.timeline_scroll, bottom) }
+    app.timeline_bottom = bottom
 
     let block: Vec<Line> = []
     for row in 0..height {

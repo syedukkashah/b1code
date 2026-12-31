@@ -54,6 +54,7 @@ pub fn key_from_event(event: terminal.Event) -> Option<Key> {
 
 /// Puts back the modifiers a console dropped or garbled (see `held_keys.blood`): a bare Enter for
 /// Shift+Enter, a plain digit for Ctrl+1, Ctrl+O for Ctrl+Shift+O, Escape for Ctrl+Shift+[.
+/// Some terminals send the shifted bracket itself (`{` or `}`) for Ctrl+Shift+[ and ].
 /// With Alt down nothing changes, so characters typed with AltGr stay characters.
 pub fn restore_modifiers(key: Key, shift: bool, ctrl: bool, alt: bool) -> Key {
     if alt || key.alt { return key }
@@ -64,8 +65,9 @@ pub fn restore_modifiers(key: Key, shift: bool, ctrl: bool, alt: bool) -> Key {
         }
         .Esc => if ctrl && shift { Key { code: .Char('['), ctrl: true, shift: true } } else { key }
         .Char(c) => {
-            let chord = key.ctrl || (c >= '1' && c <= '9')
-            if ctrl && chord { Key { code: .Char(c), ctrl: true, shift } } else { key }
+            let bracket = if shift && c == '{' { '[' } else if shift && c == '}' { ']' } else { c }
+            let chord = key.ctrl || (c >= '1' && c <= '9') || bracket != c
+            if ctrl && chord { Key { code: .Char(bracket), ctrl: true, shift } } else { key }
         }
         _ => key
     }
