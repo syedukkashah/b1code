@@ -1,0 +1,107 @@
+namespace app
+
+fn on_branch() -> GitStatus { GitStatus { branch: .Some("feature/x"), upstream: .Some("origin/feature/x"), has_origin: true } }
+
+fn some_pr(state: PrState) -> PullRequest { PullRequest { number: 7, title: "T", url: "https://github.com/o/r/pull/7", state } }
+
+fn enabled(items: Vec<GitMenuItem>) -> Vec<str> {
+    let labels: Vec<str> = []
+    for item in items { labels.push(if item.enabled { item.label.clone() } else { "(${item.label})" }) }
+    labels
+}
+
+test "the quick action follows the state of the branch" {
+    let s = on_branch()
+    assert quick_action(.None, false) == QuickAction.Hint("Git status is unavailable.")
+    assert quick_action(.Some(s.clone()), true) == QuickAction.Hint("Git action in progress.")
+    assert quick_action(.Some(s.clone()), false) == QuickAction.Hint("Branch is up to date. No action needed.")
+    s.behind = 1
+    assert quick_action(.Some(s.clone()), false) == QuickAction.Pull
+    s.ahead = 1
+    assert quick_action(.Some(s.clone()), false) == QuickAction.Hint("Branch has diverged from upstream. Rebase/merge first.")
+    s.behind = 0
+    assert quick_action(.Some(s.clone()), false) == QuickAction.Run { label: "Push & create PR", action: .CommitPushPr }
+    s.is_default = true
+    assert quick_action(.Some(s.clone()), false) == QuickAction.Run { label: "Push", action: .CommitPush }
+    s.changed = true
+    assert quick_action(.Some(s.clone()), false) == QuickAction.Run { label: "Commit & push", action: .CommitPush }
+    s.upstream = .None
+    s.has_origin = false
+    assert quick_action(.Some(s.clone()), false) == QuickAction.Run { label: "Commit", action: .Commit }
+    s.branch = .None
+    assert quick_action(.Some(s.clone()), false) is .Hint(_)
+}
+
+test "the menu offers what the state allows" {
+    let s = on_branch()
+    assert enabled(git_menu_items(.Some(s.clone()), true, false)) == ["(Commit)", "(Push)", "(Create PR)"]
+    s.changed = true
+    s.ahead = 1
+    assert enabled(git_menu_items(.Some(s.clone()), true, false)) == ["Commit", "(Push)", "(Create PR)"]
+    s.changed = false
+    assert enabled(git_menu_items(.Some(s.clone()), true, false)) == ["(Commit)", "Push", "Create PR"]
+    assert enabled(git_menu_items(.Some(s.clone()), true, true)) == ["(Commit)", "(Push)", "(Create PR)"]
+    s.pr = .Some(some_pr(.Open))
+    assert enabled(git_menu_items(.Some(s.clone()), true, false)) == ["(Commit)", "Push", "View PR"]
+    s.pr = .Some(some_pr(.Closed))
+    s.ahead = 0
+    s.behind = 2
+    assert enabled(git_menu_items(.Some(s.clone()), true, false)) == ["Pull", "(Commit)", "(Push)", "(Create PR)"]
+    assert enabled(git_menu_items(.None, false, false)) == ["Publish repository..."]
+}
+
+test "git status output is read" {
+    let s = parse_status("# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -3\n? new file\n")
+    assert s == GitStatus { branch: .Some("main"), upstream: .Some("origin/main"), changed: true, ahead: 2, behind: 3 }
+    assert parse_status("# branch.oid abc\r\n# branch.head (detached)\r\n") == GitStatus {}
+}
+
+test "pull requests: the open one wins, then the newest" {
+    let text = r#"[{"number":1,"title":"a","url":"u1","state":"CLOSED","updatedAt":"2026-01-03T00:00:00Z"},
+        {"number":2,"title":"b","url":"u2","state":"OPEN","updatedAt":"2026-01-01T00:00:00Z","baseRefName":"main"},
+        {"number":3,"title":"c","url":"u3","state":"CLOSED","mergedAt":"2026-01-02T00:00:00Z","updatedAt":"2026-01-04T00:00:00Z"},
+        {"number":"x"}]"#
+    let all = parse_pull_requests(text) ?? []
+    assert all.len() == 3 && all[2].state == PrState.Merged
+    assert latest_pull_request(all).map({ move pr => pr.number }) == Option.Some(2)
+    all.retain { pr => pr.state != PrState.Open }
+    assert latest_pull_request(all).map({ move pr => pr.number }) == Option.Some(3)
+    assert parse_pull_requests("oops").is_none()
+    assert parse_pull_requests("") == Option.Some([])
+}
+
+test "a fork's branch is looked up under its owner first" {
+    let own = pr_head("x", .Some("origin/x"), "origin", "https://github.com/o/r.git", "https://github.com/o/r.git")
+    assert own == PrHead { branch: "x", selectors: ["x"], preferred: "x", from_fork: false }
+    let fork_head = pr_head("mine", .Some("me/x"), "me", "git@github.com:me/r.git", "https://github.com/o/r")
+    assert fork_head == PrHead { branch: "x", selectors: ["me:x", "mine", "x"], preferred: "me:x", from_fork: true }
+    assert github_repository("https://example.com/o/r").is_empty()
+    assert github_repository("D:\\bare\\r.git").is_empty()
+}
+
+test "publish arguments that could be options or URLs are refused" {
+    for text in ["", "repo", "--source=./x", "-o/x", "o/--push", "https://x/y", "o/r;calc", "../r", "o/$$(x)"] { assert parse_publish(text).is_none() }
+    assert parse_publish("o/r") == Option.Some(PublishRequest { repository: "o/r" })
+    let full = parse_publish(" g/sub/r provider=GitLab public https remote=Up ")
+    assert full == Option.Some(PublishRequest { repository: "g/sub/r", host: .GitLab, public: true, https: true, remote: "Up" })
+    assert parse_publish("o/r az").map({ move r => r.host }) == Option.Some(HostKind.AzureDevOps)
+}
+
+test "only clones that name a provider or protocol are looked up" {
+    assert parse_clone_lookup("o/r").is_none() && parse_clone_lookup("o/r ./there").is_none() && parse_clone_lookup("https://x/y ssh").is_none()
+    assert parse_clone_lookup("o/r my dir ssh") == Option.Some(CloneLookup { repository: "o/r", folder: "my dir" })
+    assert parse_clone_lookup("o/r provider=bb https") == Option.Some(CloneLookup { repository: "o/r", host: .Bitbucket, https: true })
+}
+
+test "remotes are named and compared safely" {
+    assert remote_name("--force") == "force" && remote_name(" a b ") == "a-b" && remote_name("--") == "fork"
+    assert same_remote("https://x/Y.git/", "https://X/y")
+    assert parse_remotes("origin\tD:/a b/r.git (fetch)\norigin\tz (push)\n") == [("origin", "D:/a b/r.git")]
+}
+
+test "the summary names the furthest step" {
+    assert action_summary(.Commit, "0123456789", false, .None) == "Committed 0123456"
+    assert action_summary(.CommitPush, "0123456789", true, .None) == "Pushed"
+    assert action_summary(.CommitPushPr, "", true, .Some(.Some(4))) == "PR #4"
+    assert action_summary(.CommitPush, "", false, .None) == "Push complete"
+}

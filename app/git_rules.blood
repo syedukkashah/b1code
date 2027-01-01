@@ -1,0 +1,353 @@
+// What the git menu offers and how git's answers and typed arguments are read. No effects here.
+// Ported from t1code `packages/client-core/src/gitQuickAction.ts`, `apps/tui/src/ui.tsx` and
+// `apps/server/src/git/Layers/{GitCore,GitManager}.ts`.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum GitAction { Commit, CommitPush, CommitPushPr }
+
+@derive(Copy, Eq, Show)
+enum PrState { Open, Closed, Merged }
+
+@derive(Eq, Show)
+struct PullRequest { number: u64, title: str, url: str, state: PrState, base: str = "", updated_at: str = "" }
+
+/// The branch and what differs from its upstream.
+@derive(Eq, Show)
+struct GitStatus {
+    /// `.None` when HEAD is detached.
+    branch: Option<str> = .None,
+    /// Like `origin/main`.
+    upstream: Option<str> = .None,
+    changed: bool = false,
+    ahead: u64 = 0,
+    behind: u64 = 0,
+    has_origin: bool = false,
+    is_default: bool = false,
+    pr: Option<PullRequest> = .None,
+}
+
+fn GitStatus.open_pr(s: GitStatus) -> Option<PullRequest> {
+    if s.pr is .Some(pr) { if pr.state == .Open { return .Some(pr.clone()) } }
+    .None
+}
+
+/// What the current state asks for next. `hint` says why there is nothing.
+@derive(Eq, Show)
+enum QuickAction { Run { label: str, action: GitAction }, Pull, ViewPr, Hint(str) }
+
+fn quick_action(status: Option<GitStatus>, busy: bool) -> QuickAction {
+    if busy { return .Hint("Git action in progress.") }
+    let .Some(s) = status else { return .Hint("Git status is unavailable.") }
+    if s.branch.is_none() { return .Hint("Create and checkout a branch before pushing or opening a PR.") }
+    let has_pr = s.open_pr().is_some()
+    let without_pr = has_pr || s.is_default
+    if s.changed {
+        if s.upstream.is_none() && !s.has_origin { return .Run { label: "Commit", action: .Commit } }
+        if without_pr { return .Run { label: "Commit & push", action: .CommitPush } }
+        return .Run { label: "Commit, push & PR", action: .CommitPushPr }
+    }
+    if s.upstream.is_none() {
+        if s.ahead == 0 && has_pr { return .ViewPr }
+        if !s.has_origin { return .Hint("Add an \"origin\" remote before pushing or creating a PR.") }
+        if s.ahead == 0 { return .Hint("No local commits to push.") }
+    } else {
+        if s.ahead > 0 && s.behind > 0 { return .Hint("Branch has diverged from upstream. Rebase/merge first.") }
+        if s.behind > 0 { return .Pull }
+    }
+    if s.ahead > 0 {
+        if without_pr { return .Run { label: "Push", action: .CommitPush } }
+        return .Run { label: "Push & create PR", action: .CommitPushPr }
+    }
+    if has_pr { .ViewPr } else { .Hint("Branch is up to date. No action needed.") }
+}
+
+@derive(Copy, Eq, Show)
+enum GitMenuKind { Publish, Pull, ViewPr, Run(GitAction) }
+
+@derive(Eq, Show)
+struct GitMenuItem { label: str, icon: str, kind: GitMenuKind, enabled: bool }
+
+/// The rows of the header's git menu. `has_origin` is also known when the status is not.
+fn git_menu_items(status: Option<GitStatus>, has_origin: bool, busy: bool) -> Vec<GitMenuItem> {
+    let items: Vec<GitMenuItem> = []
+    if !has_origin { items.push(GitMenuItem { label: "Publish repository...", icon: "\u{f02a2}", kind: .Publish, enabled: !busy }) }
+    if quick_action(status, busy) == QuickAction.Pull { items.push(GitMenuItem { label: "Pull", icon: "\u{f04c2}", kind: .Pull, enabled: true }) }
+    let .Some(s) = status else { return items }
+    let can_push = !busy && s.branch.is_some() && !s.changed && s.behind == 0 && s.ahead > 0 && (s.upstream.is_some() || s.has_origin)
+    items.push(GitMenuItem { label: "Commit", icon: "\u{f0718}", kind: .Run(.Commit), enabled: !busy && s.changed })
+    items.push(GitMenuItem { label: "Push", icon: "\u{f02a4}", kind: .Run(.CommitPush), enabled: can_push })
+    items.push(if s.open_pr().is_some() {
+        GitMenuItem { label: "View PR", icon: "\u{f066f}", kind: .ViewPr, enabled: !busy }
+    } else {
+        GitMenuItem { label: "Create PR", icon: "\u{f066f}", kind: .Run(.CommitPushPr), enabled: can_push }
+    })
+    items
+}
+
+/// `git status --porcelain=2 --branch`. Without an upstream `ahead` stays 0.
+fn parse_status(text: str) -> GitStatus {
+    let status = GitStatus {}
+    for line in text.lines() {
+        if line.starts_with("# branch.head ") {
+            let head = line[14..line.len()].trim()
+            status.branch = if head.starts_with("(") { .None } else { .Some(head.clone()) }
+        } else if line.starts_with("# branch.upstream ") {
+            let name = line[18..line.len()].trim()
+            status.upstream = if name.is_empty() { .None } else { .Some(name.clone()) }
+        } else if line.starts_with("# branch.ab ") {
+            let parts = line[12..line.len()].trim().split(" ")
+            if parts.len() == 2 && parts[0].starts_with("+") && parts[1].starts_with("-") {
+                status.ahead = std.num.parse_u64(parts[0][1..parts[0].len()]) ?? 0
+                status.behind = std.num.parse_u64(parts[1][1..parts[1].len()]) ?? 0
+            }
+        } else if !line.trim().is_empty() && !line.starts_with("#") {
+            status.changed = true
+        }
+    }
+    status
+}
+
+/// The entries of `gh pr list --json ...` that are complete.
+fn parse_pull_requests(text: str) -> Option<Vec<PullRequest>> {
+    let found: Vec<PullRequest> = []
+    if text.trim().is_empty() { return .Some(found) }
+    let list = std.json.Value.parse(text) catch { _ => return .None }
+    if !list.is_array() { return .None }
+    for i in 0..list.len() {
+        let .Some(entry) = list.at_view(i) else { continue }
+        let number = json_number(entry, "number")
+        let title = json_text(entry, "title")
+        let url = json_text(entry, "url")
+        if number == 0 || title.is_empty() || url.is_empty() { continue }
+        let state = match json_text(entry, "state") {
+            _ if !json_text(entry, "mergedAt").is_empty() => PrState.Merged
+            "MERGED" => PrState.Merged
+            "OPEN" | "" => PrState.Open
+            "CLOSED" => PrState.Closed
+            _ => continue
+        }
+        found.push(PullRequest { number, title, url, state, base: json_text(entry, "baseRefName"), updated_at: json_text(entry, "updatedAt") })
+    }
+    .Some(found)
+}
+
+fn json_text(value: std.json.Value, key: str) -> str {
+    let .Some(member) = value.get_view(key) else { return "" }
+    match member.as_str() {
+        .Some(text) => text.trim().clone()
+        .None => ""
+    }
+}
+
+fn json_number(value: std.json.Value, key: str) -> u64 {
+    let .Some(member) = value.get_view(key) else { return 0 }
+    member.as_u64() ?? 0
+}
+
+/// The open one, else the one updated last. `updated_at` is ISO 8601 in UTC, so it sorts as text.
+fn latest_pull_request(all: Vec<PullRequest>) -> Option<PullRequest> {
+    let best: Option<PullRequest> = .None
+    for pr in all {
+        let better = match best {
+            .None => true
+            .Some(b) => if (b.state == .Open) != (pr.state == .Open) { pr.state == .Open } else { pr.updated_at > b.updated_at }
+        }
+        if better { best = .Some(pr.clone()) }
+    }
+    best
+}
+
+/// `owner/repo` of a github.com remote, else empty.
+fn github_repository(url: str) -> str {
+    let text = url.trim()
+    for prefix in ["git@github.com:", "ssh://git@github.com/", "https://github.com/", "git://github.com/"] {
+        if !text.lower().starts_with(prefix) { continue }
+        let name = text[prefix.len()..text.len()].clone()
+        if name.ends_with("/") { name = name[0..name.len() - 1].clone() }
+        if name.lower().ends_with(".git") { name = name[0..name.len() - 4].clone() }
+        let parts = name.split("/")
+        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() && !name.contains(" ") { return name }
+    }
+    ""
+}
+
+/// The names under which `gh` may know a pull request's branch, the likeliest first.
+@derive(Eq, Show)
+struct PrHead { branch: str, selectors: Vec<str>, preferred: str, from_fork: bool }
+
+fn pr_head(branch: str, upstream: Option<str>, remote: str, remote_url: str, origin_url: str) -> PrHead {
+    let head = branch.clone()
+    if upstream is .Some(name) {
+        let prefix = "$remote/"
+        let short = if name.starts_with(prefix) { name[prefix.len()..name.len()].clone() } else { name.clone() }
+        if !short.is_empty() { head = short }
+    }
+    let repository = github_repository(remote_url)
+    let origin = github_repository(origin_url)
+    let elsewhere = !remote.is_empty() && remote != "origin"
+    let from_fork = !repository.is_empty() && (if origin.is_empty() { elsewhere } else { repository.lower() != origin.lower() })
+    let owned: Vec<str> = []
+    if from_fork || elsewhere {
+        if !repository.is_empty() { owned.push("${repository.split("/")[0]}:$head") }
+        owned.push("$remote:$head")
+    }
+    let selectors: Vec<str> = []
+    if from_fork { for name in owned { push_new(mut selectors, name) } }
+    push_new(mut selectors, branch)
+    push_new(mut selectors, head)
+    for name in owned { push_new(mut selectors, name) }
+    let preferred = if from_fork { "${repository.split("/")[0]}:$head" } else { head.clone() }
+    PrHead { branch: head, selectors, preferred, from_fork }
+}
+
+fn push_new(mut list: Vec<str>, text: str) {
+    if !text.is_empty() && !list.contains(text) { list.push(text.clone()) }
+}
+
+// --- /publish and /clone ---
+
+@derive(Copy, Eq, Show)
+enum HostKind { GitHub, GitLab, AzureDevOps, Bitbucket }
+
+fn host_kind(name: str) -> Option<HostKind> {
+    match name {
+        "github" | "gh" => .Some(.GitHub)
+        "gitlab" | "glab" => .Some(.GitLab)
+        "azure" | "azure-devops" | "az" => .Some(.AzureDevOps)
+        "bitbucket" | "bb" => .Some(.Bitbucket)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+struct PublishRequest {
+    repository: str,
+    host: HostKind = .GitHub,
+    public: bool = false,
+    https: bool = false,
+    remote: str = "origin",
+}
+
+fn words(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for word in text.replace("\n", " ").replace("\t", " ").split(" ") {
+        if !word.is_empty() { found.push(word.clone()) }
+    }
+    found
+}
+
+/// A repository's path on a host. It becomes an argument of the host's CLI, which must not read it
+/// as an option or a URL.
+fn is_repository_path(text: str) -> bool {
+    let parts = text.split("/")
+    if parts.len() < 2 { return false }
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || part.starts_with("-") { return false }
+        for b in std.bytes.of_str(part) {
+            let fine = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95
+            if !fine { return false }
+        }
+    }
+    true
+}
+
+/// The option that a word after the repository stands for, as `provider=` and its short forms.
+fn host_word(word: str) -> Option<HostKind> {
+    let name = word.lower()
+    host_kind(if name.starts_with("provider=") { name[9..name.len()].clone() } else { name })
+}
+
+/// The arguments of `/publish`; `.None` if they do not name a repository.
+fn parse_publish(args: str) -> Option<PublishRequest> {
+    let given = words(args)
+    if given.is_empty() || !is_repository_path(given[0]) { return .None }
+    let request = PublishRequest { repository: given[0].clone() }
+    for i in 1..given.len() {
+        match given[i].lower() {
+            "public" => { request.public = true }
+            "private" => { request.public = false }
+            "https" => { request.https = true }
+            "ssh" | "auto" => { request.https = false }
+            other => if other.starts_with("remote=") {
+                let name = given[i][7..given[i].len()].clone()
+                if !name.is_empty() { request.remote = name }
+            } else if host_word(other) is .Some(host) {
+                request.host = host
+            }
+        }
+    }
+    .Some(request)
+}
+
+/// `/clone owner/repo` with a provider or protocol named, which needs the host's CLI to find the URL.
+@derive(Eq, Show)
+struct CloneLookup { repository: str, host: HostKind = .GitHub, https: bool = false, folder: str = "" }
+
+fn parse_clone_lookup(args: str) -> Option<CloneLookup> {
+    let given = words(args)
+    if given.len() < 2 || !is_repository_path(given[0]) { return .None }
+    let request = CloneLookup { repository: given[0].clone() }
+    let named = false
+    let folder: Vec<str> = []
+    for i in 1..given.len() {
+        let word = given[i].lower()
+        if word == "https" || word == "ssh" || word == "auto" {
+            request.https = word == "https"
+            named = true
+        } else if host_word(word) is .Some(host) {
+            request.host = host
+            named = true
+        } else {
+            folder.push(given[i].clone())
+        }
+    }
+    if !named { return .None }
+    request.folder = std.text.join(folder, " ")
+    .Some(request)
+}
+
+/// A name that git and its options take for a remote.
+fn remote_name(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text.trim()) {
+        let fine = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 46 || b == 95
+        if fine { out.push_byte(b) } else if !out.ends_with("-") { out.push_byte(45) }
+    }
+    while out.starts_with("-") { out = out[1..out.len()].clone() }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "fork" } else { out }
+}
+
+/// Whether two URLs name the same remote.
+fn same_remote(a: str, b: str) -> bool { comparable_remote(a) == comparable_remote(b) }
+
+fn comparable_remote(url: str) -> str {
+    let text = url.trim().lower()
+    while text.ends_with("/") { text = text[0..text.len() - 1].clone() }
+    if text.ends_with(".git") { text[0..text.len() - 4].clone() } else { text }
+}
+
+/// The fetch URLs of `git remote -v`, by remote.
+fn parse_remotes(text: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for line in text.lines() {
+        if !line.trim().ends_with("(fetch)") { continue }
+        let tab = line.find("\t") catch { _ => continue }
+        let rest = line[tab + 1..line.len()].trim()
+        found.push((line[0..tab].clone(), rest[0..rest.len() - 7].trim().clone()))
+    }
+    found
+}
+
+/// The status line after an action.
+fn action_summary(action: GitAction, commit: str, pushed: bool, pr: Option<Option<u64>>) -> str {
+    if pr is .Some(number) { return if number is .Some(n) { "PR #$n" } else { "PR ready" } }
+    if pushed { return "Pushed" }
+    if !commit.is_empty() { return "Committed ${commit[0..std.num.min(7, commit.len())]}" }
+    match action {
+        .Commit => "Commit complete"
+        .CommitPush => "Push complete"
+        .CommitPushPr => "PR flow complete"
+    }
+}
