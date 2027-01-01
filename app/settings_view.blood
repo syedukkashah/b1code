@@ -22,6 +22,8 @@ pub struct SettingsView {
 pub enum SettingsField {
     Theme, ConfirmArchive, ThemePreset, TimeFormat, DiffWrap, DiffWhitespace, VisibleThreads, AssistantOutput, AutoOpenPanel,
     NewThreads, ProjectFolder, ConfirmDelete,
+    /// Shown in the Source Control view.
+    FetchInterval,
 }
 
 /// What a cell of this view stands for; draw it as `hit: .View(.Settings(..))`.
@@ -50,6 +52,7 @@ fn settings_choices(field: SettingsField) -> Vec<(str, str)> {
         .ThemePreset => [("default", "Default"), ("terminal-match", "Terminal Match")]
         .TimeFormat => [("locale", "System default"), ("12-hour", "12-hour"), ("24-hour", "24-hour")]
         .NewThreads => [("local", "Local"), ("worktree", "New worktree")]
+        .FetchInterval => [("0", "Manual only"), ("30000", "30s"), ("60000", "60s"), ("120000", "120s"), ("300000", "300s"), ("600000", "600s")]
         _ => []
     }
 }
@@ -59,6 +62,7 @@ fn settings_select_title(field: SettingsField) -> str {
         .Theme => "Theme"
         .ThemePreset => "Theme preset"
         .TimeFormat => "Time format"
+        .FetchInterval => "Fetch interval"
         _ => "New threads"
     }
 }
@@ -69,6 +73,7 @@ fn Preferences.chosen(p: Preferences, field: SettingsField) -> str {
         .ThemePreset => p.tuiThemeId.clone()
         .TimeFormat => p.timestampFormat.clone()
         .NewThreads => p.defaultThreadEnvMode.clone()
+        .FetchInterval => "${p.automaticGitFetchInterval}"
         _ => ""
     }
 }
@@ -79,6 +84,7 @@ fn Preferences.choose(mut p: Preferences, field: SettingsField, value: str) {
         .ThemePreset => { p.tuiThemeId = value.clone() }
         .TimeFormat => { p.timestampFormat = value.clone() }
         .NewThreads => { p.defaultThreadEnvMode = value.clone() }
+        .FetchInterval => { p.automaticGitFetchInterval = std.num.parse_u64(value) ?? p.automaticGitFetchInterval }
         _ => ()
     }
 }
@@ -111,7 +117,7 @@ fn Preferences.set_on(mut p: Preferences, field: SettingsField, on: bool) {
 fn Preferences.reset(mut p: Preferences, field: SettingsField) {
     let defaults = Preferences {}
     match field {
-        .Theme | .ThemePreset | .TimeFormat | .NewThreads => p.choose(field, defaults.chosen(field))
+        .Theme | .ThemePreset | .TimeFormat | .NewThreads | .FetchInterval => p.choose(field, defaults.chosen(field))
         .VisibleThreads => { p.sidebarThreadPreviewCount = defaults.sidebarThreadPreviewCount }
         .ProjectFolder => { p.addProjectBaseDirectory = "" }
         _ => p.set_on(field, defaults.is_on(field))

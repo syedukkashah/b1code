@@ -142,6 +142,7 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
         .ProjectEntry => draw_project_entry(mut app, mut v, width, height)
         .Workspace => draw_workspace(mut app, mut v, sidebar_width, width, height)
         .SettingsSelect => draw_settings_select(mut app, mut v)
+        .GitMenu => draw_git_menu(mut app, mut v)
         .None => ()
     }
     draw_sidebar_popup(mut app, mut v, width, height)

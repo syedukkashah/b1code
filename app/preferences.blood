@@ -28,6 +28,8 @@ pub struct Preferences {
     /// `local` or `worktree`.
     pub defaultThreadEnvMode: str = "local",
     pub addProjectBaseDirectory: str = "",
+    /// Milliseconds between fetches for the git status; 0 fetches only for an action.
+    pub automaticGitFetchInterval: u64 = 30_000,
     /// The update notices the user closed (provider_updates.blood).
     pub dismissedProviderUpdateNotificationKeys: Vec<str> = [],
 }

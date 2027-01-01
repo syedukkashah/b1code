@@ -121,6 +121,15 @@ pub fn run_interactive() -> u8 needs {
     let branch_reports = std.sync.Channel.new<BranchReport>(0)
     defer std.sync.Channel.release(move branch_reports)
 
+    let git_jobs = std.sync.Channel.new<GitJob>(0)
+    defer std.sync.Channel.release(move git_jobs)
+    let git_reports = std.sync.Channel.new<GitReport>(0)
+    defer std.sync.Channel.release(move git_reports)
+    let probe_jobs = std.sync.Channel.new<u64>(0)
+    defer std.sync.Channel.release(move probe_jobs)
+    let probed = std.sync.Channel.new<Discovery>(0)
+    defer std.sync.Channel.release(move probed)
+
     let update_jobs = std.sync.Channel.new<UpdateJob>(0)
     defer std.sync.Channel.release(move update_jobs)
     let update_reports = std.sync.Channel.new<UpdateReport>(0)
@@ -153,6 +162,8 @@ pub fn run_interactive() -> u8 needs {
         let copier = fork { run_copies(copiers, copy_jobs, copied) }
         let brancher = fork { run_branch_jobs(snapshots, branch_jobs, branch_reports) }
         let namer = fork { run_branch_names(snapshots, branch_names, branch_reports) }
+        let gitter = fork { provide { http.ClientFetch(http.ClientFetchConfig.default()) } { run_git_jobs(snapshots, git_jobs, git_reports) } }
+        let prober = fork { run_discovery(snapshots, probe_jobs, probed) }
         let updater = fork { provide { http.ClientFetch(http.ClientFetchConfig.default()), NpmRegistry } { run_provider_updates(path_list, update_jobs, update_reports) } }
         let opener = fork { run_editor_jobs(path_list, editor_jobs, editor_reports) }
         let inspector = fork { run_diagnostics(diagnostics, diagnostics_jobs, diagnostics_reports) }
@@ -172,6 +183,7 @@ pub fn run_interactive() -> u8 needs {
                 app.sync_editor(editor_jobs, editor_reports)
                 app.sync_diagnostics(diagnostics_jobs, diagnostics_reports)
                 app.ask_terminal_colors()
+                app.sync_git(git_jobs, git_reports, probe_jobs, probed)
                 if app.sync_workspace(branch_jobs, branch_names, branch_reports) {
                     app.save()
                     app.send_turn_requests(turns, desk)
@@ -220,6 +232,10 @@ pub fn run_interactive() -> u8 needs {
         std.sync.Channel.close(remote_reports)
         std.sync.Channel.close(copy_jobs)
         std.sync.Channel.close(copied)
+        std.sync.Channel.close(git_jobs)
+        std.sync.Channel.close(git_reports)
+        std.sync.Channel.close(probe_jobs)
+        std.sync.Channel.close(probed)
         std.sync.Channel.close(branch_jobs)
         std.sync.Channel.close(branch_names)
         std.sync.Channel.close(branch_reports)
@@ -240,6 +256,8 @@ pub fn run_interactive() -> u8 needs {
         std.tasks.Task.cancel(move copier)
         std.tasks.Task.cancel(move brancher)
         std.tasks.Task.cancel(move namer)
+        std.tasks.Task.cancel(move gitter)
+        std.tasks.Task.cancel(move prober)
         std.tasks.Task.cancel(move updater)
         std.tasks.Task.cancel(move opener)
         std.tasks.Task.cancel(move inspector)

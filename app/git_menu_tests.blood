@@ -1,0 +1,157 @@
+namespace app
+
+/// An app whose active folder is a repository with `status`.
+fn app_with_git(status: GitStatus, has_origin: bool) -> AppState needs { std.sys.Clock, std.sys.Fs } {
+    let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), "/work/demo")
+    let _ = app.create_thread(app.selected_project.clone() ?? "")
+    app.git.folder = app.active_root()
+    app.git.state = GitState { is_repo: true, has_origin, status: .Some(status.clone()) }
+    app
+}
+
+fn topic(changed: bool, ahead: u64, behind: u64) -> GitStatus {
+    GitStatus { branch: .Some("topic"), upstream: .Some("origin/topic"), has_origin: true, changed, ahead, behind }
+}
+
+test "the header's button opens the menu, and an item starts its action once" {
+    provide { std.sys.Host } {
+        let app = app_with_git(topic(true, 0, 0), true)
+        let _ = render(mut app, 120, 32)
+        press_hit(mut app, .GitButton)
+        assert app.overlay == .GitMenu
+        let shown = render(mut app, 120, 32)
+        for text in ["Git actions", "Commit", "Push", "Create PR", "On topic"] { assert shown.contains(text) }
+        // Nothing to push yet: a click there does nothing.
+        press(mut app, .Down)
+        press(mut app, .Enter)
+        assert app.git.jobs.is_empty() && app.overlay == .GitMenu
+        press(mut app, .Up)
+        press(mut app, .Enter)
+        assert app.overlay == .None && app.git.jobs.len() == 1
+        assert app.git.jobs[0] is .Act { action: .Commit, .. }
+        // While it runs, everything is off.
+        app.run_command("git.menu")
+        for item in app.git_items() { assert !item.enabled }
+        press(mut app, .Enter)
+        assert app.git.jobs.len() == 1
+        assert render(mut app, 120, 32).contains("Starting git action")
+        app.apply_git_report(.Done("Committed abcdef1"))
+        assert app.git.busy.is_empty() && app.status == Option.Some("Committed abcdef1")
+    }
+}
+
+test "a pull is offered only when it can fast-forward" {
+    provide { std.sys.Host } {
+        let app = app_with_git(topic(false, 0, 2), true)
+        assert app.git_items()[0].kind == .Pull
+        app.run_command("git.menu")
+        press(mut app, .Enter)
+        assert app.git.jobs[0] is .Pull { .. }
+        app.git.busy = ""
+        app.git.state.status = .Some(topic(false, 1, 2))
+        assert app.git_items()[0].kind != .Pull
+    }
+}
+
+test "without a repository the menu stays closed" {
+    provide { std.sys.Host } {
+        let app = app_with_git(topic(true, 0, 0), true)
+        app.git.state = GitState {}
+        app.run_command("git.menu")
+        assert app.overlay == .None
+        app.composer = "/publish me/x"
+        app.submit_composer()
+        assert app.git.jobs.is_empty() && app.status == Option.Some("Open a Git project before publishing.")
+    }
+}
+
+test "publish fills in the command, keeps a typed prompt, and starts from the composer" {
+    provide { std.sys.Host } {
+        let app = app_with_git(topic(false, 0, 0), false)
+        app.composer = "half a prompt"
+        app.run_command("git.menu")
+        press(mut app, .Enter)
+        assert app.composer == "half a prompt"
+        app.composer = ""
+        app.run_command("git.menu")
+        press(mut app, .Enter)
+        assert app.composer == "/publish " && app.git.jobs.is_empty()
+        app.composer = "/publish me/made public"
+        app.submit_composer()
+        let .Publish { request, .. } = app.git.jobs[0] else { assert false; return }
+        assert request.repository == "me/made" && request.public
+    }
+}
+
+test "a clone that names a provider looks its address up first" {
+    provide { std.sys.Host } {
+        let app = app_with_git(topic(false, 0, 0), true)
+        app.composer = "/clone g/r provider=gitlab"
+        app.submit_composer()
+        assert app.git.jobs[0] is .FindClone { .. } && app.overlay == .None
+        app.apply_git_report(.CloneFound { url: "git@gitlab.com:g/r.git", folder: "" })
+        assert app.overlay == .ProjectEntry && app.project_entry.url == "git@gitlab.com:g/r.git"
+        assert app.project_entry.step == .CloneFolder
+    }
+}
+
+test "manual-only never fetches by itself, and one question waits for its answer" {
+    provide { std.sys.Host } {
+        let app = app_with_git(topic(false, 0, 0), true)
+        app.prefs.automaticGitFetchInterval = 0
+        app.ask_for_git()
+        assert app.git.jobs.len() == 1 && app.git.jobs[0] is .Status { fetch: false, .. }
+        app.git.round += 1
+        app.ask_for_git()
+        assert app.git.jobs.len() == 1
+        app.apply_git_report(.Status { id: app.git.id, folder: app.active_root(), state: GitState {}, last: true })
+        app.prefs.automaticGitFetchInterval = 30_000
+        app.ask_for_git()
+        assert app.git.jobs.len() == 2 && app.git.jobs[1] is .Status { fetch: true, .. }
+    }
+}
+
+test "the Source Control view lists the tools and sets the fetch interval" {
+    provide { std.sys.Host } {
+        let app = app_with_git(topic(false, 0, 0), true)
+        app.open_main_view(.SourceControl)
+        let shown = render(mut app, 120, 50)
+        for text in ["Version Control", "No version-control snapshot loaded.", "Fetch interval", "30s", "No provider snapshot loaded."] { assert shown.contains(text) }
+        press_hit(mut app, .View(.SourceControl(.RefreshSystems)))
+        assert app.git.probes.len() == 1 && app.views.source_control.loading
+        app.views.source_control.loading = false
+        app.views.source_control.found = .Some(Discovery {
+            systems: [FoundTool { label: "Git", hint: "h", available: true, version: "git version 2" }, FoundTool { label: "Jujutsu", hint: "h", implemented: false }],
+            hosts: [FoundTool { label: "GitHub", hint: "h", available: true, auth: .Some(HostAuth { sign_in: .Yes, account: "me", host: "github.com" }) }],
+        })
+        let full = render(mut app, 120, 60)
+        for text in ["1/2 available", "Git · git version 2", "Coming Soon", "me on github.com"] { assert full.contains(text) }
+
+        app.click_settings_view(.Select(.FetchInterval))
+        assert render(mut app, 120, 60).contains("Manual only")
+        app.choose_setting(0)
+        assert app.prefs.automaticGitFetchInterval == 0
+        assert render(mut app, 120, 60).contains("Manual")
+    }
+}
+
+test "a branch changed outside b1code brings the actions back by itself" {
+    provide { std.sys.Host } {
+        let app = app_with_git(topic(false, 1, 0), true)
+        app.workspace.root = app.active_root()
+        app.workspace.list = BranchList { is_repo: true, head: .Some("main") }
+        app.ask_for_branches()
+        app.ask_for_git()
+        app.workspace.jobs = []
+        app.apply_git_report(.Status { id: app.git.id, folder: app.active_root(), state: app.git.state.clone(), last: true })
+        assert app.git_status().is_none()
+        app.ask_for_branches()
+        assert app.workspace.jobs.len() == 1
+        app.workspace.list.head = .Some("topic")
+        assert app.git_items().len() == 3
+        // Once they agree, nothing more is asked.
+        let round = app.workspace.round
+        app.apply_git_report(.Status { id: app.git.id, folder: app.active_root(), state: app.git.state.clone(), last: true })
+        assert app.workspace.round == round
+    }
+}

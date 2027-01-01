@@ -213,6 +213,7 @@ fn AppState.stop_clone(mut app: AppState) -> bool {
 /// Handle `/clone [url] [folder]` and `/project add [path]` or `/project cwd`.
 fn AppState.apply_project_command(mut app: AppState, text: str) -> bool {
     if text == "/clone" || text.starts_with("/clone ") {
+        if app.clone_lookup_command(text[6..text.len()]) { return true }
         let (url, folder) = split_clone_args(text[6..text.len()])
         app.open_project_entry(.CloneUrl, url)
         if app.project_entry.step == .Cloning || url.is_empty() { return true }

@@ -1,0 +1,240 @@
+// The header's git button and its menu, `/publish`, and what is known about the active folder's repository.
+// Ported from t1code `apps/tui/src/ui.tsx`. Git runs on a worker (git_actions.blood).
+//
+// As in t1code's TUI, choosing an item starts it: there is no question before a commit, push or PR.
+namespace app
+
+const GIT_BUSY_GLYPH: str = "\u{f199f}"
+const PUBLISH_HINT: str = "Enter owner/repo, then optionally provider=gitlab, public, https, or remote=<name>"
+/// How old the last fetch must be before a changed thread fetches again.
+const FETCH_FRESH_MS: u64 = 15_000
+
+pub struct GitMenu {
+    index: u64 = 0,
+    state: GitState = GitState {},
+    /// The folder that `state` is about.
+    folder: str = "",
+    /// What an action is at; empty while none runs.
+    busy: str = "",
+    /// What `state` was asked for, and the number of that question.
+    asked: str = "",
+    id: u64 = 0,
+    /// The last question has no answer yet.
+    waiting: bool = false,
+    /// Raised to ask again.
+    round: u64 = 0,
+    fetched_at: u64 = 0,
+    jobs: Vec<GitJob> = [],
+    probes: Vec<u64> = [],
+}
+
+/// The status that the menu goes by: none while git's two answers do not fit together.
+fn AppState.git_status(app: AppState) -> Option<GitStatus> {
+    let .Some(status) = app.git.state.status else { return .None }
+    if app.workspace.list.head is .Some(head) && status.branch is .Some(branch) {
+        if same_folder(app.workspace.root, app.git.folder) && head != branch { return .None }
+    }
+    .Some(status.clone())
+}
+
+/// Whether the active folder is a repository on this computer.
+fn AppState.has_git(app: AppState) -> bool {
+    !app.remote.is_on() && app.git.state.is_repo && app.workspace_project().is_some() && same_folder(app.git.folder, app.active_root())
+}
+
+fn AppState.git_items(app: AppState) -> Vec<GitMenuItem> {
+    if !app.has_git() { return [] }
+    git_menu_items(app.git_status(), app.git.state.has_origin, !app.git.busy.is_empty())
+}
+
+fn AppState.git_button(app: AppState) -> Span {
+    let p = app.palette
+    let changed = if app.git_status() is .Some(s) { s.changed } else { false }
+    let busy = !app.git.busy.is_empty()
+    Span {
+        text: "  ${if busy { GIT_BUSY_GLYPH } else { GIT_GLYPH }} ",
+        fg: if !app.has_git() { p.subtle } else if busy || app.overlay == .GitMenu { p.text } else if changed { p.success } else { p.muted },
+        hit: .GitButton,
+    }
+}
+
+fn AppState.toggle_git_menu(mut app: AppState) {
+    if app.overlay == .GitMenu {
+        app.overlay = .None
+        return
+    }
+    if !app.has_git() {
+        app.status = .Some(if app.remote.is_on() { "Git actions work on this computer's projects: /disconnect first" } else { "Open a Git project first." })
+        return
+    }
+    app.git.index = 0
+    app.git.round += 1
+    app.overlay = .GitMenu
+}
+
+fn handle_git_menu(mut app: AppState, key: Key) {
+    match key.code {
+        .Up => { app.git.index = sub_sat(app.git.index, 1) }
+        .Down => { app.git.index = std.num.min(app.git.index + 1, sub_sat(app.git_items().len(), 1)) }
+        .Enter => app.choose_git_item(app.git.index)
+        .Esc => { app.overlay = .None }
+        _ => ()
+    }
+}
+
+fn AppState.choose_git_item(mut app: AppState, index: u64) {
+    let items = app.git_items()
+    if index >= items.len() || !items[index].enabled { return }
+    app.overlay = .None
+    let folder = app.git.folder.clone()
+    match items[index].kind {
+        .Publish => app.prefill_publish()
+        .Pull => app.start_git(.Pull { folder }, "Pulling...")
+        .ViewPr => if app.git_status() is .Some(s) && s.open_pr() is .Some(pr) { app.git.jobs.push(.OpenUrl { folder, url: pr.url.clone() }) }
+        .Run(action) => app.start_git(.Act { folder, action, text: app.registry.setup("codex", ""), model: app.text_model() }, "Starting git action...")
+    }
+}
+
+fn AppState.start_git(mut app: AppState, move job: GitJob, label: str) {
+    app.git.busy = label.clone()
+    app.git.jobs.push(job)
+}
+
+/// Put `/publish` in the composer, with the account if it is known. What was typed there is kept.
+fn AppState.prefill_publish(mut app: AppState) {
+    let account = ""
+    if app.views.source_control.found is .Some(found) {
+        for tool in found.hosts { if tool.label == host_label(.GitHub) && tool.auth is .Some(auth) { account = auth.account.clone() } }
+    }
+    app.show_thread_view()
+    app.focus = .Composer
+    if !app.composer.trim().is_empty() && !app.composer.starts_with("/publish") {
+        app.status = .Some("Send or clear the prompt, then type /publish owner/repo")
+        return
+    }
+    app.composer = ""
+    app.insert_text("/publish ${if account.is_empty() { "" } else { "$account/" }}")
+    app.status = .Some(PUBLISH_HINT)
+}
+
+/// `/publish owner/repo [...]`.
+fn AppState.publish_command(mut app: AppState, args: str) {
+    if !app.has_git() {
+        app.status = .Some("Open a Git project before publishing.")
+        return
+    }
+    if !app.git.busy.is_empty() {
+        app.status = .Some("Wait for the current Git action to finish.")
+        return
+    }
+    let .Some(request) = parse_publish(args) else { return app.prefill_publish() }
+    app.start_git(.Publish { folder: app.git.folder.clone(), request }, "Publishing repository...")
+}
+
+/// `/clone owner/repo` with a provider or protocol. Returns false for a clone that needs no host's CLI.
+fn AppState.clone_lookup_command(mut app: AppState, args: str) -> bool {
+    let .Some(request) = parse_clone_lookup(args) else { return false }
+    if app.remote.is_on() { return false }
+    if !app.git.busy.is_empty() {
+        app.status = .Some("Wait for the current Git action to finish.")
+        return true
+    }
+    app.status = .Some("Looking up ${request.repository}...")
+    app.start_git(.FindClone { folder: app.active_root(), request }, "Cloning repository...")
+    true
+}
+
+// --- The worker ---
+
+fn AppState.apply_git_report(mut app: AppState, report: GitReport) {
+    match report {
+        .Status { id, folder, state, last } => {
+            if id != app.git.id { return }
+            if last { app.git.waiting = false }
+            app.git.state = state.clone()
+            app.git.folder = folder.clone()
+            // The branch was changed outside b1code: read the branch list again, or the menu stays empty.
+            if last && state.status.is_some() && app.git_status().is_none() { app.refresh_branches() }
+        }
+        .Progress(text) => { app.git.busy = text.clone() }
+        .Done(text) => {
+            app.git.busy = ""
+            app.git.round += 1
+            app.refresh_branches()
+            app.status = .Some(text.clone())
+        }
+        .CloneFound { url, folder } => {
+            app.git.busy = ""
+            app.status = .None
+            let _ = app.apply_project_command("/clone $url $folder".trim())
+        }
+        .Said(text) => { app.status = .Some(text.clone()) }
+    }
+}
+
+/// Ask for the status when the folder, its threads or its branches changed, and when a fetch is due.
+fn AppState.ask_for_git(mut app: AppState) needs { std.sys.Clock } {
+    if app.remote.is_on() || app.workspace_project().is_none() || !app.git.busy.is_empty() || app.git.waiting { return }
+    let root = app.active_root()
+    let running = if app.active_thread() is .Some(thread) { thread.is_running() } else { false }
+    let now = now_ms()
+    let every = app.prefs.automaticGitFetchInterval
+    let since = sub_sat(now, app.git.fetched_at)
+    let due = every > 0 && since >= every
+    let wanted = "$root|$running|${app.terminal.is_busy()}|${app.git.round}|${app.workspace.round}"
+    if wanted == app.git.asked && !due { return }
+    let fetch = every > 0 && (due || since >= FETCH_FRESH_MS || !same_folder(root, app.git.folder))
+    let early = !same_folder(root, app.git.folder)
+    if fetch { app.git.fetched_at = now }
+    app.git.asked = wanted
+    app.git.id += 1
+    app.git.waiting = true
+    app.git.jobs.push(.Status { id: app.git.id, folder: root, fetch, early })
+}
+
+/// Take in the reports and hand out the jobs. Called for every frame.
+fn AppState.sync_git(
+    mut app: AppState, jobs: std.sync.Channel<GitJob>, reports: std.sync.Channel<GitReport>,
+    probes: std.sync.Channel<u64>, found: std.sync.Channel<Discovery>,
+) needs { std.sys.Clock } {
+    while reports.try_recv() is .Ok(report) { app.apply_git_report(report) }
+    while found.try_recv() is .Ok(discovery) {
+        app.views.source_control.found = .Some(discovery.clone())
+        app.views.source_control.loading = false
+    }
+    app.ask_for_git()
+    // The channels are unbounded and close only after the loop ends.
+    for job in move std.mem.take(mut app.git.jobs) { let _ = jobs.try_send(job) }
+    for probe in std.mem.take(mut app.git.probes) { let _ = probes.try_send(probe) }
+}
+
+// --- Drawing ---
+
+fn draw_git_menu(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) {
+    let p = app.palette
+    let items = app.git_items()
+    app.git.index = std.num.min(app.git.index, sub_sat(items.len(), 1))
+    let width: u64 = 24
+    for item in items { width = std.num.max(width, cells(item.label) + 8) }
+    let inner = sub_sat(width, 2)
+    let error = plain(app.git.state.error)
+    let lines: Vec<Line> = [line_of(span("Git actions", p.subtle)), blank_line()]
+    for i in 0..items.len() {
+        let on = i == app.git.index && items[i].enabled
+        let row = choice_row(items[i].icon, items[i].label, "", on, p, if items[i].enabled { .MenuItem(i) } else { .Popup })
+        if !items[i].enabled { for j in 0..row.spans.len() { row.spans[j].fg = p.subtle } }
+        lines.push(fit_line(row, inner, if on { p.control_active } else { p.popup }))
+    }
+    if items.is_empty() { lines.push(line_of(span("No git actions available.", p.muted))) }
+    lines.push(blank_line())
+    let status = app.git_status()
+    let note = if !app.git.busy.is_empty() { plain(app.git.busy) } else if !error.is_empty() { error.clone() } else {
+        match quick_action(status, false) {
+            .Hint(hint) => hint.clone()
+            _ => if status is .Some(s) && s.branch is .Some(branch) { "On ${plain(branch)}" } else { "Ready" }
+        }
+    }
+    for row in wrap_cells(note, inner) { lines.push(line_of(span(row, if error.is_empty() { p.subtle } else { p.warning }))) }
+    let (x, y) = app.hits.cell(.GitButton) ?? (sub_sat(v.width().to_u64(), width + 2), 1)
+    show_panel(mut app, mut v, "git-menu", panel(lines, width, p), x, y + 1)
+}

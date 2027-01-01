@@ -42,7 +42,7 @@ fn header_lines(app: AppState, width: u64, height: u64) -> Vec<Line> {
     }
     let has_plan = if app.active_thread() is .Some(thread) { thread.latest_plan().is_some() || thread.active_tasks().is_some() } else { false }
     framed_header(left, [
-        Span { text: "  $GIT_GLYPH ", fg: palette.muted, hit: .ViewLink(.SourceControl) },
+        app.git_button(),
         Span { text: " $DIFF_GLYPH  ", fg: palette.muted, hit: .Diff(.Toggle) },
         Span { text: " $PLAN_GLYPH  ", fg: if has_plan { palette.info } else { palette.muted }, hit: .PlanPanel },
         Span { text: " $TERMINAL_GLYPH  ", fg: if app.terminal_open { palette.text } else { palette.muted }, hit: .TerminalToggle },

@@ -4,6 +4,9 @@ namespace app
 pub struct SourceControlView {
     /// The first body row shown.
     pub scroll: u64 = 0,
+    /// `.None` until the first refresh.
+    found: Option<Discovery> = .None,
+    loading: bool = false,
 }
 
 /// What a cell of this view stands for; draw it as `hit: .View(.SourceControl(..))`.

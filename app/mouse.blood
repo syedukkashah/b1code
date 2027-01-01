@@ -34,7 +34,7 @@ pub enum Hit {
     /// A sidebar footer entry, and a cell of the open view (main_view.blood).
     ViewLink(MainView), View(ViewHit),
     /// The sidebar's controls, "+" of a project, and "Show more" (sidebar_view.blood).
-    SidebarControl(SidebarControl), NewThreadIn(str), ShowMore(str), TerminalToggle,
+    SidebarControl(SidebarControl), NewThreadIn(str), ShowMore(str), TerminalToggle, GitButton,
 }
 
 struct HitArea { x: u64, y: u64, width: u64, height: u64, hit: Hit }
@@ -227,6 +227,7 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         .NewThreadIn(id) => app.run_sidebar_action(.Project(id.clone()), .NewThread)
         .ShowMore(id) => app.toggle_all_threads(id)
         .TerminalToggle => app.run_command("terminal.toggle")
+        .GitButton => app.toggle_git_menu()
         .Composer => { app.focus = .Composer }
         .Terminal => { app.focus = .Terminal }
         .TerminalPart(part) => app.click_terminal(part)
@@ -308,6 +309,8 @@ fn click_overlay(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         if hit is .EffortRow(i) { app.choose_effort(i) } else { app.overlay = .None }
     } else if app.overlay == .SettingsSelect {
         if hit is .MenuItem(i) { app.choose_setting(i) } else { app.overlay = .None }
+    } else if app.overlay == .GitMenu {
+        if hit is .MenuItem(i) { app.choose_git_item(i) } else { app.overlay = .None }
     }
 }
 

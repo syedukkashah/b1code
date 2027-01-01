@@ -27,6 +27,7 @@ fn AppState.run_slash_command(mut app: AppState, text: str) -> bool needs { std.
             _ => { app.status = .Some("Use /interaction chat or /interaction plan") }
         }
         "diff" => app.open_diff()
+        "publish" => app.publish_command(args)
         "project" => { app.status = .Some("Use /project add <path> or /project cwd") }
         _ => return false
     }

@@ -16,7 +16,7 @@ pub enum FocusArea { Projects, Threads, Composer, Timeline, Diff, Terminal, View
 
 /// The active modal overlay, if any.
 @derive(Copy, Eq, Show)
-pub enum Overlay { None, CommandPalette, ModelPicker, ProjectEntry, Workspace, Effort, SettingsSelect }
+pub enum Overlay { None, CommandPalette, ModelPicker, ProjectEntry, Workspace, Effort, SettingsSelect, GitMenu }
 
 /// A command-palette action. `keywords` are found by a search but not shown.
 @derive(Eq, Show)
@@ -31,6 +31,7 @@ fn palette_actions() -> Vec<PaletteAction> {
         PaletteAction { label: "Toggle diff view", command: "diff.toggle" },
         PaletteAction { label: "Toggle plan panel", command: "plan.toggle", keywords: "tasks steps" },
         PaletteAction { label: "Switch runtime mode (full-access / approval-required)", command: "runtime.toggle" },
+        PaletteAction { label: "Git actions (commit, push, pull request)", command: "git.menu" },
         PaletteAction { label: "Next thread", command: "thread.next" },
         PaletteAction { label: "Previous thread", command: "thread.previous" },
         PaletteAction { label: "Thread menu (rename, copy, archive, delete)", command: "thread.menu" },
@@ -151,6 +152,8 @@ pub struct AppState {
     pub plan_panel: PlanPanel = PlanPanel {},
     /// Branches and worktrees (workspace.blood).
     pub workspace: WorkspaceState = WorkspaceState {},
+    /// The git menu and the repository's status (git_menu.blood).
+    pub git: GitMenu = GitMenu {},
     /// The General settings and where they are saved (preferences.blood).
     pub prefs: Preferences = Preferences {},
     prefs_store: Option<PreferencesStore> = .None,
@@ -511,6 +514,7 @@ pub fn AppState.run_command(mut app: AppState, command: str) needs { std.sys.Clo
         "project.menu" => app.open_current_menu(true)
         "archived.show" => app.open_main_view(.Archive)
         "diff.toggle" => app.toggle_diff()
+        "git.menu" => app.toggle_git_menu()
         "plan.toggle" => app.toggle_plan_panel()
         "editor.openFavorite" => app.open_workspace_in_editor()
         "settings.open" => app.open_main_view(.Providers)
