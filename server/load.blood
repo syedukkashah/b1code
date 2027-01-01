@@ -1,0 +1,132 @@
+// The projection, read back from its tables when the server starts.
+// Ported from t1code `apps/server/src/orchestration/Layers/ProjectionSnapshotQuery.ts`.
+namespace server
+
+/// The projection with every stored event applied.
+pub fn Db.load_projection(mut db: Db) -> contract.Projection needs { Sqlite } fails { DbError } {
+    let last = db.last_sequence()?
+    let states = db.statement("SELECT COUNT(*), COALESCE(MIN(last_applied_sequence), 0), COALESCE(MAX(last_applied_sequence), 0), COALESCE(MAX(updated_at), '') FROM projection_state")?
+    let (rows, low, high, at) = if db.next(states)? { (states.get_int(0), states.get_int(1), states.get_int(2), states.get(3)) } else { (0u64, 0u64, 0u64, "") }
+    Sqlite.reset(states.handle)
+    if last == 0 { return contract.Projection.new() }
+    // All projectors move together here. Anything else is half done, so the events decide.
+    if rows != PROJECTORS.len() || low != last || high != last { return db.rebuild_projection()? }
+    let p = contract.Projection.new()
+    p.model.updated_at = at
+    p.model.snapshot_sequence = last
+    try { db.load_rows(mut p)? } catch {
+        std.json.Bad { .. } => return db.rebuild_projection()?
+        DbError { message } => fail DbError { message }
+    }
+    p
+}
+
+/// Apply every event again and replace the projection tables.
+pub fn Db.rebuild_projection(mut db: Db) -> contract.Projection needs { Sqlite } fails { DbError } {
+    let p = contract.Projection.new()
+    let dirty: Vec<Dirty> = []
+    db.exec("BEGIN IMMEDIATE")?
+    try {
+        db.exec("DELETE FROM projection_projects; DELETE FROM projection_threads; DELETE FROM projection_thread_messages; DELETE FROM projection_thread_activities; DELETE FROM projection_thread_sessions; DELETE FROM projection_thread_proposed_plans; DELETE FROM projection_turns; DELETE FROM projection_pending_approvals")?
+        let at = p.model.updated_at.clone()
+        loop {
+            let events = db.events_after(p.model.snapshot_sequence, 1000)?
+            if events.is_empty() { break }
+            for event in events {
+                p.apply(event)
+                mark_event(mut dirty, event)
+                db.save_approval(event)?
+                at = event.occurred_at.clone()
+            }
+        }
+        db.save_rows(p, dirty)?
+        p.model.snapshot_sequence = db.last_sequence()?
+        db.save_progress(p.model.snapshot_sequence, at)?
+        db.exec("COMMIT")?
+    } catch { e => {
+        db.exec("ROLLBACK") catch { _ => () }
+        fail e
+    } }
+    p
+}
+
+fn Db.load_rows(mut db: Db, mut p: contract.Projection) needs { Sqlite } fails { DbError, std.json.Bad } {
+    let s = db.statement("SELECT project_id, title, workspace_root, default_model, scripts_json, created_at, updated_at, deleted_at FROM projection_projects ORDER BY created_at ASC, project_id ASC")?
+    while db.next(s)? {
+        p.model.projects.push(contract.Project {
+            id: s.get(0), title: s.get(1), workspace_root: s.get(2), default_model: s.get_optional(3),
+            scripts: std.json.decode(s.get(4))?, created_at: s.get(5), updated_at: s.get(6), deleted_at: s.get_optional(7),
+        })
+    }
+    let places: Map<str, u64> = Map.new()
+    let s = db.statement("SELECT thread_id, project_id, title, model, runtime_mode, interaction_mode, branch, worktree_path, latest_turn_id, created_at, updated_at, archived_at, deleted_at FROM projection_threads ORDER BY created_at ASC, thread_id ASC")?
+    while db.next(s)? {
+        places.insert(s.get(0), p.model.threads.len())
+        p.turns.push(contract.ThreadTurns { latest_turn_id: s.get_optional(8) })
+        p.model.threads.push(contract.Thread {
+            id: s.get(0), project_id: s.get(1), title: s.get(2), model: s.get(3), runtime_mode: contract.from_wire_name(s.get(4))?,
+            interaction_mode: contract.from_wire_name(s.get(5))?, branch: s.get_optional(6), worktree_path: s.get_optional(7),
+            latest_turn: .None, created_at: s.get(9), updated_at: s.get(10), archived_at: s.get_optional(11), deleted_at: s.get_optional(12),
+            messages: [], activities: [], checkpoints: [], session: .None,
+        })
+    }
+    let s = db.statement("SELECT message_id, thread_id, turn_id, role, text, attachments_json, is_streaming, created_at, updated_at FROM projection_thread_messages ORDER BY thread_id ASC, created_at ASC, message_id ASC")?
+    while db.next(s)? {
+        let .Some(i) = places.lookup(s.get(1)) else { continue }
+        p.model.threads[i].messages.push(contract.Message {
+            id: s.get(0), role: contract.from_wire_name(s.get(3))?, text: s.get(4),
+            attachments: if s.get_optional(5) is .Some(json) { Option<Vec<contract.Attachment>>.Some(std.json.decode(json)?) } else { .None },
+            turn_id: s.get_optional(2), streaming: s.get_int(6) == 1, created_at: s.get(7), updated_at: s.get(8),
+        })
+    }
+    let s = db.statement("SELECT plan_id, thread_id, turn_id, plan_markdown, implemented_at, implementation_thread_id, created_at, updated_at FROM projection_thread_proposed_plans ORDER BY thread_id ASC, created_at ASC, plan_id ASC")?
+    while db.next(s)? {
+        let .Some(i) = places.lookup(s.get(1)) else { continue }
+        p.model.threads[i].proposed_plans.push(contract.ProposedPlan {
+            id: s.get(0), turn_id: s.get_optional(2), plan_markdown: s.get(3), implemented_at: s.get_optional(4),
+            implementation_thread_id: s.get_optional(5), created_at: s.get(6), updated_at: s.get(7),
+        })
+    }
+    let s = db.statement("SELECT activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at FROM projection_thread_activities ORDER BY thread_id ASC, CASE WHEN sequence IS NULL THEN 0 ELSE 1 END ASC, sequence ASC, created_at ASC, activity_id ASC")?
+    while db.next(s)? {
+        let .Some(i) = places.lookup(s.get(1)) else { continue }
+        p.model.threads[i].activities.push(contract.Activity {
+            id: s.get(0), turn_id: s.get_optional(2), tone: s.get(3), kind: s.get(4), summary: s.get(5), payload: s.get(6),
+            sequence: s.get_optional_int(7), created_at: s.get(8),
+        })
+    }
+    let s = db.statement("SELECT thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, updated_at FROM projection_thread_sessions")?
+    while db.next(s)? {
+        let .Some(i) = places.lookup(s.get(0)) else { continue }
+        p.model.threads[i].session = .Some(contract.Session {
+            thread_id: s.get(0), status: contract.from_wire_name(s.get(1))?, provider_name: s.get_optional(2),
+            provider_instance_id: s.get_optional(3), runtime_mode: contract.from_wire_name(s.get(4))?, active_turn_id: s.get_optional(5),
+            last_error: s.get_optional(6), updated_at: s.get(7),
+        })
+    }
+    db.load_turns(mut p, places)?
+}
+
+fn Db.load_turns(mut db: Db, mut p: contract.Projection, places: Map<str, u64>) needs { Sqlite } fails { DbError, std.json.Bad } {
+    let s = db.statement("SELECT thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, source_proposed_plan_id, assistant_message_id, state, requested_at, started_at, completed_at, checkpoint_turn_count, checkpoint_ref, checkpoint_status, checkpoint_files_json FROM projection_turns ORDER BY row_id ASC")?
+    while db.next(s)? {
+        let .Some(i) = places.lookup(s.get(0)) else { continue }
+        let plan: Option<contract.PlanReference> = if s.get_optional(3) is .Some(thread_id) && s.get_optional(4) is .Some(plan_id) {
+            .Some(contract.PlanReference { thread_id, plan_id })
+        } else { .None }
+        let .Some(turn_id) = s.get_optional(1) else {
+            if s.get_optional(2) is .Some(message_id) { p.turns[i].pending = .Some(contract.PendingTurn { message_id, plan, requested_at: s.get(7) }) }
+            continue
+        }
+        p.turns[i].turns.push(contract.Turn {
+            turn_id, pending_message_id: s.get_optional(2), plan, assistant_message_id: s.get_optional(5),
+            state: contract.from_wire_name(s.get(6))?, requested_at: s.get(7), started_at: s.get_optional(8), completed_at: s.get_optional(9),
+            checkpoint: if s.get_optional_int(10) is .Some(count) {
+                Option<contract.TurnCheckpoint>.Some(contract.TurnCheckpoint {
+                    count, ref: s.get(11), status: contract.from_wire_name(s.get(12))?, files: std.json.decode(s.get(13))?,
+                })
+            } else { .None },
+        })
+    }
+    for i in 0..p.turns.len() { p.refresh_turns(i) }
+}

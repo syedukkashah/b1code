@@ -1,0 +1,121 @@
+// The orchestration engine: decides commands, stores their events and keeps the projection.
+// Ported from t1code `apps/server/src/orchestration/Layers/OrchestrationEngine.ts`.
+//
+// Commands that arrive together share one transaction. Nobody hears of an event or an answer before
+// `commit`, so what clients saw is stored.
+namespace server
+
+pub struct Engine {
+    pub db: Db,
+    pub projection: contract.Projection,
+    priv dirty: Vec<Dirty> = [],
+    priv stored: Vec<StoredEvent> = [],
+    priv open: bool = false,
+    priv last_at: str = "",
+}
+
+/// A committed event and its JSON, the same text for every client.
+pub struct StoredEvent { pub event: contract.Event, pub json: str }
+
+@derive(Eq)
+pub enum DispatchError { Refused { error: contract.InvariantError }, Rejected { command_id: str, detail: str }, Storage { message: str } }
+
+impl std.Show for DispatchError {
+    fn show(x: DispatchError, mut s: str) {
+        match x {
+            .Refused { error } => s.push("$error")
+            .Rejected { command_id, detail } => s.push("Command previously rejected ($command_id): $detail")
+            .Storage { message } => s.push("The database failed: $message")
+        }
+    }
+}
+
+/// The time as JavaScript writes it, always with milliseconds, so that times compare as text.
+pub fn now_iso() -> str needs { std.sys.Clock } { iso(std.sys.Clock.wall().ns / 1_000_000) }
+
+pub fn iso(ms: i64) -> str {
+    let seconds = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
+    let rest = "${ms % 1000}"
+    "${seconds[0..19]}.${"000"[rest.len()..3]}${rest}Z"
+}
+
+pub fn new_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let id = std.Uuid.v4() catch { _ => return "${std.sys.Clock.wall().ns}" }
+    "$id"
+}
+
+pub fn Engine.open(path: str) -> Engine needs { Sqlite, std.sys.Clock } fails { DbError } {
+    let db = Db.open(path)?
+    db.migrate()?
+    let projection = db.load_projection()?
+    Engine { db, projection }
+}
+
+/// Run a command as part of the open batch. Answers the sequence of its last event.
+pub fn Engine.dispatch(mut e: Engine, command: contract.Command) -> u64 needs { Sqlite, std.sys.Clock, std.sys.Random } fails { DispatchError } {
+    try { e.run(command)? } catch {
+        DbError { message } => {
+            e.abandon()
+            fail DispatchError.Storage { message: message.clone() }
+        }
+        DispatchError.Refused { error } => fail DispatchError.Refused { error: error.clone() }
+        DispatchError.Rejected { command_id, detail } => fail DispatchError.Rejected { command_id: command_id.clone(), detail: detail.clone() }
+        DispatchError.Storage { message } => fail DispatchError.Storage { message: message.clone() }
+    }
+}
+
+fn Engine.run(mut e: Engine, command: contract.Command) -> u64 needs { Sqlite, std.sys.Clock, std.sys.Random } fails { DispatchError, DbError } {
+    if !e.open {
+        e.db.exec("BEGIN IMMEDIATE")?
+        e.open = true
+    }
+    if e.db.receipt(command.command_id)? is .Some(receipt) {
+        if receipt.accepted { return receipt.sequence }
+        fail DispatchError.Rejected { command_id: command.command_id.clone(), detail: receipt.error.clone() }
+    }
+    let input = contract.DecideInput { now: now_iso(), first_id: new_id(), second_id: new_id() }
+    let events = contract.decide(command, e.projection.model, input) catch { error => {
+        e.db.save_receipt(command, input.now, e.projection.model.snapshot_sequence, .Some("$error"))?
+        fail DispatchError.Refused { error }
+    } }
+    let last: u64 = 0
+    for event in events {
+        let payload = event.payload.encode()
+        let stored = event.clone()
+        stored.sequence = e.db.append_event(event, payload)?
+        last = stored.sequence
+        e.projection.apply(stored)
+        e.db.save_approval(stored)?
+        mark_event(mut e.dirty, stored)
+        e.last_at = stored.occurred_at.clone()
+        let json = stored.encode_with(payload)
+        e.stored.push(StoredEvent { event: stored, json })
+    }
+    e.db.save_receipt(command, e.last_at, last, .None)?
+    last
+}
+
+/// End the batch. Answers its events, which clients may now hear of.
+pub fn Engine.commit(mut e: Engine) -> Vec<StoredEvent> needs { Sqlite, std.sys.Clock } fails { DbError } {
+    if !e.open { return [] }
+    try {
+        e.db.save_rows(e.projection, e.dirty)?
+        if !e.stored.is_empty() { e.db.save_progress(e.projection.model.snapshot_sequence, e.last_at)? }
+        e.db.exec("COMMIT")?
+    } catch { error => {
+        e.abandon()
+        fail error
+    } }
+    e.open = false
+    e.dirty.clear()
+    std.mem.replace(mut e.stored, [])
+}
+
+/// Drop the batch and go back to what is stored.
+fn Engine.abandon(mut e: Engine) needs { Sqlite, std.sys.Clock } {
+    if e.open { e.db.exec("ROLLBACK") catch { _ => () } }
+    e.open = false
+    e.dirty.clear()
+    e.stored.clear()
+    e.projection = e.db.load_projection() catch { _ => return }
+}

@@ -1,0 +1,84 @@
+namespace server
+
+const T0: str = "2026-01-01T00:00:00.000Z"
+
+fn send(mut e: Engine, id: str, json: str) -> str needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    let action: contract.Action = std.json.decode(json) catch { error => return "$error" }
+    let sequence = e.dispatch(contract.Command { command_id: id.clone(), action }) catch { error => return "$error" }
+    "$sequence"
+}
+
+const PROJECT: str = "{\"type\":\"project.create\",\"projectId\":\"p1\",\"title\":\"Demo\",\"workspaceRoot\":\"/repo\",\"createdAt\":\"2026-01-01T00:00:00.000Z\"}"
+const THREAD: str = "{\"type\":\"thread.create\",\"threadId\":\"t1\",\"projectId\":\"p1\",\"title\":\"New\",\"model\":\"gpt\",\"runtimeMode\":\"full-access\",\"branch\":null,\"worktreePath\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\"}"
+
+/// A turn with a streamed reply, an approval and a checkpoint.
+fn conversation(mut e: Engine) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    let n: u64 = 0
+    for json in [
+        PROJECT, THREAD,
+        "{\"type\":\"thread.turn.start\",\"threadId\":\"t1\",\"message\":{\"messageId\":\"u1\",\"text\":\"hi\",\"attachments\":[{\"type\":\"image\",\"id\":\"i\",\"name\":\"n\",\"mimeType\":\"image/png\",\"sizeBytes\":3}]},\"createdAt\":\"$T0\"}",
+        "{\"type\":\"thread.session.set\",\"threadId\":\"t1\",\"createdAt\":\"$T0\",\"session\":{\"threadId\":\"t1\",\"status\":\"running\",\"providerName\":\"codex\",\"runtimeMode\":\"full-access\",\"activeTurnId\":\"turn1\",\"lastError\":null,\"updatedAt\":\"$T0\"}}",
+        "{\"type\":\"thread.message.assistant.delta\",\"threadId\":\"t1\",\"messageId\":\"a1\",\"delta\":\"he\",\"turnId\":\"turn1\",\"createdAt\":\"$T0\"}",
+        "{\"type\":\"thread.message.assistant.delta\",\"threadId\":\"t1\",\"messageId\":\"a1\",\"delta\":\"llo\",\"turnId\":\"turn1\",\"createdAt\":\"$T0\"}",
+        "{\"type\":\"thread.activity.append\",\"threadId\":\"t1\",\"createdAt\":\"$T0\",\"activity\":{\"id\":\"x1\",\"tone\":\"approval\",\"kind\":\"approval.requested\",\"summary\":\"s\",\"payload\":{\"requestId\":\"r1\"},\"turnId\":\"turn1\",\"sequence\":1,\"createdAt\":\"$T0\"}}",
+        "{\"type\":\"thread.approval.respond\",\"threadId\":\"t1\",\"requestId\":\"r1\",\"decision\":\"accept\",\"createdAt\":\"$T0\"}",
+        "{\"type\":\"thread.proposed-plan.upsert\",\"threadId\":\"t1\",\"proposedPlan\":{\"id\":\"plan1\",\"turnId\":\"turn1\",\"planMarkdown\":\"# P\",\"createdAt\":\"$T0\",\"updatedAt\":\"$T0\"},\"createdAt\":\"$T0\"}",
+        "{\"type\":\"thread.turn.diff.complete\",\"threadId\":\"t1\",\"turnId\":\"turn1\",\"completedAt\":\"$T0\",\"checkpointRef\":\"r\",\"status\":\"ready\",\"files\":[{\"path\":\"a\",\"kind\":\"modified\",\"additions\":1,\"deletions\":2}],\"assistantMessageId\":\"a1\",\"checkpointTurnCount\":1,\"createdAt\":\"$T0\"}",
+    ] {
+        n += 1
+        let answer = send(mut e, "c$n", json)
+        assert !answer.contains("rror") && !answer.contains("fail")
+    }
+}
+
+test "what is stored is what was projected, from the tables and from the events" {
+    provide { Sqlite, std.sys.Host } {
+        let e = Engine.open(":memory:")?
+        conversation(mut e)
+        let events = e.commit()?
+        assert events.len() == 11
+        assert events[10].event.sequence == 11
+        let loaded = e.db.load_projection()?
+        assert loaded == e.projection
+        let rebuilt = e.db.rebuild_projection()?
+        assert rebuilt.model.threads == e.projection.model.threads
+        assert rebuilt.turns == e.projection.turns
+        let approval = e.db.statement("SELECT status, decision, turn_id FROM projection_pending_approvals")?
+        assert e.db.next(approval)?
+        assert approval.get(0) == "resolved" && approval.get(1) == "accept" && approval.get(2) == "turn1"
+        assert e.db.events_after(9, 100)?.len() == 2
+        e.db.close()
+    }
+}
+
+test "a revert removes the rows of later turns" {
+    provide { Sqlite, std.sys.Host } {
+        let e = Engine.open(":memory:")?
+        conversation(mut e)
+        let _ = e.commit()?
+        assert send(mut e, "z", "{\"type\":\"thread.revert.complete\",\"threadId\":\"t1\",\"turnCount\":0,\"createdAt\":\"$T0\"}") == "12"
+        let _ = e.commit()?
+        assert e.projection.model.threads[0].messages.is_empty()
+        assert e.db.load_projection()? == e.projection
+        e.db.close()
+    }
+}
+
+test "a command is run once, and a refused one stays refused" {
+    provide { Sqlite, std.sys.Host } {
+        let e = Engine.open(":memory:")?
+        assert send(mut e, "c1", PROJECT) == "1"
+        assert send(mut e, "c1", PROJECT) == "1"
+        let refused = "Orchestration command invariant failed (project.create): Project 'p1' already exists and cannot be created twice."
+        assert send(mut e, "c2", PROJECT) == refused
+        assert send(mut e, "c2", PROJECT) == "Command previously rejected (c2): $refused"
+        assert e.commit()?.len() == 1
+        assert e.commit()?.is_empty()
+        e.db.close()
+    }
+}
+
+test "times have milliseconds" {
+    assert iso(1_767_225_600_007) == "2026-01-01T00:00:00.007Z"
+    assert iso(1_767_225_600_120) == "2026-01-01T00:00:00.120Z"
+}
