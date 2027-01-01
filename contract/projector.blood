@@ -25,13 +25,19 @@ pub struct Turn {
 pub struct TurnCheckpoint { pub count: u64, pub ref: str, pub status: CheckpointStatus, pub files: Vec<CheckpointFile> }
 
 @derive(Eq, Show)
-pub struct ThreadTurns { pub pending: Option<PendingTurn> = .None, pub turns: Vec<Turn> = [] }
+pub struct ThreadTurns {
+    pub pending: Option<PendingTurn> = .None,
+    pub turns: Vec<Turn> = [],
+    /// `projection_threads.latest_turn_id`; not part of a snapshot.
+    pub latest_turn_id: Option<str> = .None,
+}
 
 /// The read model with the turns behind it; `turns[i]` belongs to `model.threads[i]`.
 @derive(Eq, Show)
 pub struct Projection { pub model: ReadModel, pub turns: Vec<ThreadTurns> = [] }
 
-pub fn Projection.new(now: str) -> Projection { Projection { model: ReadModel { updated_at: now.clone() } } }
+/// Nothing has happened yet; the time is the one t1code gives an empty snapshot.
+pub fn Projection.new() -> Projection { Projection { model: ReadModel { updated_at: "1970-01-01T00:00:00.000Z" } } }
 
 /// Continue from a snapshot, which has each thread's checkpoints and newest turn only.
 pub fn Projection.from_snapshot(move model: ReadModel) -> Projection {
@@ -112,7 +118,7 @@ pub fn ThreadTurns.index(t: ThreadTurns, turn_id: str) -> Option<u64> {
 }
 
 /// Show the thread's turns in its summary: the newest turn and the checkpoints.
-fn Projection.refresh_turns(mut p: Projection, index: u64) {
+pub fn Projection.refresh_turns(mut p: Projection, index: u64) {
     let newest: Option<u64> = .None
     let checkpoints: Vec<Checkpoint> = []
     for i in 0..p.turns[index].turns.len() {
@@ -236,6 +242,7 @@ pub fn Projection.apply(mut p: Projection, event: Event) {
         }
         .ThreadSessionSet(x) => {
             p.model.threads[i].session = .Some(x.session.clone())
+            p.turns[i].latest_turn_id = x.session.active_turn_id.clone()
             p.model.threads[i].updated_at = at.clone()
             if x.session.status == .Running && x.session.active_turn_id is .Some(turn_id) { p.start_turn(i, turn_id, at) }
         }
@@ -254,6 +261,7 @@ pub fn Projection.apply(mut p: Projection, event: Event) {
             p.turns[i].turns[t].state = if x.status == .Error { .Error } else { .Completed }
             p.turns[i].turns[t].completed_at = .Some(x.completed_at.clone())
             p.turns[i].turns[t].checkpoint = .Some(TurnCheckpoint { count: x.checkpoint_turn_count, ref: x.checkpoint_ref.clone(), status: x.status, files: x.files.clone() })
+            p.turns[i].latest_turn_id = .Some(x.turn_id.clone())
             p.refresh_turns(i)
             p.model.threads[i].updated_at = at.clone()
         }

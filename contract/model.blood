@@ -161,10 +161,10 @@ pub fn ReadModel.project_index(m: ReadModel, id: str) -> Option<u64> { m.project
 
 pub fn ReadModel.thread_index(m: ReadModel, id: str) -> Option<u64> { m.threads.find_index { t => t.id == id } }
 
-pub fn RuntimeMode.text(m: RuntimeMode) -> str {
-    match m { .ApprovalRequired => "approval-required", .FullAccess => "full-access" }
+/// A plain enum value as it is on the wire and in the database, such as `full-access`.
+pub fn wire_name<T: std.Json>(value: T) -> str {
+    let json = std.json.encode(value)
+    json[1..json.len() - 1].clone()
 }
 
-pub fn InteractionMode.text(m: InteractionMode) -> str {
-    match m { .Default => "default", .Plan => "plan" }
-}
+pub fn from_wire_name<T: std.Json>(name: str) -> T fails { std.json.Bad } { std.json.decode("\"$name\"")? }

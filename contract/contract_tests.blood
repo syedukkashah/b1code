@@ -22,7 +22,7 @@ fn run(mut p: Projection, json: str, now: str) -> str fails { std.json.Bad } {
 }
 
 fn seeded() -> Projection fails { std.json.Bad } {
-    let p = Projection.new(T0)
+    let p = Projection.new()
     assert run(mut p, "{\"type\":\"project.create\",\"commandId\":\"c\",\"projectId\":\"p1\",\"title\":\"Demo\",\"workspaceRoot\":\"/repo\",\"createdAt\":\"$T0\"}", T0)? == "ok"
     assert run(mut p, "{\"type\":\"thread.create\",\"threadId\":\"t1\",\"projectId\":\"p1\",\"title\":\"New\",\"model\":\"gpt\",\"runtimeMode\":\"full-access\",\"branch\":null,\"worktreePath\":null,\"createdAt\":\"$T0\"}", T0)? == "ok"
     p

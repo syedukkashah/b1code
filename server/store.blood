@@ -1,0 +1,188 @@
+// What the server keeps in SQLite: the event log, command receipts and the projections.
+// Ported from t1code `apps/server/src/persistence/Layers` and `orchestration/Layers/ProjectionPipeline.ts`.
+namespace server
+
+const PROJECTORS: [str; 9] = [
+    "projection.projects", "projection.thread-messages", "projection.thread-proposed-plans", "projection.thread-activities",
+    "projection.thread-sessions", "projection.thread-turns", "projection.checkpoints", "projection.pending-approvals", "projection.threads",
+]
+
+/// An answer already given to a command.
+pub struct Receipt { pub accepted: bool, pub sequence: u64, pub error: str }
+
+/// Rows to write again from the projection. Streamed text marks its message many times before the
+/// next commit and is written once.
+@derive(Eq)
+enum Dirty {
+    Project(str),
+    Thread(str),
+    Message(str, str),
+    Plan(str, str),
+    Activity(str, str),
+    Session(str),
+    Turn(str, str),
+    Pending(str),
+    /// Everything of a thread, after a revert.
+    Contents(str),
+}
+
+fn actor_kind(event: contract.Event) -> str {
+    let id = event.command_id ?? ""
+    if id.starts_with("provider:") { return "provider" }
+    if id.starts_with("server:") { return "server" }
+    let m = event.metadata
+    if m.provider_turn_id.is_some() || m.provider_item_id.is_some() || m.adapter_key.is_some() { return "provider" }
+    if event.command_id.is_none() { "server" } else { "client" }
+}
+
+/// Store an event, whose payload is `payload` as JSON. Answers its sequence.
+fn Db.append_event(mut db: Db, event: contract.Event, payload: str) -> u64 needs { Sqlite } fails { DbError } {
+    let s = db.statement("INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json) VALUES (?1, ?2, ?3, COALESCE((SELECT stream_version + 1 FROM orchestration_events WHERE aggregate_kind = ?2 AND stream_id = ?3 ORDER BY stream_version DESC LIMIT 1), 0), ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")?
+    s.text(1, event.event_id)
+    s.text(2, event.aggregate_kind)
+    s.text(3, event.aggregate_id)
+    s.text(4, event.payload.kind())
+    s.text(5, event.occurred_at)
+    s.optional(6, event.command_id)
+    s.optional(7, event.causation_event_id)
+    s.optional(8, event.correlation_id)
+    s.text(9, actor_kind(event))
+    s.text(10, payload)
+    s.text(11, std.json.encode(event.metadata))
+    db.run(s)?
+    db.last_id()
+}
+
+/// Up to `limit` events after `sequence`, oldest first. Types this version does not know are left out.
+pub fn Db.events_after(mut db: Db, sequence: u64, limit: u64) -> Vec<contract.Event> needs { Sqlite } fails { DbError } {
+    let s = db.statement("SELECT sequence, event_id, event_type, aggregate_kind, stream_id, occurred_at, command_id, causation_event_id, correlation_id, payload_json, metadata_json FROM orchestration_events WHERE sequence > ? ORDER BY sequence ASC LIMIT ?")?
+    s.int(1, sequence)
+    s.int(2, limit)
+    let events: Vec<contract.Event> = []
+    while db.next(s)? {
+        let payload = contract.decode_payload(s.get(2), s.get(9)) catch { e => {
+            let at = s.get_int(0)
+            Sqlite.reset(s.handle)
+            fail DbError { message: "event $at cannot be read: $e" }
+        } }
+        let .Some(known) = payload else { continue }
+        let metadata: contract.EventMetadata = std.json.decode(s.get(10)) catch { _ => contract.EventMetadata {} }
+        events.push(contract.Event {
+            sequence: s.get_int(0), event_id: s.get(1), aggregate_kind: s.get(3), aggregate_id: s.get(4), occurred_at: s.get(5),
+            command_id: s.get_optional(6), causation_event_id: s.get_optional(7), correlation_id: s.get_optional(8), metadata, payload: known,
+        })
+    }
+    events
+}
+
+pub fn Db.last_sequence(mut db: Db) -> u64 needs { Sqlite } fails { DbError } {
+    let s = db.statement("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events")?
+    let last = if db.next(s)? { s.get_int(0) } else { 0 }
+    Sqlite.reset(s.handle)
+    last
+}
+
+fn Db.receipt(mut db: Db, command_id: str) -> Option<Receipt> needs { Sqlite } fails { DbError } {
+    let s = db.statement("SELECT status, result_sequence, error FROM orchestration_command_receipts WHERE command_id = ?")?
+    s.text(1, command_id)
+    if !db.next(s)? { return .None }
+    let receipt = Receipt { accepted: s.get(0) == "accepted", sequence: s.get_int(1), error: (s.get_optional(2) ?? "Previously rejected.").clone() }
+    Sqlite.reset(s.handle)
+    .Some(receipt)
+}
+
+fn Db.save_receipt(mut db: Db, command: contract.Command, at: str, sequence: u64, error: Option<str>) needs { Sqlite } fails { DbError } {
+    let (kind, id) = command.action.aggregate()
+    let s = db.statement("INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (command_id) DO UPDATE SET aggregate_kind = excluded.aggregate_kind, aggregate_id = excluded.aggregate_id, accepted_at = excluded.accepted_at, result_sequence = excluded.result_sequence, status = excluded.status, error = excluded.error")?
+    s.text(1, command.command_id)
+    s.text(2, kind)
+    s.text(3, id)
+    s.text(4, at)
+    s.int(5, sequence)
+    s.text(6, if error.is_some() { "rejected" } else { "accepted" })
+    s.optional(7, error)
+    db.run(s)?
+}
+
+fn mark(mut list: Vec<Dirty>, move row: Dirty) { if !list.contains(row) { list.push(row) } }
+
+/// Note the rows `event` changed.
+fn mark_event(mut list: Vec<Dirty>, event: contract.Event) {
+    let id = event.aggregate_id
+    match event.payload {
+        .ProjectCreated(_) | .ProjectMetaUpdated(_) | .ProjectDeleted(_) => { mark(mut list, .Project(id.clone())); return }
+        .ThreadMessageSent(x) => {
+            mark(mut list, .Message(id.clone(), x.message_id.clone()))
+            if x.role == .Assistant && x.turn_id is .Some(turn) { mark(mut list, .Turn(id.clone(), turn.clone())) }
+        }
+        .ThreadTurnStartRequested(_) => { mark(mut list, .Pending(id.clone())); return }
+        .ThreadTurnInterruptRequested(x) => {
+            if x.turn_id is .Some(turn) { mark(mut list, .Turn(id.clone(), turn.clone())) }
+            return
+        }
+        .ThreadSessionSet(x) => {
+            mark(mut list, .Session(id.clone()))
+            if x.session.status == .Running && x.session.active_turn_id is .Some(turn) {
+                mark(mut list, .Pending(id.clone()))
+                mark(mut list, .Turn(id.clone(), turn.clone()))
+            }
+        }
+        .ThreadProposedPlanUpserted(x) => mark(mut list, .Plan(id.clone(), x.proposed_plan.id.clone()))
+        .ThreadTurnDiffCompleted(x) => mark(mut list, .Turn(id.clone(), x.turn_id.clone()))
+        .ThreadActivityAppended(x) => mark(mut list, .Activity(id.clone(), x.activity.id.clone()))
+        .ThreadReverted(_) => mark(mut list, .Contents(id.clone()))
+        .ThreadApprovalResponseRequested(_) | .ThreadUserInputResponseRequested(_) | .ThreadCheckpointRevertRequested(_)
+        | .ThreadSessionStopRequested(_) => return
+        _ => ()
+    }
+    mark(mut list, .Thread(id.clone()))
+}
+
+/// The state of an approval request is kept in the database only.
+fn Db.save_approval(mut db: Db, event: contract.Event) needs { Sqlite } fails { DbError } {
+    match event.payload {
+        .ThreadActivityAppended(x) => {
+            let a = x.activity
+            let .Some(request) = contract.activity_request_id(a.payload) else { return }
+            if a.kind == "approval.resolved" {
+                let fields: ApprovalPayload = std.json.decode(a.payload) catch { _ => ApprovalPayload {} }
+                let decision: Option<str> = if fields.decision is .Some(d) && ["accept", "acceptForSession", "decline", "cancel"].any({ known => known == d }) { .Some(d.clone()) } else { .None }
+                db.write_approval(request, x.thread_id, a.turn_id, "resolved", decision, a.created_at, .Some(a.created_at.clone()))?
+            } else if a.kind == "approval.requested" {
+                let s = db.statement("INSERT INTO projection_pending_approvals (request_id, thread_id, turn_id, status, decision, created_at, resolved_at) VALUES (?, ?, ?, 'pending', NULL, ?, NULL) ON CONFLICT (request_id) DO UPDATE SET thread_id = excluded.thread_id, turn_id = excluded.turn_id WHERE status <> 'resolved'")?
+                s.text(1, request)
+                s.text(2, x.thread_id)
+                s.optional(3, a.turn_id)
+                s.text(4, a.created_at)
+                db.run(s)?
+            }
+        }
+        .ThreadApprovalResponseRequested(x) => db.write_approval(x.request_id, x.thread_id, .None, "resolved", .Some(x.decision.clone()), x.created_at, .Some(x.created_at.clone()))?
+        _ => ()
+    }
+}
+
+@derive(std.Json)
+struct ApprovalPayload { decision: Option<str> = .None }
+
+fn Db.write_approval(mut db: Db, request: str, thread: str, turn: Option<str>, status: str, decision: Option<str>, created: str, resolved: Option<str>) needs { Sqlite } fails { DbError } {
+    let s = db.statement("INSERT INTO projection_pending_approvals (request_id, thread_id, turn_id, status, decision, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (request_id) DO UPDATE SET status = excluded.status, decision = excluded.decision, resolved_at = excluded.resolved_at")?
+    s.text(1, request)
+    s.text(2, thread)
+    s.optional(3, turn)
+    s.text(4, status)
+    s.optional(5, decision)
+    s.text(6, created)
+    s.optional(7, resolved)
+    db.run(s)?
+}
+
+fn Db.save_progress(mut db: Db, sequence: u64, at: str) needs { Sqlite } fails { DbError } {
+    for name in PROJECTORS {
+        let s = db.statement("INSERT INTO projection_state (projector, last_applied_sequence, updated_at) VALUES (?, ?, ?) ON CONFLICT (projector) DO UPDATE SET last_applied_sequence = excluded.last_applied_sequence, updated_at = excluded.updated_at")?
+        s.text(1, name)
+        s.int(2, sequence)
+        s.text(3, at)
+        db.run(s)?
+    }
+}

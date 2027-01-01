@@ -1,0 +1,179 @@
+// The rows of the projection tables, written from the projection in memory.
+namespace server
+
+fn Db.save_rows(mut db: Db, p: contract.Projection, list: [Dirty]) needs { Sqlite } fails { DbError } {
+    for row in list {
+        match row {
+            .Project(id) => if p.model.project_index(id) is .Some(i) { db.save_project(p.model.projects[i])? }
+            .Thread(id) => if p.model.thread_index(id) is .Some(i) { db.save_thread(p.model.threads[i], p.turns[i].latest_turn_id)? }
+            .Message(thread, id) => if p.model.thread_index(thread) is .Some(i) && p.model.threads[i].message_index(id) is .Some(m) {
+                db.save_message(thread, p.model.threads[i].messages[m])?
+            }
+            .Plan(thread, id) => if p.model.thread_index(thread) is .Some(i) && p.model.threads[i].proposed_plans.find_index({ x => x.id == id }) is .Some(n) {
+                db.save_plan(thread, p.model.threads[i].proposed_plans[n])?
+            }
+            .Activity(thread, id) => if p.model.thread_index(thread) is .Some(i) && p.model.threads[i].activities.find_index({ x => x.id == id }) is .Some(n) {
+                db.save_activity(thread, p.model.threads[i].activities[n])?
+            }
+            .Session(thread) => if p.model.thread_index(thread) is .Some(i) && p.model.threads[i].session is .Some(session) { db.save_session(thread, session)? }
+            .Turn(thread, id) => if p.model.thread_index(thread) is .Some(i) && p.turns[i].index(id) is .Some(n) { db.save_turn(thread, p.turns[i].turns[n])? }
+            .Pending(thread) => if p.model.thread_index(thread) is .Some(i) { db.save_pending(thread, p.turns[i].pending)? }
+            .Contents(thread) => if p.model.thread_index(thread) is .Some(i) { db.save_contents(p.model.threads[i], p.turns[i])? }
+        }
+    }
+}
+
+fn Db.save_project(mut db: Db, x: contract.Project) needs { Sqlite } fails { DbError } {
+    let s = db.statement("INSERT INTO projection_projects (project_id, title, workspace_root, default_model, scripts_json, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (project_id) DO UPDATE SET title = excluded.title, workspace_root = excluded.workspace_root, default_model = excluded.default_model, scripts_json = excluded.scripts_json, created_at = excluded.created_at, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at")?
+    s.text(1, x.id)
+    s.text(2, x.title)
+    s.text(3, x.workspace_root)
+    s.optional(4, x.default_model)
+    s.text(5, std.json.encode(x.scripts))
+    s.text(6, x.created_at)
+    s.text(7, x.updated_at)
+    s.optional(8, x.deleted_at)
+    db.run(s)?
+}
+
+fn Db.save_thread(mut db: Db, x: contract.Thread, latest_turn: Option<str>) needs { Sqlite } fails { DbError } {
+    let s = db.statement("INSERT INTO projection_threads (thread_id, project_id, title, model, runtime_mode, interaction_mode, branch, worktree_path, latest_turn_id, created_at, updated_at, archived_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (thread_id) DO UPDATE SET project_id = excluded.project_id, title = excluded.title, model = excluded.model, runtime_mode = excluded.runtime_mode, interaction_mode = excluded.interaction_mode, branch = excluded.branch, worktree_path = excluded.worktree_path, latest_turn_id = excluded.latest_turn_id, created_at = excluded.created_at, updated_at = excluded.updated_at, archived_at = excluded.archived_at, deleted_at = excluded.deleted_at")?
+    s.text(1, x.id)
+    s.text(2, x.project_id)
+    s.text(3, x.title)
+    s.text(4, x.model)
+    s.text(5, contract.wire_name(x.runtime_mode))
+    s.text(6, contract.wire_name(x.interaction_mode))
+    s.optional(7, x.branch)
+    s.optional(8, x.worktree_path)
+    s.optional(9, latest_turn)
+    s.text(10, x.created_at)
+    s.text(11, x.updated_at)
+    s.optional(12, x.archived_at)
+    s.optional(13, x.deleted_at)
+    db.run(s)?
+}
+
+fn Db.save_message(mut db: Db, thread: str, x: contract.Message) needs { Sqlite } fails { DbError } {
+    let s = db.statement("INSERT INTO projection_thread_messages (message_id, thread_id, turn_id, role, text, attachments_json, is_streaming, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (message_id) DO UPDATE SET thread_id = excluded.thread_id, turn_id = excluded.turn_id, role = excluded.role, text = excluded.text, attachments_json = excluded.attachments_json, is_streaming = excluded.is_streaming, created_at = excluded.created_at, updated_at = excluded.updated_at")?
+    s.text(1, x.id)
+    s.text(2, thread)
+    s.optional(3, x.turn_id)
+    s.text(4, contract.wire_name(x.role))
+    s.text(5, x.text)
+    s.optional(6, if x.attachments is .Some(list) { Option<str>.Some(std.json.encode(list)) } else { .None })
+    s.int(7, if x.streaming { 1 } else { 0 })
+    s.text(8, x.created_at)
+    s.text(9, x.updated_at)
+    db.run(s)?
+}
+
+fn Db.save_plan(mut db: Db, thread: str, x: contract.ProposedPlan) needs { Sqlite } fails { DbError } {
+    let s = db.statement("INSERT INTO projection_thread_proposed_plans (plan_id, thread_id, turn_id, plan_markdown, implemented_at, implementation_thread_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (plan_id) DO UPDATE SET thread_id = excluded.thread_id, turn_id = excluded.turn_id, plan_markdown = excluded.plan_markdown, implemented_at = excluded.implemented_at, implementation_thread_id = excluded.implementation_thread_id, created_at = excluded.created_at, updated_at = excluded.updated_at")?
+    s.text(1, x.id)
+    s.text(2, thread)
+    s.optional(3, x.turn_id)
+    s.text(4, x.plan_markdown)
+    s.optional(5, x.implemented_at)
+    s.optional(6, x.implementation_thread_id)
+    s.text(7, x.created_at)
+    s.text(8, x.updated_at)
+    db.run(s)?
+}
+
+fn Db.save_activity(mut db: Db, thread: str, x: contract.Activity) needs { Sqlite } fails { DbError } {
+    let s = db.statement("INSERT INTO projection_thread_activities (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, sequence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (activity_id) DO UPDATE SET thread_id = excluded.thread_id, turn_id = excluded.turn_id, tone = excluded.tone, kind = excluded.kind, summary = excluded.summary, payload_json = excluded.payload_json, sequence = excluded.sequence, created_at = excluded.created_at")?
+    s.text(1, x.id)
+    s.text(2, thread)
+    s.optional(3, x.turn_id)
+    s.text(4, x.tone)
+    s.text(5, x.kind)
+    s.text(6, x.summary)
+    s.text(7, x.payload)
+    s.optional_int(8, x.sequence)
+    s.text(9, x.created_at)
+    db.run(s)?
+}
+
+fn Db.save_session(mut db: Db, thread: str, x: contract.Session) needs { Sqlite } fails { DbError } {
+    let s = db.statement("INSERT INTO projection_thread_sessions (thread_id, status, provider_name, provider_instance_id, runtime_mode, active_turn_id, last_error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (thread_id) DO UPDATE SET status = excluded.status, provider_name = excluded.provider_name, provider_instance_id = excluded.provider_instance_id, runtime_mode = excluded.runtime_mode, active_turn_id = excluded.active_turn_id, last_error = excluded.last_error, updated_at = excluded.updated_at")?
+    s.text(1, thread)
+    s.text(2, contract.wire_name(x.status))
+    s.optional(3, x.provider_name)
+    s.optional(4, x.provider_instance_id)
+    s.text(5, contract.wire_name(x.runtime_mode))
+    s.optional(6, x.active_turn_id)
+    s.optional(7, x.last_error)
+    s.text(8, x.updated_at)
+    db.run(s)?
+}
+
+fn Db.save_turn(mut db: Db, thread: str, x: contract.Turn) needs { Sqlite } fails { DbError } {
+    if x.checkpoint is .Some(c) {
+        // A turn count belongs to one turn.
+        let clear = db.statement("UPDATE projection_turns SET checkpoint_turn_count = NULL, checkpoint_ref = NULL, checkpoint_status = NULL, checkpoint_files_json = '[]' WHERE thread_id = ? AND checkpoint_turn_count = ? AND (turn_id IS NULL OR turn_id <> ?)")?
+        clear.text(1, thread)
+        clear.int(2, c.count)
+        clear.text(3, x.turn_id)
+        db.run(clear)?
+    }
+    let s = db.statement("INSERT INTO projection_turns (thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, source_proposed_plan_id, assistant_message_id, state, requested_at, started_at, completed_at, checkpoint_turn_count, checkpoint_ref, checkpoint_status, checkpoint_files_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (thread_id, turn_id) DO UPDATE SET pending_message_id = excluded.pending_message_id, source_proposed_plan_thread_id = excluded.source_proposed_plan_thread_id, source_proposed_plan_id = excluded.source_proposed_plan_id, assistant_message_id = excluded.assistant_message_id, state = excluded.state, requested_at = excluded.requested_at, started_at = excluded.started_at, completed_at = excluded.completed_at, checkpoint_turn_count = excluded.checkpoint_turn_count, checkpoint_ref = excluded.checkpoint_ref, checkpoint_status = excluded.checkpoint_status, checkpoint_files_json = excluded.checkpoint_files_json")?
+    s.text(1, thread)
+    s.text(2, x.turn_id)
+    s.optional(3, x.pending_message_id)
+    s.plan(4, x.plan)
+    s.optional(6, x.assistant_message_id)
+    s.text(7, contract.wire_name(x.state))
+    s.text(8, x.requested_at)
+    s.optional(9, x.started_at)
+    s.optional(10, x.completed_at)
+    if x.checkpoint is .Some(c) {
+        s.int(11, c.count)
+        s.text(12, c.ref)
+        s.text(13, contract.wire_name(c.status))
+        s.text(14, std.json.encode(c.files))
+    } else {
+        for at in 11i32..14i32 { s.optional(at, .None) }
+        s.text(14, "[]")
+    }
+    db.run(s)?
+}
+
+fn Statement.plan(s: Statement, at: i32, plan: Option<contract.PlanReference>) needs { Sqlite } {
+    if plan is .Some(p) {
+        s.text(at, p.thread_id)
+        s.text(at + 1, p.plan_id)
+    } else {
+        s.optional(at, .None)
+        s.optional(at + 1, .None)
+    }
+}
+
+fn Db.save_pending(mut db: Db, thread: str, pending: Option<contract.PendingTurn>) needs { Sqlite } fails { DbError } {
+    let clear = db.statement("DELETE FROM projection_turns WHERE thread_id = ? AND turn_id IS NULL AND state = 'pending' AND checkpoint_turn_count IS NULL")?
+    clear.text(1, thread)
+    db.run(clear)?
+    let .Some(x) = pending else { return }
+    let s = db.statement("INSERT INTO projection_turns (thread_id, turn_id, pending_message_id, source_proposed_plan_thread_id, source_proposed_plan_id, state, requested_at, checkpoint_files_json) VALUES (?, NULL, ?, ?, ?, 'pending', ?, '[]')")?
+    s.text(1, thread)
+    s.text(2, x.message_id)
+    s.plan(3, x.plan)
+    s.text(5, x.requested_at)
+    db.run(s)?
+}
+
+fn Db.save_contents(mut db: Db, x: contract.Thread, turns: contract.ThreadTurns) needs { Sqlite } fails { DbError } {
+    for sql in [
+        "DELETE FROM projection_thread_messages WHERE thread_id = ?", "DELETE FROM projection_thread_activities WHERE thread_id = ?",
+        "DELETE FROM projection_thread_proposed_plans WHERE thread_id = ?", "DELETE FROM projection_turns WHERE thread_id = ?",
+    ] {
+        let s = db.statement(sql)?
+        s.text(1, x.id)
+        db.run(s)?
+    }
+    for message in x.messages { db.save_message(x.id, message)? }
+    for activity in x.activities { db.save_activity(x.id, activity)? }
+    for plan in x.proposed_plans { db.save_plan(x.id, plan)? }
+    for turn in turns.turns { db.save_turn(x.id, turn)? }
+    db.save_pending(x.id, turns.pending)?
+}
