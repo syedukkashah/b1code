@@ -6,7 +6,7 @@ namespace app
 /// A key, as crossterm's `KeyCode` named it.
 @derive(Copy, Eq, Show)
 pub enum KeyCode {
-    Char(u32), Enter, Esc, Backspace, Tab, BackTab, Up, Down, Left, Right, Delete, Home, End, PageUp, PageDown, Other,
+    Char(u32), Enter, Esc, Backspace, Tab, BackTab, Up, Down, Left, Right, Delete, Home, End, PageUp, PageDown, Insert, F(u8), Other,
 }
 
 /// A key press with its modifiers.
@@ -41,6 +41,8 @@ pub fn key_from_event(event: terminal.Event) -> Option<Key> {
         else if code == terminal.KEY_END { .End }
         else if code == terminal.KEY_PAGE_UP { .PageUp }
         else if code == terminal.KEY_PAGE_DOWN { .PageDown }
+        else if code == terminal.KEY_INSERT { .Insert }
+        else if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 12 { .F((code - terminal.KEY_F1 + 1).to_u8()) }
         else if is_text_scalar(code) { .Char(code) }
         else { .Other }
     .Some(Key {
@@ -95,6 +97,8 @@ fn to_shortcut_event(key: Key) -> input.ShortcutEvent {
         .End => "end"
         .PageUp => "pageup"
         .PageDown => "pagedown"
+        .Insert => "insert"
+        .F(n) => "f$n"
         .Other => "unknown"
     }
     input.ShortcutEvent {
@@ -161,6 +165,7 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
         app.run_command(command)
         return
     }
+    if app.focus == .Terminal && app.terminal_key(key) { return }
 
     if app.focus != .Terminal && app.focus != .View && is_image_paste_key(key) { return app.paste_image() }
     if app.focus == .Composer && app.file_menu_key(key) { return }
@@ -187,7 +192,7 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
 
     match app.focus {
         .Composer => handle_composer(mut app, key)
-        .Terminal => handle_terminal(mut app, key)
+        .Terminal => ()
         .Projects | .Threads => handle_sidebar(mut app, key)
         .Timeline => handle_timeline(mut app, key)
         .Diff => handle_diff(mut app, key)
@@ -217,14 +222,14 @@ pub fn handle_paste(mut app: AppState, text: str) {
         app.composer.push(plain(text))
         app.slash_menu_index = 0
     } else if app.overlay == .None && app.focus == .Terminal {
-        app.terminal_input.push(one_line)
+        app.paste_in_terminal(text)
     } else if app.overlay == .None && app.focus == .View {
         app.view_paste(one_line)
     }
 }
 
 fn handle_ctrl_c(mut app: AppState) {
-    if app.stop_terminal_command() || app.stop_clone() { return }
+    if app.interrupt_terminal() || app.stop_clone() { return }
     if app.quit_armed {
         app.should_quit = true
         return
@@ -356,24 +361,6 @@ fn handle_composer(mut app: AppState, key: Key) needs { std.sys.Clock } {
             app.slash_menu_index = 0
         }
         .Up => { app.focus = app.main_pane() }
-        _ => ()
-    }
-}
-
-const TERMINAL_PAGE: u64 = 5
-
-fn handle_terminal(mut app: AppState, key: Key) {
-    match key.code {
-        .Enter => app.submit_terminal()
-        .Backspace => { app.terminal_input = without_last_char(app.terminal_input) }
-        .Char(c) => push_scalar(mut app.terminal_input, c)
-        // Rendering clamps the scroll to the output.
-        .Up => { app.terminal.scroll += 1 }
-        .Down => { app.terminal.scroll = sub_sat(app.terminal.scroll, 1) }
-        .PageUp => { app.terminal.scroll += TERMINAL_PAGE }
-        .PageDown => { app.terminal.scroll = sub_sat(app.terminal.scroll, TERMINAL_PAGE) }
-        .Home => { app.terminal.scroll = input.TUI_TERMINAL_MAX_OUTPUT_CHARS }
-        .End => { app.terminal.scroll = 0 }
         _ => ()
     }
 }

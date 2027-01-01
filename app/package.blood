@@ -3,7 +3,15 @@ Package {
     name: "app"
     entry: "app.main"
     // `main` provides the C-backed terminal services.
-    ffi: Ffi { symbols: ["GetAsyncKeyState"], windows: Link { libs: ["user32"] } }
+    ffi: Ffi { 
+        symbols: [
+            "GetAsyncKeyState", "b1pty_open", "b1pty_read", "b1pty_write", "b1pty_resize", "b1pty_busy", "b1pty_pid",
+            "b1pty_exit", "b1pty_close", "b1pty_close_all", "b1pty_count", "b1pty_news",
+        ]
+        common: Link { c_sources: ["pty.c"] }
+        linux: Link { ld_flags: ["-pthread"] }
+        windows: Link { libs: ["user32"] }
+    }
     deps: [
         Dep { name: "provider" },
         Dep { name: "orchestration" },

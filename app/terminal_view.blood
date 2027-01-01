@@ -1,0 +1,171 @@
+// Drawing the terminal drawer: t1code's frame, title and buttons around live terminal screens.
+namespace app
+
+/// t1code's drawer: a border, a title of 2 rows, 12 rows of output, 3 rows for its input line and a
+/// margin below. Here the input line's rows belong to the screen: the shell has its own prompt.
+const DRAWER_ROWS: u64 = 20
+/// Below this the title's blank row and the margin go to the screen.
+const DRAWER_ROOMY: u64 = 12
+const DRAWER_MIN_ROWS: u64 = 6
+/// Rows the thread keeps above the drawer on a small screen.
+const DRAWER_LEAVES: u64 = 4
+const DRAWER_ICON: str = "\u{E795}"
+
+@derive(Copy, Eq, Show)
+pub enum TerminalHit { New, Split, Clear, Close, Tab(u64), Pane(u64) }
+
+/// The drawer's height when `free` rows are left above the composer.
+fn drawer_rows(free: u64) -> u64 {
+    let room = sub_sat(free, DRAWER_LEAVES)
+    if room >= DRAWER_MIN_ROWS { std.num.min(room, DRAWER_ROWS) } else { std.num.min(free, DRAWER_MIN_ROWS) }
+}
+
+fn pane_status(pane: TerminalPane) -> str {
+    match pane.status {
+        .Starting => "Starting"
+        .Running => if pane.busy { "Running command" } else if pane.pid > 0 { "Running · pid ${pane.pid}" } else { "Running" }
+        .Exited(code) => "Exited $code · Enter restarts"
+        .Killed => "Exited · Enter restarts"
+        .Failed => "Error · Enter tries again"
+    }
+}
+
+fn button(label: str, palette: present.Palette, hit: TerminalHit) -> Span {
+    Span { text: " $label ", fg: palette.muted, bg: palette.control_inset, hit: .TerminalPart(hit) }
+}
+
+/// The title row: what runs where on the left, tabs and buttons on the right.
+fn AppState.terminal_title(app: AppState, width: u64) -> Line {
+    let palette = app.palette
+    let left: Vec<Span> = [span("$DRAWER_ICON Terminal ", palette.text)]
+    let right: Vec<Span> = []
+    if app.active_pane() is .Some(pane) {
+        left.push(span("${pane_status(pane)} ", palette.subtle))
+        if pane.scroll > 0 { left.push(span("${pane.scroll} rows up ", palette.warning)) }
+        left.push(span(present.truncate_title_for_display(plain(pane.cwd), 48), palette.muted))
+    }
+    if app.terminals_at() is .Some(t) {
+        let count = app.terminal.threads[t].tabs.len()
+        if count > 1 {
+            for i in 0..count {
+                let tab = button("${i + 1}", palette, .Tab(i))
+                if i == app.terminal.threads[t].active {
+                    tab.fg = palette.text
+                    tab.bg = palette.control_active
+                }
+                right.push(tab)
+            }
+            right.push(span(" ", palette.text))
+        }
+    }
+    for entry in [("New", TerminalHit.New), ("Split", TerminalHit.Split), ("Clear", TerminalHit.Clear)] {
+        right.push(button(entry.0, palette, entry.1))
+        right.push(span(" ", palette.text))
+    }
+    right.push(button("✕", palette, .Close))
+    let taken: u64 = 0
+    for s in right { taken += cells(s.text) }
+    let line = fit_line(Line { spans: left }, sub_sat(width, taken), palette.composer_panel)
+    line.spans.append_move(move right)
+    fit_line(line, width, palette.composer_panel)
+}
+
+/// A glyph's colours on `palette`, with reversed and hidden text worked out.
+fn glyph_colors(pen: Pen, palette: present.Palette, caret: bool) -> (ui.tokens.PackedColor, ui.tokens.PackedColor) {
+    let fg = if pen.fg.is_default() { palette.text } else { pen.fg }
+    let bg = if pen.bg.is_default() { palette.input } else { pen.bg }
+    let (front, back) = if (pen.attrs & ui.tokens.ATTR_REVERSE) != 0 { (bg, fg) } else { (fg, bg) }
+    if caret { return (palette.input, palette.cursor) }
+    if (pen.attrs & ATTR_HIDDEN) != 0 { (back, back) } else { (front, back) }
+}
+
+/// One row of a screen as spans of exactly `cols` cells. `caret` is the cursor's column.
+fn screen_spans(row: Option<view VtRow>, cols: u64, caret: Option<u64>, palette: present.Palette) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let run = Span { text: "" }
+    let x: u64 = 0
+    while x < cols {
+        let glyph = Glyph {}
+        if row is .Some(found) { if x < found.glyphs.len() { glyph = found.glyphs[x] } }
+        let wide = glyph_width(glyph.code) == 2
+        // The right half of a cut character, or a left half without room.
+        if glyph.code == 0 || (wide && x + 2 > cols) { glyph = Glyph { pen: glyph.pen } }
+        wide = glyph_width(glyph.code) == 2
+        let is_caret = caret == Option.Some(x)
+        let (fg, bg) = glyph_colors(glyph.pen, palette, is_caret)
+        let attrs = glyph.pen.attrs & ~(ui.tokens.ATTR_REVERSE | ATTR_HIDDEN)
+        if run.fg != fg || run.bg != bg || run.attrs != attrs {
+            if !run.text.is_empty() { spans.push(run.clone()) }
+            run = Span { text: "", fg, bg, attrs }
+        }
+        push_scalar(mut run.text, glyph.code)
+        if glyph.mark != 0 { push_scalar(mut run.text, glyph.mark) }
+        x += if wide { 2 } else { 1 }
+    }
+    if !run.text.is_empty() { spans.push(run) }
+    spans
+}
+
+/// The drawer as `height` rows of `width` cells whose top left corner is at `left`, `top`.
+fn terminal_lines(mut app: AppState, width: u64, height: u64, left: u64, top: u64) -> Vec<Line> {
+    let palette = app.palette
+    let roomy = height >= DRAWER_ROOMY
+    let boxed_rows = if roomy { height - 1 } else { height }
+    let inner = sub_sat(width, 4)
+    let border = if app.focus == .Terminal { palette.composer_border } else { palette.border }
+
+    let body: Vec<Line> = if roomy { [blank_line()] } else { [] }
+    body.push(app.terminal_title(inner))
+    if app.terminal.notice is .Some(notice) { body.push(line_of(span(notice, palette.warning))) }
+    let rows = sub_sat(boxed_rows, 2 + body.len())
+    let screen = app.screen_lines(inner, rows, left + 2, top + 1 + body.len())
+    body.append_move(move screen)
+
+    let padded: Vec<Line> = []
+    for line in body {
+        let spans: Vec<Span> = [span(" ", palette.text)]
+        for s in line.spans { spans.push(s.clone()) }
+        padded.push(Line { spans })
+    }
+    let lines = boxed(.None, padded, width, boxed_rows, border, palette.composer_panel)
+    if roomy { lines.push(fit_line(blank_line(), width, palette.canvas)) }
+    lines
+}
+
+/// The panes of the open tab side by side. Notes where each is, for its size and for the mouse.
+fn AppState.screen_lines(mut app: AppState, width: u64, rows: u64, left: u64, top: u64) -> Vec<Line> {
+    let palette = app.palette
+    let lines: Vec<Line> = []
+    let .Some((t, tab, active)) = app.active_pane_at() else { return fit_block([], width, rows, palette.input) }
+    let count = app.terminal.threads[t].tabs[tab].panes.len()
+    // A cell of padding on both sides of every pane, and a line between two.
+    let usable = sub_sat(width, 3 * count - 1)
+    if usable < count || rows == 0 { return fit_block([], width, rows, palette.input) }
+    let x = left + 1
+    for p in 0..count {
+        // The first ones take the cells that do not divide.
+        let cols = usable / count + (if p < usable % count { 1 } else { 0 })
+        app.terminal.threads[t].tabs[tab].panes[p].area = PaneArea { x, y: top, cols, rows }
+        app.terminal.threads[t].tabs[tab].panes[p].vt.resize(cols, rows)
+        x += cols + 3
+    }
+    let focused = app.focus == .Terminal && app.overlay == .None
+    for y in 0..rows {
+        let spans: Vec<Span> = []
+        for p in 0..count {
+            let pane = app.terminal.threads[t].tabs[tab].panes[p]
+            let hit = Hit.TerminalPart(.Pane(p))
+            if p > 0 { spans.push(Span { text: "│", fg: palette.border, bg: palette.input }) }
+            spans.push(Span { text: " ", bg: palette.input, hit: hit.clone() })
+            let shows_caret = focused && p == active && pane.status is .Running && pane.vt.show_cursor && pane.scroll == 0
+            let caret: Option<u64> = if shows_caret && pane.vt.cursor_row() == y { .Some(pane.vt.cursor.x) } else { .None }
+            let scroll = std.num.min(pane.scroll, pane.vt.max_scroll())
+            for s in screen_spans(pane.vt.view_row(y, scroll), pane.area.cols, caret, palette) {
+                spans.push(Span { hit: hit.clone(), ..s.clone() })
+            }
+            spans.push(Span { text: " ", bg: palette.input, hit: hit.clone() })
+        }
+        lines.push(Line { spans })
+    }
+    lines
+}

@@ -102,7 +102,6 @@ pub struct AppState {
     pub draft_interaction: provider.InteractionMode,
 
     pub terminal_open: bool,
-    pub terminal_input: str,
     pub terminal: TerminalDrawer,
 
     pub status: Option<str>,
@@ -168,7 +167,6 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         draft_runtime: .FullAccess,
         draft_interaction: .Default,
         terminal_open: false,
-        terminal_input: "",
         terminal: TerminalDrawer {},
         status: .None,
         timeline_scroll: 0,
@@ -609,10 +607,10 @@ pub fn AppState.toggle_selected_project(mut app: AppState) {
 /// Run a resolved keybinding/palette command.
 pub fn AppState.run_command(mut app: AppState, command: str) needs { std.sys.Clock } {
     match command {
-        "terminal.toggle" => {
-            app.terminal_open = !app.terminal_open
-            app.focus = if app.terminal_open { .Terminal } else { .Composer }
-        }
+        "terminal.toggle" => app.toggle_terminal()
+        "terminal.new" => app.new_terminal()
+        "terminal.split" => app.split_terminal()
+        "terminal.close" => app.close_terminal()
         "commandPalette.toggle" => app.toggle_command_palette()
         "modelPicker.toggle" => app.toggle_model_picker()
         "image.paste" => app.paste_image()

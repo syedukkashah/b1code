@@ -1,0 +1,100 @@
+// Keys and mouse events as the byte sequences a program in a terminal expects (xterm's).
+namespace app
+
+/// The `;N` of a sequence for a key with modifiers.
+fn modifier_code(key: Key) -> u64 {
+    1 + (if key.shift { 1 } else { 0 }) + (if key.alt { 2 } else { 0 }) + (if key.ctrl { 4 } else { 0 })
+}
+
+/// A key whose sequence ends in a letter: arrows, Home, End and F1 to F4.
+fn letter_key(key: Key, letter: str, single_shift: bool) -> str {
+    let mods = modifier_code(key)
+    if mods > 1 { return "\x1b[1;$mods$letter" }
+    if single_shift { "\x1bO$letter" } else { "\x1b[$letter" }
+}
+
+fn number_key(key: Key, number: u64) -> str {
+    let mods = modifier_code(key)
+    if mods > 1 { "\x1b[$number;$mods~" } else { "\x1b[$number~" }
+}
+
+/// What Ctrl makes of a character, or `.None` when it makes nothing.
+fn control_code(c: u32) -> Option<u32> {
+    if c >= 97 && c <= 122 { return .Some(c - 96) }
+    if c >= 64 && c <= 95 { return .Some(c - 64) }
+    match c {
+        32 => .Some(0)
+        // / and ?
+        47 => .Some(31)
+        63 => .Some(127)
+        _ => .None
+    }
+}
+
+/// The bytes for a key; empty for one that has none.
+fn key_bytes(key: Key, app_cursor: bool) -> str {
+    let prefix = if key.alt { "\x1b" } else { "" }
+    match key.code {
+        .Char(c) => {
+            let code = c
+            let alt = key.alt
+            if key.ctrl {
+                let letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+                if key.alt && !letter {
+                    // AltGr reads as Ctrl+Alt: the character is meant.
+                    alt = false
+                } else if control_code(c) is .Some(control) {
+                    code = control
+                }
+            }
+            let text = if alt { "\x1b" } else { "" }
+            push_scalar(mut text, code)
+            text
+        }
+        .Enter => "$prefix\r"
+        .Esc => "$prefix\x1b"
+        .Backspace => if key.ctrl { "$prefix\x08" } else { "$prefix\x7f" }
+        .Tab => "$prefix\t"
+        .BackTab => "\x1b[Z"
+        .Up => letter_key(key, "A", app_cursor)
+        .Down => letter_key(key, "B", app_cursor)
+        .Right => letter_key(key, "C", app_cursor)
+        .Left => letter_key(key, "D", app_cursor)
+        .Home => letter_key(key, "H", app_cursor)
+        .End => letter_key(key, "F", app_cursor)
+        .Insert => number_key(key, 2)
+        .Delete => number_key(key, 3)
+        .PageUp => number_key(key, 5)
+        .PageDown => number_key(key, 6)
+        .F(n) => {
+            let letters = ["P", "Q", "R", "S"]
+            let numbers: Vec<u64> = [15, 17, 18, 19, 20, 21, 23, 24]
+            let at = n.to_u64()
+            if at >= 1 && at <= 4 { letter_key(key, letters[at - 1], true) }
+                else if at >= 5 && at <= 12 { number_key(key, numbers[at - 5]) }
+                else { "" }
+        }
+        .Other => ""
+    }
+}
+
+/// A paste. Without bracketed paste every line end is an Enter, as in any terminal.
+fn paste_bytes(text: str, bracketed: bool) -> str {
+    // An end marker inside the text would let the rest of it act as typed keys.
+    let clean = plain(text.replace("\r\n", "\n").replace("\r", "\n")).replace("\n", "\r")
+    if bracketed { "\x1b[200~$clean\x1b[201~" } else { clean }
+}
+
+/// A mouse event at a cell counted from 0. `button` is xterm's: 0 to 2, 32 more for a movement, 35 for
+/// one without a button, 64 and 65 for the wheel.
+fn mouse_bytes(button: u64, released: bool, x: u64, y: u64, mods: ClickMods, sgr: bool) -> Vec<u8> {
+    let code = button + (if mods.shift { 4 } else { 0 }) + (if mods.ctrl { 16 } else { 0 })
+    if sgr {
+        let end = if released { "m" } else { "M" }
+        return std.bytes.of_str("\x1b[<$code;${x + 1};${y + 1}$end")
+    }
+    // The old form has one byte for each number.
+    if x > 222 || y > 222 { return [] }
+    let old = if released { code - button + 3 } else { code }
+    [0x1b, 91, 77, (32 + old).to_u8(), (33 + x).to_u8(), (33 + y).to_u8()]
+}

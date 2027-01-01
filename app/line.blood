@@ -10,6 +10,8 @@ pub struct Span {
     pub fg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
     pub bg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
     pub bold: bool = false,
+    /// `ui.tokens.ATTR_*` bits besides `bold`.
+    pub attrs: u16 = 0,
     /// What a click on it means (mouse.blood). `.None` takes the meaning of its line.
     pub hit: Hit = .None,
 }
@@ -53,7 +55,7 @@ fn fit_line(line: Line, width: u64, bg: ui.tokens.PackedColor) -> Line {
         used = used + cells(text)
         if text.is_empty() { continue }
         let hit = if s.hit == Hit.None { line.hit.clone() } else { s.hit.clone() }
-        spans.push(Span { text, fg: s.fg, bg: if s.bg.is_default() { bg } else { s.bg }, bold: s.bold, hit })
+        spans.push(Span { text, fg: s.fg, bg: if s.bg.is_default() { bg } else { s.bg }, bold: s.bold, attrs: s.attrs, hit })
     }
     if used < width {
         let pad = Span { text: std.text.repeat(" ", width - used), bg, hit: line.hit.clone() }
@@ -140,7 +142,7 @@ fn wrap_cells(text: str, width: u64) -> Vec<str> {
 fn draw_lines(mut v: tui.View<backend.ProviderEvent>, lines: Vec<Line>, width: u16) {
     for line in lines {
         v.rich(.{ width: tui.Sizing.fixed(width), height: tui.Sizing.fixed(1) }) { mut v =>
-            for s in line.spans { v.span(s.text, .{ foreground: s.fg, background: s.bg, bold: s.bold }) }
+            for s in line.spans { v.span(s.text, .{ foreground: s.fg, background: s.bg, bold: s.bold, attributes: s.attrs }) }
         }
     }
 }

@@ -1,0 +1,47 @@
+// The C functions of pty.c: shells on pseudo-terminals (ConPTY on Windows, a pty elsewhere). They never
+// block, except `close_all`, which waits for the shells to end.
+namespace app
+
+pub extern service Pty {
+    /// Every argument and every `NAME=value` ends in NUL; on Windows `command` is one command line.
+    /// Returns an id, or a negative system error code.
+    fn open(command: [u8], cwd: [u8], env: [u8], cols: u32, rows: u32) -> i32 = "b1pty_open"
+    /// How many bytes of output it put in `buf`; -1 when there will be no more.
+    fn read(id: i32, mut buf: [u8]) -> i64 = "b1pty_read"
+    fn write(id: i32, bytes: [u8]) -> i32 = "b1pty_write"
+    fn resize(id: i32, cols: u32, rows: u32) = "b1pty_resize"
+    /// Whether the shell runs something, so is not waiting for a command.
+    fn busy(id: i32) -> i32 = "b1pty_busy"
+    fn pid(id: i32) -> i64 = "b1pty_pid"
+    /// -1 while it runs, else the exit code (low half) and the signal (high half).
+    fn exit(id: i32) -> i64 = "b1pty_exit"
+    fn close(id: i32) = "b1pty_close"
+    fn close_all() = "b1pty_close_all"
+}
+
+/// For the worker that tells the UI to draw.
+pub shareable extern service PtyNews {
+    fn count() -> i32 = "b1pty_count"
+    fn news() -> i32 = "b1pty_news"
+}
+
+/// How often the worker looks for output, and without any terminal for a new one.
+const NEWS_EVERY_NS: i64 = 12_000_000
+const NEWS_IDLE_NS: i64 = 100_000_000
+
+/// An event that changes nothing but makes the loop draw: a CLI without a name.
+fn terminal_news() -> backend.ProviderEvent { .CliDetected { instance: "", available: false } }
+
+fn is_terminal_news(event: backend.ProviderEvent) -> bool {
+    if event is .CliDetected { instance, .. } { instance.is_empty() } else { false }
+}
+
+/// Have the UI draw soon after a shell writes, instead of at the next tick. Ends when cancelled.
+fn watch_terminals(waker: terminal.Waker, events: std.sync.Channel<backend.ProviderEvent>) needs { PtyNews, terminal.TermWakeSys, std.tasks.Tasks } {
+    loop {
+        std.tasks.sleep(std.time.Duration { ns: if PtyNews.count() > 0 { NEWS_EVERY_NS } else { NEWS_IDLE_NS } }) catch { _ => break }
+        if PtyNews.news() == 0 { continue }
+        if events.try_send(terminal_news()) is .Err(_) { break }
+        let _ = waker.wake()
+    }
+}

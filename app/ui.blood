@@ -18,8 +18,6 @@ const DEFAULT_STATUS: str = "Ctrl+K palette · Ctrl+N new · Ctrl+J terminal · 
 const SIDEBAR_STATUS: str = "↑/↓ select · Space mark · ←/→ expand · M menu · Del delete · Enter composer · Tab focus"
 
 const HEADER_ROWS: u64 = 3
-const TERMINAL_ROWS: u64 = 8
-const TERMINAL_MAX_ROWS: u64 = 12
 
 fn provider_icon(kind: provider.ProviderKind) -> str {
     match kind {
@@ -69,9 +67,10 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
     let sidebar = if sidebar_width > 0 { sidebar_lines(app, sidebar_width, body_rows, now) } else { [] }
 
     app.settle_main_view()
+    app.settle_terminal()
     let in_view = app.in_view()
     let composer_rows = if in_view { 0 } else { std.num.min(composer_height(app, main_width), body_rows) }
-    let terminal_rows = if app.terminal_open && !in_view { std.num.min(std.num.max(TERMINAL_ROWS, std.num.min(TERMINAL_MAX_ROWS, body_rows / 3)), body_rows - composer_rows) } else { 0 }
+    let terminal_rows = if app.terminal_open && !in_view { drawer_rows(body_rows - composer_rows) } else { 0 }
     let header_rows = std.num.min(HEADER_ROWS, body_rows - composer_rows - terminal_rows)
     let timeline_rows = body_rows - composer_rows - terminal_rows - header_rows
 
@@ -81,7 +80,7 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
     } else {
         main = header_lines(app, main_width, header_rows)
         main.append_cloned(if app.diff.open { diff_block(mut app, main_width, timeline_rows) } else { timeline_block(mut app, main_width, timeline_rows, now) })
-        if terminal_rows > 0 { main.append_cloned(terminal_lines(mut app, main_width, terminal_rows)) }
+        if terminal_rows > 0 { main.append_cloned(terminal_lines(mut app, main_width, terminal_rows, sidebar_width, header_rows + timeline_rows)) }
         main.append_cloned(composer_lines(app, main_width, composer_rows))
     }
 

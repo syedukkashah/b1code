@@ -6,112 +6,342 @@ fn drawer_app() -> AppState needs { std.sys.Clock } {
     app
 }
 
-fn enter_line(mut app: AppState, line: str) needs { std.sys.Clock } {
-    type_text(mut app, line)
-    press(mut app, .Enter)
+/// What waits to be sent to the active shell.
+fn pending_input(app: AppState) -> str {
+    let .Some(pane) = app.active_pane() else { return "no pane" }
+    std.text.from_utf8_lossy(pane.input)
 }
 
-fn output_report(data: str) -> ShellReport {
-    ShellReport { event: .Output { terminal_id: TERMINAL_ID, created_at: "", data: data.clone() } }
+/// Act as if the active shell had started and written `output`.
+fn set_running(mut app: AppState, busy: bool, output: str) {
+    let .Some((t, tab, p)) = app.active_pane_at() else { assert false; return }
+    app.terminal.threads[t].tabs[tab].panes[p].status = .Running
+    app.terminal.threads[t].tabs[tab].panes[p].busy = busy
+    app.terminal.threads[t].tabs[tab].panes[p].vt.feed(output)
 }
 
-fn exit_report(code: Option<i32>, move cwd: Option<str>) -> ShellReport {
-    ShellReport { event: .Exited { terminal_id: TERMINAL_ID, created_at: "", exit_code: code, exit_signal: .None }, cwd }
+fn tab_count(app: AppState) -> u64 {
+    if app.terminals_at() is .Some(t) { app.terminal.threads[t].tabs.len() } else { 0 }
 }
 
-test "enter queues one command in the project directory and cd lasts" {
+fn active_id(app: AppState) -> u64 { if app.active_pane() is .Some(pane) { pane.id } else { 0 } }
+
+/// The hit of the first cell that shows `hit`, pressed with the left button.
+fn press_hit(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
+    for row in 0..40 {
+        for col in 0..120 {
+            if app.hits.at(col, row) == hit {
+                let _ = handle_mouse(mut app, terminal.MOUSE_PRESS, LEFT_BUTTON, col, row)
+                return
+            }
+        }
+    }
+    assert false
+}
+
+test "typing goes to the shell key by key" {
     provide { std.sys.Host } {
         let app = drawer_app()
-        enter_line(mut app, "cd sub")
-        let .Some(first) = std.mem.take(mut app.terminal.queued) else { assert false; return }
-        assert first.line == "cd sub"
-        assert first.cwd == "C:\\work"
-
-        // A second line waits in the input while the first runs.
-        enter_line(mut app, "dir")
-        assert app.terminal.queued.is_none()
-        assert app.terminal_input == "dir"
-
-        app.apply_terminal_report(exit_report(.Some(0), .Some("C:\\work\\sub")))
+        set_running(mut app, false, "")
+        type_text(mut app, "ls")
         press(mut app, .Enter)
-        let .Some(second) = std.mem.take(mut app.terminal.queued) else { assert false; return }
-        assert second.cwd == "C:\\work\\sub"
-        assert second.id > first.id
+        press(mut app, .Up)
+        press(mut app, .Tab)
+        press_ctrl(mut app, 'c')
+        assert pending_input(app) == "ls\r\x1b[A\t\x03"
+        assert app.focus == .Terminal
+        assert !app.quit_armed
     }
 }
 
-test "ctrl+c stops the running command and otherwise arms quit" {
+test "escape leaves a prompt and stays in a program" {
     provide { std.sys.Host } {
         let app = drawer_app()
-        enter_line(mut app, "ping localhost")
-        press_ctrl(mut app, 'c')
-        press_ctrl(mut app, 'c')
-        assert app.terminal.stop_id == 1
-        assert !app.should_quit && !app.quit_armed
-
-        app.apply_terminal_report(exit_report(.None, .None))
-        assert app.terminal.running.is_none()
-        press_ctrl(mut app, 'c')
-        assert app.quit_armed
+        set_running(mut app, true, "")
+        press(mut app, .Esc)
+        assert pending_input(app) == "\x1b"
+        assert app.focus == .Terminal
+        set_running(mut app, false, "\x1b[?1049h")
+        press(mut app, .Esc)
+        assert pending_input(app) == "\x1b\x1b"
+        set_running(mut app, false, "\x1b[?1049l")
+        press(mut app, .Esc)
+        assert app.focus == .Composer
+        assert app.terminal_open
     }
 }
 
-test "a failed start returns to the project directory" {
+test "a shell outlives the drawer and belongs to its thread" {
     provide { std.sys.Host } {
         let app = drawer_app()
-        app.sync_terminal_dir()
-        app.terminal.cwd = "C:\\gone"
-        app.apply_terminal_report(ShellReport {
-            event: .Error { terminal_id: TERMINAL_ID, created_at: "", message: "could not start" },
-        })
-        assert app.terminal.cwd == "C:\\work"
-        assert app.terminal.running.is_none()
+        let first = active_id(app)
+        app.run_command("terminal.toggle")
+        assert !app.terminal_open && app.focus == .Composer
+        assert app.status == Option.Some("Terminal hidden")
+        app.run_command("terminal.toggle")
+        assert active_id(app) == first
+
+        // Another thread hides the drawer and has shells of its own.
+        let project = app.selected_project.clone() ?? ""
+        let old = app.selected_thread.clone() ?? ""
+        let _ = app.create_thread(project)
+        let _ = render_text(mut app, 120, 40)
+        assert !app.terminal_open && app.focus == .Composer
+        app.run_command("terminal.toggle")
+        assert active_id(app) != first
+        app.select_thread(old)
+        app.run_command("terminal.toggle")
+        let _ = render_text(mut app, 120, 40)
+        app.run_command("terminal.toggle")
+        assert active_id(app) == first
     }
 }
 
-test "output rows keep spacing, wrap, scroll and clamp" {
-    assert hard_wrap("a  b", 10) == ["a  b"]
-    assert hard_wrap("abcdef", 4) == ["abcd", "ef"]
-    assert hard_wrap("", 4) == [""]
-    assert visible_line("10%\r50%\r") == "50%"
-    let (newest, none) = output_rows("1\n\n3\n4\n", 10, 2, 0)
-    assert newest == ["3", "4"]
-    assert none == 0
-    let (oldest, top) = output_rows("1\n\n3\n4\n", 10, 2, 99)
-    assert oldest == ["1", ""]
-    assert top == 2
-}
-
-test "output is reported in whole lines until it pauses" {
-    let bytes: [u8] = "one\ntw"
-    assert reportable(bytes, false) == 4
-    assert reportable(bytes, true) == 6
-}
-
-test "shell state survives open quotes and bad files" {
-    assert shell_script("echo \"a", "C:\\s.txt") == "echo \"a"
-    // The suffix must not run once per iteration.
-    assert shell_script("for %i in (1 2) do @echo %i", "s").starts_with("(for %i in (1 2) do @echo %i) & ")
-    assert shell_script("echo :)", "s").starts_with("echo :) & ")
-    assert parse_shell_state("3\r\nC:\\a b\r\n") == Option.Some((3i32, "C:\\a b"))
-    assert parse_shell_state("").is_none()
-}
-
-test "the posix script names the variables it is given" {
-    assert POSIX_SCRIPT.contains(LINE_VARIABLE) && POSIX_SCRIPT.contains(STATE_VARIABLE)
-    assert parse_shell_state("0\n/home/a b\n") == Option.Some((0i32, "/home/a b"))
-}
-
-test "the drawer renders output and its limits" {
+test "new, split and close" {
     provide { std.sys.Host } {
         let app = drawer_app()
-        assert render(mut app, 120, 40).contains("Interactive programs are not supported")
-        enter_line(mut app, "echo hi")
-        app.apply_terminal_report(output_report("hi\n"))
-        assert render(mut app, 120, 40).contains("Ctrl+C stops")
-        app.apply_terminal_report(exit_report(.Some(3), .None))
-        let frame = render(mut app, 120, 40)
-        assert frame.contains("C:\\work> echo hi")
-        assert frame.contains("Exited 3")
+        let first = active_id(app)
+        press_ctrl(mut app, 'n')
+        assert tab_count(app) == 2
+        let second = active_id(app)
+        assert second != first
+        press_ctrl(mut app, 'd')
+        let third = active_id(app)
+        assert tab_count(app) == 2 && third != second
+        press_ctrl(mut app, 'w')
+        assert active_id(app) == second
+        press_ctrl(mut app, 'w')
+        assert active_id(app) == first && tab_count(app) == 1
+        assert app.terminal_open
+        press_ctrl(mut app, 'w')
+        assert tab_count(app) == 0
+        assert !app.terminal_open && app.focus == .Composer
+        // The next time there is a new shell.
+        app.run_command("terminal.toggle")
+        assert active_id(app) > third
+    }
+}
+
+test "a tab holds four panes" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        for _ in 0..5 { app.run_command("terminal.split") }
+        let .Some((t, tab, _)) = app.active_pane_at() else { assert false; return }
+        assert app.terminal.threads[t].tabs[tab].panes.len() == MAX_SPLIT
+        assert app.terminal.notice.is_some()
+    }
+}
+
+test "without a thread there is no terminal" {
+    provide { std.sys.Host } {
+        let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), "C:\\work")
+        app.selected_thread = .None
+        app.run_command("terminal.toggle")
+        assert !app.terminal_open
+        assert app.status == Option.Some("Select a thread with a workspace before opening Terminal.")
+    }
+}
+
+test "a script runs in the first shell, which starts again for other variables" {
+    provide { std.sys.Host } {
+        let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), "C:\\work")
+        assert app.run_in_terminal("bun test", "C:\\work", [("A", "1")])
+        assert app.terminal_open && app.focus == .Terminal
+        assert pending_input(app) == "bun test\r"
+        let first = active_id(app)
+        set_running(mut app, false, "")
+        assert app.run_in_terminal("x", "C:\\work", [("A", "1")])
+        assert active_id(app) == first
+        assert pending_input(app) == "bun test\rx\r"
+        assert app.run_in_terminal("y", "C:\\work\\sub", [("A", "1")])
+        assert active_id(app) != first && tab_count(app) == 1
+        assert pending_input(app) == "y\r"
+        // Not typed into a running program.
+        set_running(mut app, true, "")
+        assert app.run_in_terminal("z", "C:\\work\\sub", [("A", "1")])
+        assert tab_count(app) == 2
+        assert pending_input(app) == "z\r"
+    }
+}
+
+test "enter starts an ended shell again" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        let first = active_id(app)
+        let .Some((t, tab, p)) = app.active_pane_at() else { assert false; return }
+        app.terminal.threads[t].tabs[tab].panes[p].status = .Exited(3)
+        assert render_text(mut app, 120, 40).contains("Exited 3")
+        press(mut app, .Char('a'))
+        assert pending_input(app) == ""
+        press(mut app, .Enter)
+        assert active_id(app) != first
+        let .Some(pane) = app.active_pane() else { assert false; return }
+        assert pane.status is .Starting
+    }
+}
+
+test "the drawer shows the screen, its colours and the buttons" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        set_running(mut app, false, "\x1b[32mgreen\x1b[0m plain \x1b[7mback\x1b[0m")
+        let text = render_text(mut app, 120, 40)
+        assert text.contains("Terminal")
+        assert text.contains("green plain back")
+        assert text.contains(" New ") && text.contains(" Split ") && text.contains(" Clear ") && text.contains("✕")
+        let .Some(pane) = app.active_pane() else { assert false; return }
+        let spans = screen_spans(pane.vt.view_row(0, 0), pane.area.cols, .None, app.palette)
+        assert spans[0].text == "green" && spans[0].fg == ui.tokens.PackedColor.indexed(2)
+        assert spans[1].fg == app.palette.text && spans[1].bg == app.palette.input
+        assert spans[2].fg == app.palette.input && spans[2].bg == app.palette.text
+        let width: u64 = 0
+        for s in spans { width += cells(s.text) }
+        assert width == pane.area.cols
+    }
+}
+
+test "buttons, tabs and panes can be clicked" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        let first = active_id(app)
+        let _ = render_text(mut app, 120, 40)
+        press_hit(mut app, .TerminalPart(.New))
+        assert tab_count(app) == 2
+        let _ = render_text(mut app, 120, 40)
+        press_hit(mut app, .TerminalPart(.Tab(0)))
+        assert active_id(app) == first
+        let _ = render_text(mut app, 120, 40)
+        press_hit(mut app, .TerminalPart(.Split))
+        assert active_id(app) != first
+        app.focus = .Composer
+        let _ = render_text(mut app, 120, 40)
+        press_hit(mut app, .TerminalPart(.Pane(0)))
+        assert active_id(app) == first && app.focus == .Terminal
+        let _ = render_text(mut app, 120, 40)
+        press_hit(mut app, .TerminalPart(.Close))
+        assert !app.terminal_open && tab_count(app) == 2
+    }
+}
+
+test "scrolling back, and typing returns to the newest row" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        let _ = render_text(mut app, 120, 40)
+        let .Some((t, tab, p)) = app.active_pane_at() else { assert false; return }
+        for i in 0..60 { set_running(mut app, false, "row $i.\r\n") }
+        let area = app.terminal.threads[t].tabs[tab].panes[p].area
+        assert handle_mouse(mut app, terminal.MOUSE_SCROLL_UP, 0, area.x, area.y)
+        assert app.terminal.threads[t].tabs[tab].panes[p].scroll == TERMINAL_WHEEL_ROWS
+        handle_key(mut app, Key { code: .Home, shift: true })
+        assert render_text(mut app, 120, 40).contains("row 0.")
+        press(mut app, .Char('x'))
+        assert app.terminal.threads[t].tabs[tab].panes[p].scroll == 0
+        assert render_text(mut app, 120, 40).contains("row 59.")
+    }
+}
+
+test "the mouse reaches a program that asks for it" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        let _ = render_text(mut app, 120, 40)
+        set_running(mut app, true, "\x1b[?1002;1006h")
+        let .Some(pane) = app.active_pane() else { assert false; return }
+        let area = pane.area
+        let x = area.x + 2
+        let y = area.y + 1
+        assert handle_mouse(mut app, terminal.MOUSE_PRESS, LEFT_BUTTON, x, y)
+        assert handle_mouse(mut app, terminal.MOUSE_DRAG, LEFT_BUTTON, x + 1, y)
+        // Let go outside: the program still hears of it, at its edge.
+        assert handle_mouse(mut app, terminal.MOUSE_RELEASE, LEFT_BUTTON, x + 1, 0)
+        assert handle_mouse(mut app, terminal.MOUSE_SCROLL_DOWN, 0, x, y)
+        assert pending_input(app) == "\x1b[<0;3;2M\x1b[<32;4;2M\x1b[<0;4;1m\x1b[<65;3;2M"
+    }
+}
+
+test "a paste is typed, or marked when the program wants that" {
+    provide { std.sys.Host } {
+        let app = drawer_app()
+        set_running(mut app, false, "")
+        handle_paste(mut app, "a\r\nb\x1b[201~c")
+        assert pending_input(app) == "a\rb[201~c" || pending_input(app) == "a\rbc"
+        let sent = pending_input(app).len()
+        set_running(mut app, false, "\x1b[?2004h")
+        handle_paste(mut app, "x\ny")
+        assert pending_input(app)[sent..pending_input(app).len()] == "\x1b[200~x\ry\x1b[201~"
+    }
+}
+
+test "keys as xterm sends them" {
+    assert key_bytes(Key { code: .Up }, true) == "\x1bOA"
+    assert key_bytes(Key { code: .Left, ctrl: true }, true) == "\x1b[1;5D"
+    assert key_bytes(Key { code: .Delete }, false) == "\x1b[3~"
+    assert key_bytes(Key { code: .F(1) }, false) == "\x1bOP"
+    assert key_bytes(Key { code: .F(5), shift: true }, false) == "\x1b[15;2~"
+    assert key_bytes(Key { code: .F(12) }, false) == "\x1b[24~"
+    assert key_bytes(Key { code: .Char('x'), alt: true }, false) == "\x1bx"
+    assert key_bytes(Key { code: .Char('a'), ctrl: true }, false) == "\x01"
+    // AltGr
+    assert key_bytes(Key { code: .Char('@'), ctrl: true, alt: true }, false) == "@"
+    assert key_bytes(Key { code: .Char(233) }, false) == "é"
+    assert key_bytes(Key { code: .Backspace }, false) == "\x7f"
+    assert mouse_bytes(0, true, 0, 1, ClickMods {}, false) == [0x1b, 91, 77, 35, 33, 34]
+}
+
+test "a shell does not get this program's settings" {
+    let env = shell_env([("PATH", "p"), ("T3CODE_HOME", "x"), ("vite_y", "x"), ("PORT", "1"), ("TERM", "dumb"), ("=C:", "C:\\")], [("A", "1")])
+    assert env == [("PATH", "p"), ("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("A", "1")]
+}
+
+test "which shells are tried" {
+    assert shell_candidates(true, "", "") == [["cmd.exe"]]
+    assert shell_candidates(false, "", "/bin/bash") == [["/bin/bash"], ["/bin/zsh", "-o", "nopromptsp"], ["/bin/sh"]]
+}
+
+test "exit codes keep their sign" {
+    assert exit_code(3) == 3
+    assert exit_code(0xC000013A) == -1073741510
+}
+
+/// Draw and pump until the active shell shows `wanted`, for at most 20 seconds.
+fn wait_for(mut app: AppState, wanted: str) -> bool needs { Pty, std.sys.Clock, std.tasks.Tasks } {
+    for _ in 0..800 {
+        app.pump_terminals()
+        if render_text(mut app, 120, 40).contains(wanted) { return true }
+        std.tasks.sleep(std.time.Duration { ns: 25_000_000 }) catch { _ => return false }
+    }
+    false
+}
+
+@timeout(ms: 90000)
+test "a real shell: output, resize, interrupt, exit and restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pty } {
+        let windows = std.os.target() == .Windows
+        let dir = std.path.resolve(".") catch { _ => "." }
+        let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), dir)
+        app.attach_shells()
+        defer Pty.close_all()
+        let show = if windows { "echo [%B1X%]" } else { "echo [$$B1X]" }
+        assert app.run_in_terminal(show, dir, [("B1X", "hello")])
+        assert wait_for(mut app, "[hello]")
+        // Ctrl+C ends a program, not the shell.
+        type_text(mut app, if windows { "ping -n 60 127.0.0.1" } else { "sleep 60" })
+        press(mut app, .Enter)
+        assert wait_for(mut app, "Running command")
+        // A program that is still starting would miss the interrupt.
+        if windows { assert wait_for(mut app, "TTL=") }
+        press_ctrl(mut app, 'c')
+        assert wait_for(mut app, "Running · pid")
+        // A narrower pane is a narrower console.
+        app.run_command("terminal.split")
+        assert wait_for(mut app, "Running · pid")
+        type_text(mut app, if windows { "mode con" } else { "echo Columns: $$(stty size | cut -d' ' -f2)" })
+        press(mut app, .Enter)
+        let .Some(pane) = app.active_pane() else { assert false; return }
+        let cols = pane.area.cols
+        assert wait_for(mut app, if windows { "${cols}" } else { "Columns: $cols" })
+        type_text(mut app, "exit 7")
+        press(mut app, .Enter)
+        assert wait_for(mut app, "Exited 7")
+        press(mut app, .Enter)
+        assert wait_for(mut app, "Running · pid")
     }
 }

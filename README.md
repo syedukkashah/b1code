@@ -172,12 +172,13 @@ mock. Codex models come from your account (`model/list`); the Claude list is typ
 
 ### Terminal drawer
 
-Ctrl+J opens a drawer that runs one command line at a time in `cmd.exe` on Windows or `/bin/sh` elsewhere, starting in the
-thread's project directory. `cd` lasts between commands; variables you set do not. Up, Down, PageUp, PageDown,
-Home and End scroll. Ctrl+C stops the running command and its child processes.
+Ctrl+J opens a drawer with a real shell on a pseudo-terminal (`%ComSpec%` on Windows, `$SHELL` elsewhere)
+in the thread's folder, so interactive programs, colours and resize work. Shells belong to their thread
+and survive closing the drawer. Ctrl+N opens another, Ctrl+D splits (up to four panes), Ctrl+W closes.
+Shift+PageUp and PageDown scroll back up to 5000 rows. Ctrl+C goes to the running program.
 
-It is not a full terminal: interactive programs (editors, REPLs, password prompts, pagers) are not
-supported. They get no input.
+Output is not kept across restarts of b1code, and text is not rewrapped when a pane changes width. The
+shells and their child processes end when b1code does (checked on Windows).
 
 ## Development
 

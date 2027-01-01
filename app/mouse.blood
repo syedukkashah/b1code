@@ -14,7 +14,7 @@ const RIGHT_BUTTON: u8 = 2
 pub enum Hit {
     None,
     // Panes
-    Sidebar, Timeline, Composer, Terminal, Diff(DiffHit),
+    Sidebar, Timeline, Composer, Terminal, TerminalPart(TerminalHit), Diff(DiffHit),
     /// A popup's border and inert rows: a click there does nothing.
     Popup,
     // Sidebar
@@ -109,6 +109,7 @@ pub fn handle_mouse(mut app: AppState, kind: u8, button: u8, col: u64, row: u64)
 pub fn handle_mouse_with(
     mut app: AppState, kind: u8, button: u8, col: u64, row: u64, mods: ClickMods,
 ) -> bool needs { std.sys.Clock } {
+    if app.terminal_mouse(kind, button, col, row, mods) { return true }
     if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
         handle_wheel(mut app, kind == terminal.MOUSE_SCROLL_UP, app.hits.at(col, row))
         return true
@@ -160,9 +161,6 @@ fn handle_wheel(mut app: AppState, up: bool, hit: Hit) needs { std.sys.Clock } {
         .Diff(_) => app.diff.scroll_by(up, WHEEL_ROWS)
         .View(_) => app.view_wheel(up)
         .FileItem(_) => { let _ = app.file_menu_key(key) }
-        .Terminal => {
-            app.terminal.scroll = if up { app.terminal.scroll + WHEEL_ROWS } else { sub_sat(app.terminal.scroll, WHEEL_ROWS) }
-        }
         _ => ()
     }
 }
@@ -215,6 +213,7 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         .ArchivedLink => app.open_archived()
         .Composer => { app.focus = .Composer }
         .Terminal => { app.focus = .Terminal }
+        .TerminalPart(part) => app.click_terminal(part)
         .Diff(part) => click_diff(mut app, part)
         // The open view's own entry closes it.
         .ViewLink(target) => app.open_main_view(if app.views.current == target { .Thread } else { target })

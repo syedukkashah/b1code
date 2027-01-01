@@ -12,7 +12,7 @@ namespace app
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
-        terminal.HostSys, terminal.TermWakeCtlSys, backend.SystemAgentProcess, MockProvider, HeldKeys, backend.DenyApprovals,
+        terminal.HostSys, terminal.TermWakeCtlSys, backend.SystemAgentProcess, MockProvider, HeldKeys, Pty, PtyNews, terminal.TermWakeSys, backend.DenyApprovals,
         // `wss://` servers. Blood has no audited TLS.
         http.DnsLookup, tls.Unaudited,
     } {

@@ -1,409 +1,588 @@
-// The terminal drawer's command runner. r1code sent the drawer to a server-side PTY; here each
-// line runs in its own shell (`cmd.exe` on Windows, `/bin/sh` elsewhere) with no console input, so interactive programs (editors, REPLs,
-// password prompts, pagers) are not supported.
+// The terminal drawer's shells: which there are, and what starts, feeds and ends them. Ported from the
+// drawer actions of t1code `apps/tui/src/ui.tsx` and the session handling of its server
+// (`apps/server/src/terminal/Layers/Manager.ts`).
 //
-// A worker task runs the commands and reports through a bounded channel, which the draw callback
-// drains on every tick. A command that floods output therefore waits for the UI, not the reverse.
+// t1code's drawer types whole lines into one shell per thread and has no split panes. This one sends
+// every key, so programs such as editors work, and has the tabs and split panes of t1code's web drawer.
+//
+// Event handlers only change the state here; `pump_terminals` then does what it asks of the
+// pseudo-terminals (pty.blood).
 namespace app
 
-const TERMINAL_ID: str = "drawer"
-/// The variable that carries the line. `cmd` keeps the code page it started with, so one `cmd`
-/// sets it and a second one runs the line. Delayed expansion hands the line over unparsed.
-const LINE_VARIABLE: str = "B1CODE_SHELL_LINE"
-const STATE_VARIABLE: str = "B1CODE_SHELL_STATE"
-/// The user's line, then the exit code and directory it left behind. `eval` keeps `cd` in this
-/// shell; a line that ends the shell, as `exit 3` does, writes nothing.
-const POSIX_SCRIPT: str = "eval \"$$B1CODE_SHELL_LINE\"; printf '%s\\n%s\\n' \"$$?\" \"$$PWD\" >\"$$B1CODE_SHELL_STATE\""
-/// Output is reported at least this often while a command writes.
-const REPORT_EVERY_NS: u64 = 80_000_000
-const REPORT_BYTES: u64 = 32_768
-/// Reports waiting for the UI before the running command is held back.
-const REPORT_QUEUE: u64 = 8
+/// As many as t1code's web drawer puts side by side.
+const MAX_SPLIT: u64 = 4
+/// The narrowest a split pane may get.
+const MIN_PANE_COLS: u64 = 20
+/// Output taken from one shell before drawing, so that a flood does not hold up the keys.
+const PUMP_BYTES: u64 = 262_144
+const PUMP_CHUNK: u64 = 32_768
+const TERMINAL_WHEEL_ROWS: u64 = 3
+/// Not for the shell: settings of this program and of the server t1code runs in.
+const HIDDEN_VARIABLES: [str; 3] = ["PORT", "ELECTRON_RENDERER_PORT", "ELECTRON_RUN_AS_NODE"]
+const HIDDEN_PREFIXES: [str; 3] = ["T3CODE_", "VITE_", "B1CODE_"]
 
-/// A command line for the worker. Ids grow, so a stop request can never hit a later command.
-pub struct ShellCommand { pub id: u64, pub line: str, pub cwd: str }
+pub enum PaneStatus { Starting, Running, Exited(i32), Killed, Failed }
 
-/// What the worker tells the UI.
-pub struct ShellReport {
-    pub event: input.TerminalEvent,
-    /// The shell's directory when the command ended.
-    pub cwd: Option<str> = .None,
-}
+/// Where a pane was last drawn, in screen cells.
+@derive(Copy, Eq, Show)
+struct PaneArea { x: u64 = 0, y: u64 = 0, cols: u64 = 0, rows: u64 = 0 }
 
-/// The drawer's state.
-pub struct TerminalDrawer {
-    pub session: Option<input.TerminalSession> = .None,
-    /// Where the next command runs, and the project directory it started from.
-    pub cwd: str = "",
-    pub project_dir: str = "",
-    /// Rows scrolled up from the newest output.
+pub struct TerminalPane {
+    pub id: u64,
+    /// The pseudo-terminal, or 0.
+    pty: i32 = 0,
+    pub status: PaneStatus = .Starting,
+    pub pid: i64 = 0,
+    /// The shell runs something.
+    pub busy: bool = false,
+    pub cwd: str,
+    /// Variables this shell gets besides the inherited ones.
+    pub env: Vec<(str, str)>,
+    pub vt: Vt,
+    /// How many rows above the newest the view is.
     pub scroll: u64 = 0,
-    pub running: Option<u64> = .None,
-    pub next_id: u64 = 1,
-    /// The command the event loop must hand to the worker next.
-    pub queued: Option<ShellCommand> = .None,
-    /// The newest command the user asked to stop.
-    pub stop_id: u64 = 0,
+    /// Typed, and not sent yet.
+    pub input: Vec<u8> = [],
+    area: PaneArea = PaneArea {},
+    /// The columns and rows the shell was told.
+    told_cols: u64 = 0,
+    told_rows: u64 = 0,
 }
 
-// --- State ---
+pub struct TerminalTab { pub panes: Vec<TerminalPane>, pub active: u64 = 0 }
 
-/// Follow the selected thread's project. `cd` lasts until another project is selected.
-fn AppState.sync_terminal_dir(mut app: AppState) {
-    if app.terminal.running.is_some() { return }
-    let dir = if app.active_thread() is .Some(thread) {
-        app.thread_cwd(thread.id)
-    } else if app.engine.model().project(app.selected_project.clone() ?? "") is .Some(project) {
-        project.workspace_root.clone()
-    } else {
-        "."
-    }
-    if dir != app.terminal.project_dir {
-        app.terminal.cwd = dir.clone()
-        app.terminal.project_dir = dir
-    }
+pub struct ThreadTerminals { pub thread_id: str, pub tabs: Vec<TerminalTab> = [], pub active: u64 = 0 }
+
+/// The drawer's state. Shells belong to a thread and live on while the drawer is hidden.
+pub struct TerminalDrawer {
+    pub threads: Vec<ThreadTerminals> = [],
+    /// The thread the drawer was opened for. Another one hides it, as in t1code.
+    shown: Option<str> = .None,
+    /// t1code's line under the title.
+    pub notice: Option<str> = .None,
+    next_id: u64 = 1,
+    /// Pseudo-terminals to end.
+    ended: Vec<i32> = [],
+    /// Shells to try in turn: a program and its arguments.
+    shells: Vec<Vec<str>> = [],
+    env: Vec<(str, str)> = [],
+    /// The mouse button a program in the active pane was told about.
+    held_button: Option<u64> = .None,
 }
 
-/// Queue the typed line. A line typed while a command runs stays in the input.
-fn AppState.submit_terminal(mut app: AppState) {
-    if app.terminal.running.is_some() {
-        app.status = .Some("A command is running. Ctrl+C stops it")
-        return
-    }
-    if app.remote.is_on() {
-        app.status = .Some("The terminal works on this computer only: /disconnect first")
-        return
-    }
-    let line = app.terminal_input.trim().clone()
-    app.terminal_input = ""
-    if line.is_empty() { return }
-    app.sync_terminal_dir()
-    let id = app.terminal.next_id
-    app.terminal.next_id += 1
-    app.terminal.running = .Some(id)
-    app.terminal.scroll = 0
-    let cwd = app.terminal.cwd.clone()
-    app.apply_terminal_report(ShellReport {
-        event: .Output { terminal_id: TERMINAL_ID, created_at: "", data: "${plain(cwd)}> ${plain(line)}\n" },
-    })
-    if std.mem.take(mut app.terminal.session) is .Some(session) {
-        let next = session.clone()
-        next.status = "running"
-        next.has_running_subprocess = true
-        next.exit_code = .None
-        next.error = .None
-        app.terminal.session = .Some(next)
-    }
-    app.terminal.queued = .Some(ShellCommand { id, line, cwd })
-}
+// --- Shell and environment ---
 
-/// Ask the worker to stop the running command. False when the key is not the drawer's to handle.
-fn AppState.stop_terminal_command(mut app: AppState) -> bool {
-    if app.focus != .Terminal || !app.terminal_open { return false }
-    let .Some(id) = app.terminal.running else { return false }
-    app.terminal.stop_id = id
-    app.status = .Some("Stopping command")
-    true
-}
-
-/// Fold one worker report into the drawer.
-fn AppState.apply_terminal_report(mut app: AppState, report: ShellReport) {
-    match report.event {
-        .Output { data, .. } => {
-            // Keep the rows on screen still while the user reads older output.
-            if app.terminal.scroll > 0 { app.terminal.scroll += std.bytes.count_byte(data, 10) }
-        }
-        .Exited { .. } => {
-            app.terminal.running = .None
-            if app.status == Option.Some("Stopping command") { app.status = .Some("Command stopped") }
-        }
-        .Error { .. } => {
-            app.terminal.running = .None
-            // The directory may be gone; start again from the project.
-            app.terminal.cwd = app.terminal.project_dir.clone()
-        }
-        _ => ()
-    }
-    if report.cwd is .Some(cwd) { app.terminal.cwd = cwd.clone() }
-    let session = std.mem.take(mut app.terminal.session)
-    app.terminal.session = .Some(input.apply_terminal_event(move session, report.event))
-}
-
-/// Apply every report that has arrived.
-fn AppState.drain_terminal(mut app: AppState, reports: std.sync.Channel<ShellReport>) {
-    loop {
-        let report = reports.try_recv() catch { _ => break }
-        app.apply_terminal_report(report)
-    }
-}
-
-/// Hand the drawer's requests to the worker.
-fn AppState.send_terminal_requests(
-    mut app: AppState,
-    commands: std.sync.Channel<ShellCommand>,
-    stop: std.sync.Atomic<u64>,
-) {
-    if std.mem.take(mut app.terminal.queued) is .Some(command) {
-        // The channel is unbounded and closes only after the loop ends.
-        let _ = commands.try_send(ShellCommand { id: command.id, line: command.line.clone(), cwd: command.cwd.clone() })
-    }
-    stop.store(app.terminal.stop_id, .Release)
-}
-
-// --- Rendering ---
-
-/// What a terminal shows for a line: a carriage return starts the line over, as progress bars do.
-fn visible_line(raw: str) -> str {
-    let shown = ""
-    for part in raw.split("\r") {
-        if !part.is_empty() { shown = part.clone() }
-    }
-    plain(shown.replace("\t", "    "))
-}
-
-/// Cut a line into rows of `width` cells, keeping its spacing.
-fn hard_wrap(line: str, width: u64) -> Vec<str> {
-    let limit = std.num.max(width, 1)
-    let rows: Vec<str> = []
-    let row = ""
-    let used: u64 = 0
-    // One pass: a line can be as long as the whole scrollback.
-    for c in line.chars() {
-        let wide = if c < 128 { 1 } else {
-            let one = ""
-            one.push_char(c)
-            cells(one)
-        }
-        if used + wide > limit && used > 0 {
-            rows.push(row)
-            row = ""
-            used = 0
-        }
-        row.push_char(c)
-        used += wide
-    }
-    rows.push(row)
-    rows
-}
-
-/// The `height` rows that end `scroll` rows above the newest one, and the scroll clamped to the
-/// output. Only the rows it needs are wrapped.
-fn output_rows(output: str, width: u64, height: u64, scroll: u64) -> (Vec<str>, u64) {
-    let lines = output.split("\n")
-    let wanted = height + scroll
-    // Newest first.
-    let rows: Vec<str> = []
-    let i = lines.len()
-    // The text after a final newline is not a row yet.
-    if i > 0 && lines[i - 1].is_empty() { i -= 1 }
-    while i > 0 && rows.len() < wanted {
-        i -= 1
-        let wrapped = hard_wrap(visible_line(lines[i]), width)
-        let j = wrapped.len()
-        while j > 0 {
-            j -= 1
-            rows.push(wrapped[j].clone())
-        }
-    }
-    let from = std.num.min(scroll, sub_sat(rows.len(), height))
-    let shown: Vec<str> = []
-    let k = std.num.min(from + height, rows.len())
-    while k > from {
-        k -= 1
-        shown.push(rows[k].clone())
-    }
-    (shown, from)
-}
-
-fn terminal_lines(mut app: AppState, width: u64, height: u64) -> Vec<Line> {
-    app.sync_terminal_dir()
-    let palette = app.palette
-    let border = if app.focus == .Terminal { palette.accent } else { palette.border }
-    let inner = sub_sat(width, 2)
-    let inner_rows = sub_sat(height, 2)
-    let running = app.terminal.running.is_some()
-    let typed = plain(app.terminal_input)
-    let prompt = hard_wrap(if running { "$typed$CARET" } else { "${plain(app.terminal.cwd)}> $typed$CARET" }, inner)
-    // A long line shows its end, where the caret is.
-    let prompt_rows = std.num.min(prompt.len(), std.num.max(inner_rows / 2, 1))
-
-    let output = if app.terminal.session is .Some(session) { session.output.clone() } else { "${terminal_hint()}\n" }
-    let (rows, scroll) = output_rows(output, inner, sub_sat(inner_rows, prompt_rows), app.terminal.scroll)
-    app.terminal.scroll = scroll
-    let body: Vec<Line> = []
-    for row in rows { body.push(line_of(span(row, palette.subtle))) }
-    for i in prompt.len() - prompt_rows..prompt.len() { body.push(line_of(span(prompt[i], palette.text))) }
-
-    let title = " Terminal · ${input.format_terminal_status(app.terminal.session)} "
-    if running { title.push("· Ctrl+C stops ") }
-    if scroll > 0 { title.push("· $scroll rows up ") }
-    boxed(.Some(span(title, palette.muted)), body, width, height, border, palette.input)
-}
-
-// --- Worker ---
-
-/// What every command shares.
-struct ShellSetup {
-    exe: str,
-    /// Where a finished command hands back its exit code and directory.
-    state_path: str,
-    env: Vec<str>,
-}
-
-fn terminal_hint() -> str {
-    let shell = if std.os.target() == .Windows { "cmd.exe" } else { "/bin/sh" }
-    "Runs one command at a time in $shell. Interactive programs are not supported."
-}
-
-fn shell_setup() -> ShellSetup needs { std.sys.Env, std.sys.Process } {
+/// The process environment as `NAME=value` entries.
+fn inherited_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for entry in std.sys.Env.vars() {
         // Windows keeps per-drive directories in names that start with `=`.
         if !entry.0.is_empty() && !entry.0.starts_with("=") { env.push("${entry.0}=${entry.1}") }
     }
-    let pid = std.sys.Process.pid()
-    if std.os.target() == .Windows {
-        let exe = env_or("COMSPEC", "C:\\Windows\\System32\\cmd.exe")
-        return ShellSetup { exe, state_path: "${env_or("TEMP", ".")}\\b1code-shell-$pid.txt", env }
+    env
+}
+
+fn is_hidden_variable(name: str) -> bool {
+    let upper = name.upper()
+    for prefix in HIDDEN_PREFIXES { if upper.starts_with(prefix) { return true } }
+    for hidden in HIDDEN_VARIABLES { if upper == hidden { return true } }
+    false
+}
+
+/// A shell's environment: the inherited one without this program's own settings, then `extra`.
+fn shell_env(inherited: Vec<(str, str)>, extra: Vec<(str, str)>) -> Vec<(str, str)> {
+    let added: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
+    for entry in extra {
+        added = added.filter { old => old.0 != entry.0 }
+        added.push((entry.0.clone(), entry.1.clone()))
     }
-    // Not `/tmp`: another user could put a link under a name they can guess.
-    let dir = env_or("XDG_RUNTIME_DIR", env_or("HOME", "."))
-    ShellSetup { exe: "/bin/sh", state_path: "$dir/.b1code-shell-$pid", env }
-}
-
-/// Run queued commands one at a time until `commands` closes. Cancelling the task kills the
-/// running command.
-fn run_shell_commands(
-    setup: ShellSetup,
-    commands: std.sync.Channel<ShellCommand>,
-    reports: std.sync.Channel<ShellReport>,
-    stop: std.sync.Atomic<u64>,
-) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    loop {
-        let command = commands.recv() catch { _ => break }
-        run_shell_command(setup, command, reports, stop)
-        std.sys.Fs.remove(setup.state_path) catch { _ => () }
+    let ignores_case = std.os.target() == .Windows
+    let env: Vec<(str, str)> = []
+    for entry in inherited {
+        if entry.0.is_empty() || entry.0.starts_with("=") || is_hidden_variable(entry.0) { continue }
+        let name = entry.0.clone()
+        let replaced = added.any { new => new.0 == name || (ignores_case && new.0.upper() == name.upper()) }
+        if !replaced { env.push((entry.0.clone(), entry.1.clone())) }
     }
-    std.sys.Fs.remove(setup.state_path) catch { _ => () }
+    env.append_move(move added)
+    env
 }
 
-/// The user's line, then the exit code and directory it left behind written to `state_path`. `cd`
-/// itself resets the exit code, hence the separate `echo`; `call` delays its expansion until the
-/// line has run.
-fn shell_script(line: str, state_path: str) -> str {
-    // An open quote would swallow the suffix and print it.
-    if std.bytes.count_byte(line, 34) % 2 == 1 { return line.clone() }
-    // Without parentheses the suffix would join the body of a `for` or `if`.
-    let word = line.lower()
-    let compound = word.starts_with("for ") || word.starts_with("if ")
-    let balanced = std.bytes.count_byte(line, 40) == std.bytes.count_byte(line, 41)
-    let body = if compound && balanced { "($line)" } else { line.clone() }
-    "$body & call >\"$state_path\" echo %^errorlevel%& cd >>\"$state_path\""
+/// The shells to try, the preferred one first.
+fn shell_candidates(windows: bool, comspec: str, shell: str) -> Vec<Vec<str>> {
+    if windows { return [[if comspec.is_empty() { "cmd.exe" } else { comspec.clone() }]] }
+    let found: Vec<Vec<str>> = []
+    for path in [shell.trim().clone(), "/bin/zsh", "/bin/bash", "/bin/sh"] {
+        if path.is_empty() || (found.any { old => old[0] == path }) { continue }
+        // zsh marks output without a final newline, which garbles the first prompt.
+        found.push(if path.ends_with("/zsh") { [path.clone(), "-o", "nopromptsp"] } else { [path.clone()] })
+    }
+    found
 }
 
-/// Parse what `shell_script` wrote.
-fn parse_shell_state(text: str) -> Option<(i32, str)> {
-    let lines = text.lines()
-    if lines.len() < 2 || lines[1].trim().is_empty() { return .None }
-    let at: u64 = 0
-    // Windows codes such as 0xC000013A print as negative numbers.
-    let code = std.bytes.parse_i64(lines[0].trim(), 10, mut at) catch { _ => return .None }
-    if code < -2_147_483_648 || code > 2_147_483_647 { return .None }
-    .Some((code.to_i32(), lines[1].trim().clone()))
+fn AppState.attach_shells(mut app: AppState) needs { std.sys.Env } {
+    app.terminal.shells = shell_candidates(std.os.target() == .Windows, env_or("COMSPEC", ""), env_or("SHELL", ""))
+    app.terminal.env = std.sys.Env.vars()
 }
 
-/// How much of `pending` to report now. Holding back an unfinished line keeps escape sequences
-/// and characters whole across reports; a prompt or progress line is sent once output pauses.
-fn reportable(pending: [u8], paused: bool) -> u64 {
-    if paused { return pending.len() }
-    let i = pending.len()
+// --- Finding panes ---
+
+/// Whether any shell runs something. The git state is read again when this changes.
+fn TerminalDrawer.is_busy(drawer: TerminalDrawer) -> bool {
+    drawer.threads.any { thread => thread.tabs.any { tab => tab.panes.any { pane => pane.busy } } }
+}
+
+fn AppState.terminals_at(app: AppState) -> Option<u64> {
+    let .Some(id) = app.selected_thread else { return .None }
+    app.terminal.threads.find_index { entry => entry.thread_id == id }
+}
+
+/// Thread, tab and pane index of the pane that has the keyboard.
+fn AppState.active_pane_at(app: AppState) -> Option<(u64, u64, u64)> {
+    let .Some(t) = app.terminals_at() else { return .None }
+    let tab = app.terminal.threads[t].active
+    if tab >= app.terminal.threads[t].tabs.len() { return .None }
+    .Some((t, tab, app.terminal.threads[t].tabs[tab].active))
+}
+
+fn AppState.active_pane(app: AppState) -> Option<view TerminalPane> {
+    let .Some((t, tab, pane)) = app.active_pane_at() else { return .None }
+    .Some(app.terminal.threads[t].tabs[tab].panes[pane])
+}
+
+fn TerminalPane.is_live(pane: TerminalPane) -> bool { pane.status is .Starting | .Running }
+
+/// Whether keys go to a program rather than to a shell's prompt.
+fn TerminalPane.in_program(pane: TerminalPane) -> bool { pane.status is .Running && (pane.busy || pane.vt.in_full_screen()) }
+
+// --- Opening and closing ---
+
+/// The folder and variables of a new shell in the selected thread, or why there can be none.
+fn AppState.shell_place(app: AppState) -> Result<(str, Vec<(str, str)>), str> {
+    if app.remote.is_on() { return .Err("The terminal works on this computer only: /disconnect first") }
+    let .Some(thread) = app.active_thread() else { return .Err("Select a thread with a workspace before opening Terminal.") }
+    let cwd = app.thread_cwd(thread.id)
+    let root = cwd.clone()
+    if app.engine.model().project(thread.project_id) is .Some(project) { root = project.workspace_root.clone() }
+    .Ok((cwd, [("T3CODE_PROJECT_ROOT", root)]))
+}
+
+fn AppState.new_pane(mut app: AppState, cwd: str, env: Vec<(str, str)>) -> TerminalPane {
+    let id = app.terminal.next_id
+    app.terminal.next_id += 1
+    TerminalPane { id, cwd: cwd.clone(), env: env.clone(), vt: Vt.new(80, 24) }
+}
+
+/// Show the drawer with at least one shell and give it the keyboard. False, with a status, if it cannot.
+fn AppState.open_terminal(mut app: AppState) -> bool {
+    let (cwd, env) = match app.shell_place() {
+        .Ok(place) => place
+        .Err(message) => {
+            app.status = .Some(message)
+            return false
+        }
+    }
+    let .Some(id) = app.selected_thread.clone() else { return false }
+    if app.in_view() { app.return_to_thread_view() }
+    app.overlay = .None
+    if app.terminals_at().is_none() { app.terminal.threads.push(ThreadTerminals { thread_id: id.clone() }) }
+    let .Some(t) = app.terminals_at() else { return false }
+    if app.terminal.threads[t].tabs.is_empty() {
+        let pane = app.new_pane(cwd, env)
+        app.terminal.threads[t].tabs.push(TerminalTab { panes: [move pane] })
+        app.terminal.threads[t].active = 0
+    }
+    app.terminal.notice = .None
+    app.terminal.shown = .Some(id)
+    app.terminal_open = true
+    app.focus = .Terminal
+    true
+}
+
+fn AppState.hide_terminal(mut app: AppState, status: str) {
+    app.terminal_open = false
+    app.terminal.held_button = .None
+    app.focus = .Composer
+    app.status = .Some(status.clone())
+}
+
+fn AppState.toggle_terminal(mut app: AppState) {
+    if app.terminal_open { app.hide_terminal("Terminal hidden") } else { let _ = app.open_terminal() }
+}
+
+/// A shell of its own in a new tab.
+fn AppState.new_terminal(mut app: AppState) {
+    let before = app.active_pane_at().is_some()
+    if !app.open_terminal() || !before { return }
+    let .Ok((cwd, env)) = app.shell_place() else { return }
+    let .Some(t) = app.terminals_at() else { return }
+    let pane = app.new_pane(cwd, env)
+    app.terminal.threads[t].tabs.push(TerminalTab { panes: [move pane] })
+    app.terminal.threads[t].active = app.terminal.threads[t].tabs.len() - 1
+}
+
+/// Another shell beside the active one.
+fn AppState.split_terminal(mut app: AppState) {
+    let before = app.active_pane_at().is_some()
+    if !app.open_terminal() || !before { return }
+    let .Ok((cwd, env)) = app.shell_place() else { return }
+    let .Some((t, tab, at)) = app.active_pane_at() else { return }
+    let count: u64 = 0
+    let cols: u64 = 0
+    for pane in app.terminal.threads[t].tabs[tab].panes {
+        count += 1
+        cols += pane.area.cols
+    }
+    // Not drawn yet: the width is not known, and the limit on the count is enough.
+    if count >= MAX_SPLIT || (cols > 0 && cols / (count + 1) < MIN_PANE_COLS) {
+        app.terminal.notice = .Some("No room for another split pane.")
+        return
+    }
+    let pane = app.new_pane(cwd, env)
+    app.terminal.threads[t].tabs[tab].panes.insert(at + 1, move pane) catch { _ => return }
+    app.terminal.threads[t].tabs[tab].active = at + 1
+}
+
+/// End the active shell. The drawer goes with the last one.
+fn AppState.close_terminal(mut app: AppState) {
+    if app.focus != .Terminal { return app.hide_terminal("Terminal hidden") }
+    let .Some((t, tab, at)) = app.active_pane_at() else { return app.hide_terminal("Terminal hidden") }
+    app.terminal.notice = .None
+    app.terminal.held_button = .None
+    let pane = app.terminal.threads[t].tabs[tab].panes.remove(at) catch { _ => return }
+    if pane.pty != 0 { app.terminal.ended.push(pane.pty) }
+    if !app.terminal.threads[t].tabs[tab].panes.is_empty() {
+        app.terminal.threads[t].tabs[tab].active = sub_sat(at, 1)
+        return
+    }
+    let _ = app.terminal.threads[t].tabs.remove(tab) catch { _ => return }
+    app.terminal.threads[t].active = sub_sat(tab, 1)
+    if app.terminal.threads[t].tabs.is_empty() { app.hide_terminal("Terminal closed") }
+}
+
+fn AppState.clear_terminal(mut app: AppState) {
+    let .Some((t, tab, at)) = app.active_pane_at() else { return }
+    app.terminal.threads[t].tabs[tab].panes[at].vt.clear_history()
+    app.terminal.threads[t].tabs[tab].panes[at].scroll = 0
+    app.terminal.notice = .Some("Terminal cleared")
+}
+
+/// Start the shell of pane `at` again, in `cwd` with `env`.
+fn AppState.restart_pane(mut app: AppState, at: (u64, u64, u64), cwd: str, env: Vec<(str, str)>) {
+    let pane = app.new_pane(cwd, env)
+    let (t, tab, p) = at
+    let old = app.terminal.threads[t].tabs[tab].panes.replace(p, move pane) catch { _ => return }
+    if old.pty != 0 { app.terminal.ended.push(old.pty) }
+    app.terminal.held_button = .None
+    app.terminal.notice = .None
+}
+
+/// Type `command` into the thread's first terminal and press Enter: how a project script runs.
+/// `env` is added to the shell's variables. Its shell is started again when it ran in another folder or
+/// with other variables; a new tab opens when it is busy, as in t1code's web drawer.
+/// Returns false, with a status, when it cannot run.
+fn AppState.run_in_terminal(mut app: AppState, command: str, cwd: str, env: Vec<(str, str)>) -> bool {
+    if !app.open_terminal() { return false }
+    let .Some(t) = app.terminals_at() else { return false }
+    app.terminal.threads[t].active = 0
+    app.terminal.threads[t].tabs[0].active = 0
+    let busy = app.terminal.threads[t].tabs[0].panes[0].in_program()
+    if busy {
+        let pane = app.new_pane(cwd, env)
+        app.terminal.threads[t].tabs.push(TerminalTab { panes: [move pane] })
+        app.terminal.threads[t].active = app.terminal.threads[t].tabs.len() - 1
+    } else {
+        let pane = app.terminal.threads[t].tabs[0].panes[0]
+        let same = pane.is_live() && pane.cwd == cwd && pane.env == env
+        if !same { app.restart_pane((t, 0, 0), cwd, env) }
+    }
+    app.type_in_terminal("$command\r")
+    true
+}
+
+/// Before drawing: hide the drawer of another thread, and end the shells of deleted threads.
+fn AppState.settle_terminal(mut app: AppState) {
+    if app.terminal_open && app.terminal.shown != app.selected_thread {
+        app.terminal_open = false
+        app.terminal.notice = .None
+        app.terminal.held_button = .None
+        if app.focus == .Terminal { app.focus = .Composer }
+    }
+    // A server's threads are not in the local model.
+    if app.remote.is_on() { return }
+    let i = app.terminal.threads.len()
     while i > 0 {
-        if pending[i - 1] == 10 { return i }
         i -= 1
+        if app.engine.model().thread(app.terminal.threads[i].thread_id).is_some() { continue }
+        let gone = app.terminal.threads.remove(i) catch { _ => return }
+        for tab in gone.tabs { for pane in tab.panes { if pane.pty != 0 { app.terminal.ended.push(pane.pty) } } }
     }
-    if pending.len() >= REPORT_BYTES { pending.len() } else { 0 }
 }
 
-fn report_output(reports: std.sync.Channel<ShellReport>, bytes: [u8]) {
-    if bytes.len() == 0 { return }
-    let data = std.text.from_utf8_lossy(bytes)
-    let _ = reports.send(ShellReport { event: .Output { terminal_id: TERMINAL_ID, created_at: "", data } })
+// --- Keys, paste and mouse ---
+
+fn AppState.type_in_terminal(mut app: AppState, text: str) {
+    let .Some((t, tab, at)) = app.active_pane_at() else { return }
+    for b in std.bytes.of_str(text) { app.terminal.threads[t].tabs[tab].panes[at].input.push(b) }
+    app.terminal.threads[t].tabs[tab].panes[at].scroll = 0
+    app.terminal.notice = .None
 }
 
-fn run_shell_command(
-    setup: ShellSetup,
-    request: ShellCommand,
-    reports: std.sync.Channel<ShellReport>,
-    stop: std.sync.Atomic<u64>,
-) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    let command = std.sys.command(setup.exe)
-    let env = setup.env.clone()
-    if std.os.target() == .Windows {
-        command.raw_win_args = .Some("/d /v:on /s /c \">nul chcp 65001& cmd /d /v:off /s /c \"!$LINE_VARIABLE!\"\"")
-        env.push("$LINE_VARIABLE=${shell_script(request.line, setup.state_path)}")
-    } else {
-        command.args = ["-c", POSIX_SCRIPT.clone()]
-        env.push("$LINE_VARIABLE=${request.line}")
-        env.push("$STATE_VARIABLE=${setup.state_path}")
-    }
-    command.env = .Some(env)
-    command.cwd = request.cwd.clone()
-    let options = std.sys.SpawnOptions.piped()
-    options.stdin = .Null
-    options.stderr = .MergeStdout
-    let child = try { std.sys.spawn_io(command, options)? } catch {
-        e => {
-            let message = "could not start in ${request.cwd}: ${e.kind.message()}"
-            let _ = reports.send(ShellReport { event: .Error { terminal_id: TERMINAL_ID, created_at: "", message } })
-            return
-        }
-    }
-    let pending = std.bytes.Bytes.new()
-    let reported_at = std.sys.Clock.now()
-    let ended = false
-    while !ended && stop.load(.Acquire) < request.id {
-        let paused = false
-        try {
-            if child.read_stdout_within(mut pending, REPORT_EVERY_NS)? == 0 { ended = true }
-        } catch {
-            e => {
-                if e.kind != .TimedOut {
-                    // The read failed or the task was cancelled.
-                    break
-                }
-                paused = true
-            }
-        }
-        let now = std.sys.Clock.now()
-        if !paused && !ended && pending.len() < REPORT_BYTES && now - reported_at < REPORT_EVERY_NS { continue }
-        let bytes: Vec<u8> = pending.view_of().to_vec()
-        let count = reportable(bytes, paused || ended)
-        report_output(reports, bytes[0..count])
-        pending.consume(count)
-        reported_at = now
-    }
+fn AppState.scroll_terminal(mut app: AppState, at: (u64, u64, u64), up: bool, rows: u64) {
+    let (t, tab, p) = at
+    let most = app.terminal.threads[t].tabs[tab].panes[p].vt.max_scroll()
+    let scroll = app.terminal.threads[t].tabs[tab].panes[p].scroll
+    app.terminal.threads[t].tabs[tab].panes[p].scroll = if up { std.num.min(scroll + rows, most) } else { sub_sat(scroll, rows) }
+}
 
-    let code: Option<i32> = .None
-    let cwd: Option<str> = .None
-    if ended {
-        code = try {
-            match std.sys.IoChild.close_exit(move child)? {
-                .Code { code } => .Some(code.to_i32())
-                _ => .None
+/// Ctrl+C in the drawer interrupts what the shell runs. False when the key is not the drawer's.
+fn AppState.interrupt_terminal(mut app: AppState) -> bool {
+    if app.focus != .Terminal || !app.terminal_open || app.overlay != .None || app.approval.is_some() { return false }
+    let live = if app.active_pane() is .Some(pane) { pane.is_live() } else { false }
+    if live { app.type_in_terminal("\x03") }
+    live
+}
+
+/// A key while the drawer has the keyboard. False when it means something else: at a prompt, Escape goes
+/// back to the composer as in t1code. A program gets every key.
+fn AppState.terminal_key(mut app: AppState, key: Key) -> bool {
+    let .Some(at) = app.active_pane_at() else { return false }
+    let .Some(pane) = app.active_pane() else { return false }
+    let live = pane.is_live()
+    let in_program = pane.in_program()
+    let page = std.num.max(sub_sat(pane.vt.rows, 1), 1)
+    let most = pane.vt.max_scroll()
+    let app_cursor = pane.vt.app_cursor
+    let plain_key = !key.ctrl && !key.alt && !key.shift
+    if key.code == .Esc && plain_key && !in_program { return false }
+    if (key.shift && !key.ctrl && !key.alt) || (plain_key && !in_program) {
+        match key.code {
+            .PageUp => {
+                app.scroll_terminal(at, true, page)
+                return true
             }
-        } catch { _ => .None }
-        // Missing when the line itself ended the shell, as `exit 3` does.
-        let state = std.sys.Fs.read_text(setup.state_path) catch { _ => "" }
-        if parse_shell_state(state) is .Some(found) {
-            code = .Some(found.0)
-            cwd = .Some(found.1.clone())
+            .PageDown => {
+                app.scroll_terminal(at, false, page)
+                return true
+            }
+            .Home | .End if key.shift => {
+                app.scroll_terminal(at, key.code == .Home, most)
+                return true
+            }
+            _ => ()
         }
-    } else {
-        // Ends the whole process tree.
-        std.sys.IoChild.abort(move child)
-        report_output(reports, pending.view_of())
-        report_output(reports, "^C\n")
     }
-    let event = input.TerminalEvent.Exited { terminal_id: TERMINAL_ID, created_at: "", exit_code: code, exit_signal: .None }
-    let _ = reports.send(ShellReport { event, cwd })
+    if !live {
+        if key.code == .Tab || key.code == .BackTab { return false }
+        if key.code == .Enter {
+            let (t, tab, p) = at
+            let cwd = app.terminal.threads[t].tabs[tab].panes[p].cwd.clone()
+            let env = app.terminal.threads[t].tabs[tab].panes[p].env.clone()
+            app.restart_pane(at, cwd, env)
+        }
+        return true
+    }
+    let bytes = key_bytes(key, app_cursor)
+    if !bytes.is_empty() { app.type_in_terminal(bytes) }
+    true
+}
+
+fn AppState.paste_in_terminal(mut app: AppState, text: str) {
+    let .Some(pane) = app.active_pane() else { return }
+    if !pane.is_live() { return }
+    let bracketed = pane.vt.bracketed_paste
+    app.type_in_terminal(paste_bytes(text, bracketed))
+}
+
+/// The pane drawn at a screen cell.
+fn AppState.pane_under(app: AppState, col: u64, row: u64) -> Option<u64> {
+    let .Some((t, tab, _)) = app.active_pane_at() else { return .None }
+    app.terminal.threads[t].tabs[tab].panes.find_index { pane =>
+        let a = pane.area
+        col >= a.x && col < a.x + a.cols && row >= a.y && row < a.y + a.rows
+    }
+}
+
+/// A mouse event over a pane, or after a press in one. False when it is not for a program or the view.
+fn AppState.terminal_mouse(mut app: AppState, kind: u8, button: u8, col: u64, row: u64, mods: ClickMods) -> bool {
+    if !app.terminal_open || app.in_view() || app.overlay != .None || app.approval.is_some() { return false }
+    if app.sidebar.popup != SidebarPopup.None { return false }
+    let .Some((t, tab, active)) = app.active_pane_at() else { return false }
+    let held = app.terminal.held_button
+    let over = app.pane_under(col, row)
+    let p = if held.is_some() { active } else { over ?? return false }
+    let wheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+    let pane = app.terminal.threads[t].tabs[tab].panes[p]
+    let area = pane.area
+    let mode = pane.vt.mouse
+    let sgr = pane.vt.sgr_mouse
+    let app_cursor = pane.vt.app_cursor
+    let full_screen = pane.vt.in_full_screen()
+    let live = pane.is_live()
+    let up = kind == terminal.MOUSE_SCROLL_UP
+    if !live || mode == .Off {
+        app.terminal.held_button = .None
+        if !wheel { return false }
+        if live && full_screen {
+            // As xterm does: the wheel moves a full-screen program that does not know the mouse.
+            let arrow = key_bytes(Key { code: if up { .Up } else { .Down } }, app_cursor)
+            app.send_to_pane((t, tab, p), std.bytes.of_str(std.text.repeat(arrow, TERMINAL_WHEEL_ROWS)))
+        } else {
+            app.scroll_terminal((t, tab, p), up, TERMINAL_WHEEL_ROWS)
+        }
+        return true
+    }
+    let code: u64 = if wheel {
+        if up { 64 } else { 65 }
+    } else if kind == terminal.MOUSE_PRESS {
+        if button > 2 { return false }
+        app.terminal.threads[t].tabs[tab].active = p
+        app.focus = .Terminal
+        app.terminal.held_button = .Some(button.to_u64())
+        button.to_u64()
+    } else if kind == terminal.MOUSE_RELEASE {
+        let .Some(released) = held else { return false }
+        app.terminal.held_button = .None
+        released
+    } else if held is .Some(dragged) {
+        if mode == .Press { return true }
+        32 + dragged
+    } else if kind == terminal.MOUSE_MOVE && mode == .Move {
+        35
+    } else {
+        return false
+    }
+    let x = std.num.min(sub_sat(col, area.x), sub_sat(area.cols, 1))
+    let y = std.num.min(sub_sat(row, area.y), sub_sat(area.rows, 1))
+    app.send_to_pane((t, tab, p), mouse_bytes(code, kind == terminal.MOUSE_RELEASE, x, y, mods, sgr))
+    true
+}
+
+/// Input that leaves the view where it is.
+fn AppState.send_to_pane(mut app: AppState, at: (u64, u64, u64), bytes: Vec<u8>) {
+    let (t, tab, p) = at
+    for b in bytes { app.terminal.threads[t].tabs[tab].panes[p].input.push(b) }
+}
+
+fn AppState.click_terminal(mut app: AppState, hit: TerminalHit) {
+    match hit {
+        .New => app.new_terminal()
+        .Split => app.split_terminal()
+        .Clear => app.clear_terminal()
+        .Close => app.hide_terminal("Terminal hidden")
+        .Tab(i) => {
+            app.focus = .Terminal
+            if app.terminals_at() is .Some(t) { if i < app.terminal.threads[t].tabs.len() { app.terminal.threads[t].active = i } }
+        }
+        .Pane(i) => {
+            app.focus = .Terminal
+            if app.active_pane_at() is .Some((t, tab, _)) {
+                if i < app.terminal.threads[t].tabs[tab].panes.len() { app.terminal.threads[t].tabs[tab].active = i }
+            }
+        }
+    }
+}
+
+// --- The pseudo-terminals ---
+
+/// One string for Windows, separate arguments elsewhere.
+fn shell_command(shell: Vec<str>, windows: bool) -> Vec<u8> {
+    if windows { return std.bytes.of_str("\"${shell[0]}\"\0") }
+    let text = ""
+    for part in shell { text.push("$part\0") }
+    std.bytes.of_str(text)
+}
+
+fn env_block(env: Vec<(str, str)>) -> Vec<u8> {
+    let text = ""
+    for entry in env { text.push("${entry.0}=${entry.1}\0") }
+    std.bytes.of_str(text)
+}
+
+/// Start the pane's shell. Returns an error to show.
+fn TerminalPane.start(mut pane: TerminalPane, shells: Vec<Vec<str>>, inherited: Vec<(str, str)>) -> Option<str> needs { Pty } {
+    let env = env_block(shell_env(inherited, pane.env))
+    let cwd = std.bytes.of_str("${pane.cwd}\0")
+    let code: i32 = 0
+    for shell in shells {
+        let id = Pty.open(shell_command(shell, std.os.target() == .Windows), cwd, env, pane.area.cols.to_u32(), pane.area.rows.to_u32())
+        if id > 0 {
+            pane.pty = id
+            pane.pid = Pty.pid(id)
+            pane.status = .Running
+            pane.told_cols = pane.area.cols
+            pane.told_rows = pane.area.rows
+            return .None
+        }
+        code = id
+    }
+    pane.status = .Failed
+    .Some(if code == -1_000_000 { "Too many terminals are open." } else { "Could not start a shell in ${plain(pane.cwd)} (error ${-code})." })
+}
+
+/// Pass input, size and output between a pane and its shell. Returns an error to show.
+fn TerminalPane.pump(mut pane: TerminalPane, shells: Vec<Vec<str>>, inherited: Vec<(str, str)>) -> Option<str> needs { Pty } {
+    // The size is known once the pane was drawn.
+    if pane.area.cols == 0 || pane.area.rows == 0 { return .None }
+    if pane.status is .Starting {
+        let problem = pane.start(shells, inherited)
+        if problem.is_some() { return problem }
+    }
+    let .Running = pane.status else { return .None }
+    if pane.told_cols != pane.vt.cols || pane.told_rows != pane.vt.rows {
+        pane.told_cols = pane.vt.cols
+        pane.told_rows = pane.vt.rows
+        Pty.resize(pane.pty, pane.vt.cols.to_u32(), pane.vt.rows.to_u32())
+    }
+    let problem: Option<str> = .None
+    if !pane.input.is_empty() {
+        if Pty.write(pane.pty, pane.input) == 0 { problem = .Some("The shell does not take any more input.") }
+        pane.input.clear()
+    }
+    let chunk = Vec.zeroed_u8(PUMP_CHUNK)
+    let taken: u64 = 0
+    let pushed = pane.vt.pushed
+    while taken < PUMP_BYTES {
+        let count = Pty.read(pane.pty, mut chunk)
+        if count <= 0 { break }
+        pane.vt.feed(chunk[0..count.to_u64()])
+        taken += count.to_u64()
+    }
+    // Keep the rows on screen still while the user reads older output.
+    if pane.scroll > 0 { pane.scroll = std.num.min(pane.scroll + (pane.vt.pushed - pushed), pane.vt.max_scroll()) }
+    if !pane.vt.replies.is_empty() {
+        let _ = Pty.write(pane.pty, pane.vt.replies)
+        pane.vt.replies.clear()
+    }
+    let how = Pty.exit(pane.pty)
+    if how >= 0 && taken < PUMP_BYTES {
+        pane.status = if how >> 32 != 0 { .Killed } else { .Exited(exit_code(how)) }
+        pane.busy = false
+        Pty.close(pane.pty)
+        pane.pty = 0
+    } else {
+        pane.busy = Pty.busy(pane.pty) != 0
+    }
+    problem
+}
+
+/// The low half as the signed number Windows shows, such as -1073741510 for an interrupted program.
+fn exit_code(how: i64) -> i32 {
+    let low = how & 0xFFFF_FFFF
+    if low > 2_147_483_647 { (low - 4_294_967_296).to_i32() } else { low.to_i32() }
+}
+
+/// Do what the last events asked of the pseudo-terminals, and take their output. Runs before each draw.
+fn AppState.pump_terminals(mut app: AppState) needs { Pty } {
+    for id in std.mem.take(mut app.terminal.ended) { Pty.close(id) }
+    let drawer = std.mem.replace(mut app.terminal, TerminalDrawer {})
+    for thread in mut drawer.threads {
+        for tab in mut thread.tabs {
+            for pane in mut tab.panes {
+                let problem = pane.pump(drawer.shells, drawer.env)
+                if problem.is_some() { drawer.notice = problem }
+            }
+        }
+    }
+    app.terminal = drawer
 }

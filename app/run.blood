@@ -81,7 +81,7 @@ fn report_logins(
 /// commands run on a third, and folder lookups and clones on two more. Quitting cancels all of them.
 pub fn run_interactive() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
-    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.Approvals, backend.FallbackProvider, HeldKeys,
+    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.Approvals, backend.FallbackProvider, HeldKeys, Pty, PtyNews, terminal.TermWakeSys,
     std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls,
 } {
     let settings = load_settings(input.resolve_tui_paths_from_process().home_dir)
@@ -102,12 +102,7 @@ pub fn run_interactive() -> u8 needs {
     defer std.sync.Channel.release(move turns)
     let answers = std.sync.Channel.new<ApprovalAnswer>(0)
     defer std.sync.Channel.release(move answers)
-    let commands = std.sync.Channel.new<ShellCommand>(0)
-    defer std.sync.Channel.release(move commands)
-    let reports = std.sync.Channel.new<ShellReport>(REPORT_QUEUE)
-    defer std.sync.Channel.release(move reports)
-    let stop = std.sync.Atomic.new<u64>(0)
-    let setup = shell_setup()
+    app.attach_shells()
     let lookups = std.sync.Channel.new<LookupJob>(0)
     defer std.sync.Channel.release(move lookups)
     let clones = std.sync.Channel.new<CloneJob>(0)
@@ -115,7 +110,7 @@ pub fn run_interactive() -> u8 needs {
     let found = std.sync.Channel.new<ProjectReport>(0)
     defer std.sync.Channel.release(move found)
     let stop_clone = std.sync.Atomic.new<u64>(0)
-    let projects = project_setup(setup.env)
+    let projects = project_setup(inherited_env())
     let image_jobs = std.sync.Channel.new<ImageJob>(0)
     defer std.sync.Channel.release(move image_jobs)
     let loaded = std.sync.Channel.new<ImageReport>(0)
@@ -143,10 +138,11 @@ pub fn run_interactive() -> u8 needs {
     defer std.sync.Channel.release(move copied)
     let copiers = copy_helpers(std.os.target(), images.system_root)
 
+    let waker = wake.waker()
     let status = scope {
         let worker = fork { run_asking_turns(turns, events, answers, snapshots, diff_reports) }
         let logins = fork { report_logins(registry, changed, events) }
-        let shell = fork { run_shell_commands(setup, commands, reports, stop) }
+        let shells = fork { watch_terminals(waker, events) }
         let lookup = fork { run_lookups(projects, lookups, found) }
         let cloner = fork { run_clones(projects, clones, found, stop_clone) }
         let imager = fork { run_image_jobs(images, image_jobs, loaded) }
@@ -156,8 +152,7 @@ pub fn run_interactive() -> u8 needs {
         let status = tui.run(
             mut rt, mut app, config, wake, events,
             { mut app, mut v =>
-                // Every tick draws, so command output shows within one tick.
-                app.drain_terminal(reports)
+                app.pump_terminals()
                 if app.drain_projects(found) { app.save() }
                 app.drain_images(loaded)
                 app.drain_remote(remote_reports)
@@ -166,6 +161,7 @@ pub fn run_interactive() -> u8 needs {
                 draw(mut app, mut v)
             },
             { mut app, move event =>
+                if is_terminal_news(event) { return .Redraw }
                 app.apply_provider_event(event)
                 app.save()
                 send_approval_answer(mut app, answers)
@@ -176,7 +172,6 @@ pub fn run_interactive() -> u8 needs {
                 app.save()
                 app.save_settings()
                 app.send_recheck(changed)
-                app.send_terminal_requests(commands, stop)
                 app.send_project_requests(lookups, clones, stop_clone)
                 app.send_image_requests(image_jobs)
                 app.save_servers()
@@ -192,8 +187,7 @@ pub fn run_interactive() -> u8 needs {
         std.sync.Channel.close(changed)
         std.sync.Channel.close(turns)
         std.sync.Channel.close(events)
-        std.sync.Channel.close(commands)
-        std.sync.Channel.close(reports)
+        Pty.close_all()
         std.sync.Channel.close(lookups)
         std.sync.Channel.close(clones)
         std.sync.Channel.close(found)
@@ -207,7 +201,7 @@ pub fn run_interactive() -> u8 needs {
         std.sync.Channel.close(copied)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move logins)
-        std.tasks.Task.cancel(move shell)
+        std.tasks.Task.cancel(move shells)
         std.tasks.Task.cancel(move lookup)
         std.tasks.Task.cancel(move cloner)
         std.tasks.Task.cancel(move imager)

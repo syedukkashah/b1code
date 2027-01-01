@@ -7,7 +7,7 @@ fn entry_app() -> AppState needs { std.sys.Clock } {
 }
 
 fn test_setup(base: str) -> ProjectSetup needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let setup = project_setup(shell_setup().env)
+    let setup = project_setup(inherited_env())
     ProjectSetup { base: base.clone(), home: base.clone(), env: setup.env.clone() }
 }
 
@@ -124,8 +124,9 @@ test "only the newest answers count and an added folder becomes the active proje
         app.submit_composer()
         let .Some(turn) = app.take_pending() else { assert false; return }
         assert turn.request.cwd == root
-        app.sync_terminal_dir()
-        assert app.terminal.cwd == root
+        app.run_command("terminal.toggle")
+        let .Some(shell) = app.active_pane() else { assert false; return }
+        assert shell.cwd == root
         assert app.active_root() == root
 
         // The same folder is not added twice.

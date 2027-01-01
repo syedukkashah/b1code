@@ -1,0 +1,798 @@
+// A terminal screen: turns a shell's output bytes into a grid of styled cells, as xterm.js does for
+// t1code's web drawer. Pure: no process, no drawing. Answers a program asks for (its cursor position,
+// what kind of terminal this is) collect in `replies`.
+namespace app
+
+/// Rows kept above the screen; t1code keeps as many.
+pub const VT_HISTORY: u64 = 5000
+/// Old rows are dropped this many at a time, as dropping moves the others.
+const VT_TRIM: u64 = 500
+const VT_MAX_PARAMS: u64 = 32
+const TAB_WIDTH: u64 = 8
+/// Besides `ui.tokens.ATTR_*`: text that is there but not shown.
+const ATTR_HIDDEN: u16 = 0x8000
+const REPLACEMENT: u32 = 0xFFFD
+
+@derive(Copy, Eq, Show)
+pub struct Pen {
+    pub fg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    pub bg: ui.tokens.PackedColor = ui.tokens.PackedColor.default(),
+    /// `ui.tokens.ATTR_*` and `ATTR_HIDDEN`.
+    pub attrs: u16 = 0,
+}
+
+/// One cell. The right half of a wide character has code 0.
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub code: u32 = 32,
+    /// A combining character on top of `code`, or 0.
+    pub mark: u32 = 0,
+    pub pen: Pen = Pen {},
+}
+
+pub struct VtRow { pub glyphs: Vec<Glyph> }
+
+@derive(Copy, Eq, Show)
+struct VtCursor { x: u64 = 0, y: u64 = 0, pen: Pen = Pen {}, origin: bool = false, g0: bool = false, g1: bool = false, shifted: bool = false }
+
+/// What mouse events the program asked for.
+@derive(Copy, Eq, Show)
+pub enum MouseMode { Off, Press, Drag, Move }
+
+@derive(Copy, Eq, Show)
+enum VtState {
+    Ground, Escape,
+    /// After `ESC (` and such: one more byte.
+    Charset(u8),
+    /// After an intermediate byte: ends with a final one.
+    EscapeSkip,
+    Csi,
+    /// Text that is not shown, up to BEL or ESC \.
+    Text, TextEscape,
+}
+
+pub struct Vt {
+    pub cols: u64,
+    pub rows: u64,
+    pub lines: Vec<VtRow>,
+    pub history: Vec<VtRow> = [],
+    /// Rows that ever went into `history`, so a scrolled view can stay where it is.
+    pub pushed: u64 = 0,
+    /// Cleared rows at the top of the normal screen that are not worth showing.
+    hidden: u64 = 0,
+    /// The normal screen while a full-screen program shows its own.
+    main_lines: Option<Vec<VtRow>> = .None,
+    pub cursor: VtCursor = VtCursor {},
+    /// The last column is written and the next character starts a new row.
+    wrap_next: bool = false,
+    saved: VtCursor = VtCursor {},
+    main_saved: VtCursor = VtCursor {},
+    /// The scrolling region: `top` up to, not including, `bottom`.
+    top: u64 = 0,
+    bottom: u64,
+    autowrap: bool = true,
+    insert: bool = false,
+    pub show_cursor: bool = true,
+    pub app_cursor: bool = false,
+    pub bracketed_paste: bool = false,
+    pub mouse: MouseMode = .Off,
+    pub sgr_mouse: bool = false,
+    last: u32 = 0,
+    state: VtState = .Ground,
+    params: Vec<u32> = [],
+    /// Whether `params[i]` followed a colon, as the 3 of `4:3`.
+    subs: Vec<bool> = [],
+    private: u8 = 0,
+    middle: u8 = 0,
+    utf8: u32 = 0,
+    utf8_need: u8 = 0,
+    utf8_min: u32 = 0,
+    pub replies: Vec<u8> = [],
+}
+
+fn blank_row(cols: u64, pen: Pen) -> VtRow { VtRow { glyphs: Vec.filled(cols, Glyph { pen }) } }
+
+fn blank_rows(rows: u64, cols: u64) -> Vec<VtRow> {
+    let lines: Vec<VtRow> = []
+    for _ in 0..rows { lines.push(blank_row(cols, Pen {})) }
+    lines
+}
+
+pub fn Vt.new(cols: u64, rows: u64) -> Vt {
+    let wide = std.num.max(cols, 2)
+    let high = std.num.max(rows, 1)
+    Vt { cols: wide, rows: high, bottom: high, lines: blank_rows(high, wide) }
+}
+
+pub fn Vt.in_full_screen(vt: Vt) -> bool { vt.main_lines.is_some() }
+
+/// Forget the output above the cursor's row, as t1code's Clear does. The prompt stays where it is for
+/// the shell, whose console places text by row number; `hidden` lets the drawer show it at the top.
+pub fn Vt.clear_history(mut vt: Vt) {
+    vt.history = []
+    if vt.in_full_screen() { return }
+    for row in 0..vt.cursor.y { vt.lines[row] = blank_row(vt.cols, Pen {}) }
+    vt.hidden = vt.cursor.y
+}
+
+// --- Size ---
+
+fn fit_rows(mut lines: Vec<VtRow>, cols: u64) {
+    for row in mut lines {
+        if row.glyphs.len() > cols {
+            row.glyphs.truncate(cols)
+            // Half a wide character cannot be shown.
+            if glyph_width(row.glyphs[cols - 1].code) == 2 { row.glyphs[cols - 1] = Glyph {} }
+        }
+        while row.glyphs.len() < cols { row.glyphs.push(Glyph {}) }
+    }
+}
+
+/// Change the size. Rows that no longer fit move into the history; text is not wrapped again.
+pub fn Vt.resize(mut vt: Vt, cols: u64, rows: u64) {
+    let wide = std.num.max(cols, 2)
+    let high = std.num.max(rows, 1)
+    if wide == vt.cols && high == vt.rows { return }
+    let over = sub_sat(vt.cursor.y + 1, high)
+    for _ in 0..over {
+        let row = vt.lines.remove(0) catch { _ => break }
+        if !vt.in_full_screen() { vt.keep_row(move row) }
+    }
+    vt.cursor.y -= over
+    vt.lines.truncate(high)
+    while vt.lines.len() < high { vt.lines.push(blank_row(wide, Pen {})) }
+    fit_rows(mut vt.lines, wide)
+    let main = std.mem.take(mut vt.main_lines)
+    if move main is .Some(lines) {
+        // Its cursor is the saved one: the rows up to there are the ones worth keeping.
+        let main_over = sub_sat(vt.main_saved.y + 1, high)
+        for _ in 0..main_over {
+            let row = lines.remove(0) catch { _ => break }
+            vt.keep_row(move row)
+        }
+        vt.main_saved.y = sub_sat(vt.main_saved.y, main_over)
+        lines.truncate(high)
+        while lines.len() < high { lines.push(blank_row(wide, Pen {})) }
+        fit_rows(mut lines, wide)
+        vt.main_lines = .Some(lines)
+    }
+    vt.cols = wide
+    vt.rows = high
+    vt.top = 0
+    vt.bottom = high
+    vt.wrap_next = false
+    vt.cursor.x = std.num.min(vt.cursor.x, wide - 1)
+}
+
+fn Vt.keep_row(mut vt: Vt, move row: VtRow) {
+    if vt.hidden > 0 {
+        vt.hidden -= 1
+        return
+    }
+    // Blank cells at the end would only take memory.
+    let blank = Glyph {}
+    let end = row.glyphs.len()
+    while end > 0 && row.glyphs[end - 1] == blank { end -= 1 }
+    row.glyphs.truncate(end)
+    vt.history.push(row)
+    vt.pushed += 1
+    if vt.history.len() >= VT_HISTORY + VT_TRIM {
+        let kept: Vec<VtRow> = []
+        let at: u64 = 0
+        for old in move std.mem.take(mut vt.history) {
+            if at >= VT_TRIM { kept.push(old) }
+            at += 1
+        }
+        vt.history = kept
+    }
+}
+
+// --- Bytes ---
+
+pub fn Vt.feed(mut vt: Vt, bytes: [u8]) {
+    for b in bytes { vt.byte(b) }
+}
+
+fn Vt.byte(mut vt: Vt, b: u8) {
+    if vt.utf8_need > 0 {
+        if (b & 0xC0) == 0x80 {
+            vt.utf8 = (vt.utf8 << 6) | (b & 0x3F).to_u32()
+            vt.utf8_need -= 1
+            if vt.utf8_need == 0 {
+                let code = vt.utf8
+                let valid = code >= vt.utf8_min && code < 0x110000 && !(code >= 0xD800 && code <= 0xDFFF)
+                vt.text_char(if valid { code } else { REPLACEMENT })
+            }
+            return
+        }
+        // Cut short: show that, then read this byte as usual.
+        vt.utf8_need = 0
+        vt.text_char(REPLACEMENT)
+    }
+    if b >= 0x80 {
+        if b >= 0xC2 && b < 0xE0 {
+            vt.start_utf8((b & 0x1F).to_u32(), 1, 0x80)
+        } else if b >= 0xE0 && b < 0xF0 {
+            vt.start_utf8((b & 0x0F).to_u32(), 2, 0x800)
+        } else if b >= 0xF0 && b < 0xF5 {
+            vt.start_utf8((b & 0x07).to_u32(), 3, 0x10000)
+        } else {
+            vt.text_char(REPLACEMENT)
+        }
+        return
+    }
+    match vt.state {
+        .Ground => if b < 32 { vt.control(b) } else if b != 127 { vt.put(b.to_u32()) }
+        .Escape => vt.escape(b)
+        .Charset(slot) => {
+            let drawing = b == 48
+            if slot == 40 { vt.cursor.g0 = drawing } else if slot == 41 { vt.cursor.g1 = drawing }
+            vt.state = .Ground
+        }
+        .EscapeSkip => if b == 27 { vt.state = .Escape } else if b >= 48 { vt.state = .Ground }
+        .Csi => vt.csi_byte(b)
+        .Text => if b == 7 || b == 24 || b == 26 { vt.state = .Ground } else if b == 27 { vt.state = .TextEscape }
+        .TextEscape => {
+            vt.state = .Ground
+            // Anything but ESC \ ends the text and starts a sequence of its own.
+            if b != 92 { vt.escape(b) }
+        }
+    }
+}
+
+fn Vt.start_utf8(mut vt: Vt, head: u32, need: u8, least: u32) {
+    vt.utf8 = head
+    vt.utf8_need = need
+    vt.utf8_min = least
+}
+
+/// A character outside ASCII: only shown when it is not part of a sequence.
+fn Vt.text_char(mut vt: Vt, code: u32) {
+    if vt.state == .Ground && code >= 0xA0 { vt.put(code) }
+}
+
+fn Vt.control(mut vt: Vt, b: u8) {
+    match b {
+        8 => {
+            vt.cursor.x = sub_sat(vt.cursor.x, 1)
+            vt.wrap_next = false
+        }
+        9 => {
+            vt.cursor.x = std.num.min((vt.cursor.x / TAB_WIDTH + 1) * TAB_WIDTH, vt.cols - 1)
+            vt.wrap_next = false
+        }
+        10 | 11 | 12 => vt.line_feed()
+        13 => {
+            vt.cursor.x = 0
+            vt.wrap_next = false
+        }
+        14 => { vt.cursor.shifted = true }
+        15 => { vt.cursor.shifted = false }
+        27 => { vt.state = .Escape }
+        _ => ()
+    }
+}
+
+fn Vt.escape(mut vt: Vt, b: u8) {
+    vt.state = .Ground
+    match b {
+        // [
+        91 => {
+            vt.params.clear()
+            vt.subs.clear()
+            vt.private = 0
+            vt.middle = 0
+            vt.state = .Csi
+        }
+        // ] P X ^ _
+        93 | 80 | 88 | 94 | 95 => { vt.state = .Text }
+        40 | 41 | 42 | 43 => { vt.state = .Charset(b) }
+        // 7 and 8
+        55 => { vt.saved = vt.cursor }
+        56 => vt.restore_cursor()
+        // D E M
+        68 => vt.line_feed()
+        69 => {
+            vt.cursor.x = 0
+            vt.line_feed()
+        }
+        77 => vt.reverse_feed()
+        // c
+        99 => vt.reset()
+        27 => { vt.state = .Escape }
+        _ => if b < 32 { vt.control(b) } else if b < 48 { vt.state = .EscapeSkip }
+    }
+}
+
+fn Vt.restore_cursor(mut vt: Vt) {
+    vt.cursor = vt.saved
+    vt.cursor.x = std.num.min(vt.cursor.x, vt.cols - 1)
+    vt.cursor.y = std.num.min(vt.cursor.y, vt.rows - 1)
+    vt.wrap_next = false
+}
+
+fn Vt.reset(mut vt: Vt) {
+    vt.main_lines = .None
+    vt.hidden = 0
+    vt.lines = blank_rows(vt.rows, vt.cols)
+    vt.soft_reset()
+    vt.cursor = VtCursor {}
+    vt.saved = VtCursor {}
+    vt.bracketed_paste = false
+    vt.mouse = .Off
+    vt.sgr_mouse = false
+}
+
+fn Vt.soft_reset(mut vt: Vt) {
+    vt.cursor.pen = Pen {}
+    vt.cursor.origin = false
+    vt.cursor.g0 = false
+    vt.cursor.g1 = false
+    vt.cursor.shifted = false
+    vt.top = 0
+    vt.bottom = vt.rows
+    vt.autowrap = true
+    vt.insert = false
+    vt.show_cursor = true
+    vt.app_cursor = false
+    vt.wrap_next = false
+}
+
+// --- Writing cells ---
+
+fn glyph_width(code: u32) -> u64 {
+    if code < 0x300 { return 1 }
+    if code >= 0x110000 || (code >= 0xD800 && code <= 0xDFFF) { return 1 }
+    std.num.min(std.text.char_width(std.text.Char(code)), 2)
+}
+
+/// The DEC line-drawing character for an ASCII one.
+fn line_drawing(code: u32) -> u32 {
+    match code {
+        96 => 0x25C6, 97 => 0x2592, 102 => 0xB0, 103 => 0xB1, 106 => 0x2518, 107 => 0x2510, 108 => 0x250C,
+        109 => 0x2514, 110 => 0x253C, 111 => 0x23BA, 112 => 0x23BB, 113 => 0x2500, 114 => 0x23BC, 115 => 0x23BD,
+        116 => 0x251C, 117 => 0x2524, 118 => 0x2534, 119 => 0x252C, 120 => 0x2502, 121 => 0x2264, 122 => 0x2265,
+        123 => 0x3C0, 124 => 0x2260, 125 => 0xA3, 126 => 0xB7,
+        _ => code
+    }
+}
+
+fn Vt.put(mut vt: Vt, typed: u32) {
+    let drawing = if vt.cursor.shifted { vt.cursor.g1 } else { vt.cursor.g0 }
+    let code = if drawing { line_drawing(typed) } else { typed }
+    let width = glyph_width(code)
+    if width == 0 {
+        vt.add_mark(code)
+        return
+    }
+    if vt.wrap_next || vt.cursor.x + width > vt.cols {
+        if vt.autowrap {
+            vt.cursor.x = 0
+            vt.line_feed()
+        } else {
+            vt.cursor.x = vt.cols - width
+        }
+        vt.wrap_next = false
+    }
+    let x = vt.cursor.x
+    let y = vt.cursor.y
+    if y < vt.hidden && !vt.in_full_screen() { vt.hidden = 0 }
+    if vt.insert { vt.insert_cells(width) }
+    vt.split_wide(y, x)
+    vt.split_wide(y, x + width)
+    vt.lines[y].glyphs[x] = Glyph { code, pen: vt.cursor.pen }
+    if width == 2 { vt.lines[y].glyphs[x + 1] = Glyph { code: 0, pen: vt.cursor.pen } }
+    vt.last = code
+    if x + width >= vt.cols {
+        vt.cursor.x = vt.cols - 1
+        vt.wrap_next = vt.autowrap
+    } else {
+        vt.cursor.x = x + width
+    }
+}
+
+fn Vt.add_mark(mut vt: Vt, code: u32) {
+    let y = vt.cursor.y
+    let x = if vt.wrap_next { vt.cursor.x } else if vt.cursor.x > 0 { vt.cursor.x - 1 } else { return }
+    let at = if vt.lines[y].glyphs[x].code == 0 && x > 0 { x - 1 } else { x }
+    if vt.lines[y].glyphs[at].mark == 0 { vt.lines[y].glyphs[at].mark = code }
+}
+
+/// Before changing the cells on one side of the edge left of `x`: a wide character across it goes.
+fn Vt.split_wide(mut vt: Vt, y: u64, x: u64) {
+    if x == 0 || x >= vt.cols || vt.lines[y].glyphs[x].code != 0 { return }
+    let pen = vt.lines[y].glyphs[x].pen
+    vt.lines[y].glyphs[x - 1] = Glyph { pen }
+    vt.lines[y].glyphs[x] = Glyph { pen }
+}
+
+/// An erased cell keeps only the background.
+fn Vt.eraser(vt: Vt) -> Pen { Pen { bg: vt.cursor.pen.bg } }
+
+fn Vt.erase(mut vt: Vt, y: u64, from: u64, to: u64) {
+    let end = std.num.min(to, vt.cols)
+    if y >= vt.rows || from >= end { return }
+    vt.split_wide(y, from)
+    vt.split_wide(y, end)
+    let blank = Glyph { pen: vt.eraser() }
+    for x in from..end { vt.lines[y].glyphs[x] = blank }
+}
+
+fn Vt.insert_cells(mut vt: Vt, count: u64) {
+    let y = vt.cursor.y
+    let x = vt.cursor.x
+    let n = std.num.min(count, vt.cols - x)
+    vt.split_wide(y, x)
+    vt.split_wide(y, vt.cols - n)
+    let keep = vt.cols - x - n
+    vt.lines[y].glyphs.copy_within(x + n, x, keep)
+    let blank = Glyph { pen: vt.eraser() }
+    for i in x..x + n { vt.lines[y].glyphs[i] = blank }
+}
+
+fn Vt.delete_cells(mut vt: Vt, count: u64) {
+    let y = vt.cursor.y
+    let x = vt.cursor.x
+    let n = std.num.min(count, vt.cols - x)
+    vt.split_wide(y, x)
+    vt.split_wide(y, x + n)
+    let keep = vt.cols - x - n
+    vt.lines[y].glyphs.copy_within(x, x + n, keep)
+    let blank = Glyph { pen: vt.eraser() }
+    for i in x + keep..vt.cols { vt.lines[y].glyphs[i] = blank }
+}
+
+// --- Scrolling ---
+
+fn Vt.line_feed(mut vt: Vt) {
+    vt.wrap_next = false
+    if vt.cursor.y + 1 == vt.bottom {
+        vt.scroll_up(1)
+    } else if vt.cursor.y + 1 < vt.rows {
+        vt.cursor.y += 1
+    }
+}
+
+fn Vt.reverse_feed(mut vt: Vt) {
+    vt.wrap_next = false
+    if vt.cursor.y == vt.top { vt.scroll_down(vt.top, 1) } else { vt.cursor.y = sub_sat(vt.cursor.y, 1) }
+}
+
+fn Vt.scroll_up(mut vt: Vt, count: u64) {
+    let keeps = vt.top == 0 && !vt.in_full_screen()
+    vt.take_rows(vt.top, count, keeps)
+}
+
+/// Take `count` rows out at `at`, moving the rest of the region up.
+fn Vt.take_rows(mut vt: Vt, at: u64, count: u64, keeps: bool) {
+    let pen = vt.eraser()
+    for _ in 0..std.num.min(count, vt.bottom - at) {
+        let row = vt.lines.remove(at) catch { _ => return }
+        if keeps { vt.keep_row(move row) }
+        vt.lines.insert(vt.bottom - 1, blank_row(vt.cols, pen)) catch { _ => () }
+    }
+}
+
+/// Put `count` blank rows in at `at`, moving the rest of the region down.
+fn Vt.scroll_down(mut vt: Vt, at: u64, count: u64) {
+    let pen = vt.eraser()
+    for _ in 0..std.num.min(count, vt.bottom - at) {
+        let _ = vt.lines.remove(vt.bottom - 1) catch { _ => return }
+        vt.lines.insert(at, blank_row(vt.cols, pen)) catch { _ => () }
+    }
+}
+
+// --- Control sequences ---
+
+fn Vt.csi_byte(mut vt: Vt, b: u8) {
+    if b >= 48 && b <= 57 {
+        if vt.params.is_empty() { vt.next_param(false) }
+        let i = vt.params.len() - 1
+        vt.params[i] = std.num.min(vt.params[i] * 10 + (b - 48).to_u32(), 65535)
+    } else if b == 59 || b == 58 {
+        if vt.params.is_empty() { vt.next_param(false) }
+        vt.next_param(b == 58)
+    } else if b >= 60 && b <= 63 {
+        vt.private = b
+    } else if b >= 32 && b < 48 {
+        vt.middle = b
+    } else if b >= 64 && b < 127 {
+        vt.state = .Ground
+        vt.csi(b)
+    } else if b == 24 || b == 26 {
+        vt.state = .Ground
+    } else if b == 27 {
+        vt.state = .Escape
+    } else if b < 32 {
+        vt.control(b)
+    }
+}
+
+fn Vt.next_param(mut vt: Vt, sub: bool) {
+    // More than any sequence has: the last ones run together.
+    if vt.params.len() >= VT_MAX_PARAMS { return }
+    vt.params.push(0)
+    vt.subs.push(sub)
+}
+
+/// Parameter `i`, or `least` when it is missing or 0.
+fn Vt.arg(vt: Vt, i: u64, least: u64) -> u64 {
+    if i < vt.params.len() && vt.params[i] > 0 { vt.params[i].to_u64() } else { least }
+}
+
+fn Vt.move_to(mut vt: Vt, x: u64, y: u64) {
+    vt.cursor.x = std.num.min(x, vt.cols - 1)
+    vt.cursor.y = if vt.cursor.origin { std.num.min(vt.top + y, vt.bottom - 1) } else { std.num.min(y, vt.rows - 1) }
+    vt.wrap_next = false
+}
+
+fn Vt.move_by_rows(mut vt: Vt, up: bool, count: u64) {
+    let y = vt.cursor.y
+    // The region's edge stops a cursor inside it.
+    vt.cursor.y = if up {
+        std.num.max(sub_sat(y, count), if y >= vt.top { vt.top } else { 0 })
+    } else {
+        std.num.min(y + count, if y < vt.bottom { vt.bottom - 1 } else { vt.rows - 1 })
+    }
+    vt.wrap_next = false
+}
+
+fn Vt.csi(mut vt: Vt, b: u8) {
+    if vt.private == 63 {
+        if vt.middle == 0 && (b == 104 || b == 108) {
+            for i in 0..vt.params.len() { vt.set_private_mode(vt.params[i], b == 104) }
+        } else if vt.middle == 0 && (b == 74 || b == 75) {
+            vt.erase_in(b)
+        }
+        return
+    }
+    if vt.private == 62 {
+        // Secondary device attributes.
+        if b == 99 { vt.reply("\x1b[>0;276;0c") }
+        return
+    }
+    if vt.private != 0 { return }
+    if vt.middle == 33 {
+        if b == 112 { vt.soft_reset() }
+        return
+    }
+    if vt.middle != 0 { return }
+    let n = vt.arg(0, 1)
+    let y = vt.cursor.y
+    let x = vt.cursor.x
+    match b {
+        // @ and A to H
+        64 => vt.insert_cells(n)
+        65 => vt.move_by_rows(true, n)
+        66 | 101 => vt.move_by_rows(false, n)
+        67 | 97 => vt.move_x(x + n)
+        68 => vt.move_x(sub_sat(x, n))
+        69 => {
+            vt.move_by_rows(false, n)
+            vt.move_x(0)
+        }
+        70 => {
+            vt.move_by_rows(true, n)
+            vt.move_x(0)
+        }
+        71 | 96 => vt.move_x(n - 1)
+        72 | 102 => vt.move_to(vt.arg(1, 1) - 1, n - 1)
+        // I: tabs forward
+        73 => vt.move_x((x / TAB_WIDTH + n) * TAB_WIDTH)
+        74 | 75 => vt.erase_in(b)
+        // L M
+        76 => if y >= vt.top && y < vt.bottom { vt.scroll_down(y, n) }
+        77 => if y >= vt.top && y < vt.bottom { vt.take_rows(y, n, false) }
+        80 => vt.delete_cells(n)
+        83 => vt.scroll_up(n)
+        84 => vt.scroll_down(vt.top, n)
+        88 => vt.erase(y, x, x + n)
+        // Z: tabs back
+        90 => vt.move_x(sub_sat((x + TAB_WIDTH - 1) / TAB_WIDTH, n) * TAB_WIDTH)
+        // b: repeat
+        98 => if vt.last != 0 {
+            let code = vt.last
+            for _ in 0..std.num.min(n, vt.cols * vt.rows) { vt.put(code) }
+        }
+        99 => vt.reply("\x1b[?1;2c")
+        100 => vt.move_to(x, n - 1)
+        104 | 108 => if vt.arg(0, 0) == 4 { vt.insert = b == 104 }
+        109 => vt.style()
+        110 => {
+            if vt.arg(0, 0) == 5 { vt.reply("\x1b[0n") }
+            if vt.arg(0, 0) == 6 {
+                let row = if vt.cursor.origin { sub_sat(y, vt.top) } else { y }
+                vt.reply("\x1b[${row + 1};${x + 1}R")
+            }
+        }
+        114 => {
+            let top = n - 1
+            let bottom = std.num.min(vt.arg(1, vt.rows), vt.rows)
+            if top + 1 < bottom {
+                vt.top = top
+                vt.bottom = bottom
+                vt.move_to(0, 0)
+            }
+        }
+        115 => { vt.saved = vt.cursor }
+        117 => vt.restore_cursor()
+        _ => ()
+    }
+}
+
+fn Vt.move_x(mut vt: Vt, x: u64) {
+    vt.cursor.x = std.num.min(x, vt.cols - 1)
+    vt.wrap_next = false
+}
+
+fn Vt.erase_in(mut vt: Vt, b: u8) {
+    let part = vt.arg(0, 0)
+    let y = vt.cursor.y
+    let x = vt.cursor.x
+    vt.wrap_next = false
+    if b == 74 && part == 3 {
+        vt.history = []
+        return
+    }
+    if part == 0 { vt.erase(y, x, vt.cols) }
+    if part == 1 { vt.erase(y, 0, x + 1) }
+    if part == 2 { vt.erase(y, 0, vt.cols) }
+    if b == 75 { return }
+    if b == 74 && part == 2 && !vt.in_full_screen() { vt.hidden = 0 }
+    if part == 1 || part == 2 { for i in 0..y { vt.erase(i, 0, vt.cols) } }
+    if part == 0 || part == 2 { for i in y + 1..vt.rows { vt.erase(i, 0, vt.cols) } }
+}
+
+fn Vt.reply(mut vt: Vt, text: str) {
+    for b in std.bytes.of_str(text) { vt.replies.push(b) }
+}
+
+fn Vt.set_private_mode(mut vt: Vt, mode: u32, on: bool) {
+    match mode {
+        1 => { vt.app_cursor = on }
+        6 => {
+            vt.cursor.origin = on
+            vt.move_to(0, 0)
+        }
+        7 => { vt.autowrap = on }
+        25 => { vt.show_cursor = on }
+        47 | 1047 | 1049 => vt.show_full_screen(on)
+        1048 => if on { vt.saved = vt.cursor } else { vt.restore_cursor() }
+        9 | 1000 => { vt.mouse = if on { .Press } else { .Off } }
+        1002 => { vt.mouse = if on { .Drag } else { .Off } }
+        1003 => { vt.mouse = if on { .Move } else { .Off } }
+        1006 => { vt.sgr_mouse = on }
+        2004 => { vt.bracketed_paste = on }
+        _ => ()
+    }
+}
+
+/// Switch to a blank screen for a full-screen program, or back to what was there before.
+fn Vt.show_full_screen(mut vt: Vt, on: bool) {
+    if on == vt.in_full_screen() { return }
+    if on {
+        vt.main_saved = vt.cursor
+        let main = std.mem.replace(mut vt.lines, blank_rows(vt.rows, vt.cols))
+        vt.main_lines = .Some(main)
+    } else {
+        let back = std.mem.take(mut vt.main_lines)
+        if move back is .Some(main) { vt.lines = main }
+        vt.cursor = vt.main_saved
+        vt.cursor.y = std.num.min(vt.cursor.y, vt.rows - 1)
+        vt.cursor.x = std.num.min(vt.cursor.x, vt.cols - 1)
+    }
+    vt.top = 0
+    vt.bottom = vt.rows
+    vt.wrap_next = false
+}
+
+// --- Colours and styles ---
+
+fn indexed_color(n: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.indexed((n & 255).to_u8()) }
+
+fn rgb_color(r: u32, g: u32, b: u32) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.hex(((r & 255) << 16) | ((g & 255) << 8) | (b & 255))
+}
+
+fn Vt.attr(mut vt: Vt, bit: u16, on: bool) {
+    vt.cursor.pen.attrs = if on { vt.cursor.pen.attrs | bit } else { vt.cursor.pen.attrs & ~bit }
+}
+
+fn Vt.style(mut vt: Vt) {
+    if vt.params.is_empty() { vt.cursor.pen = Pen {} }
+    let i: u64 = 0
+    while i < vt.params.len() {
+        let p = vt.params[i]
+        // The values a colon ties to this one.
+        let end = i + 1
+        while end < vt.params.len() && vt.subs[end] { end += 1 }
+        let next = end
+        match p {
+            0 => { vt.cursor.pen = Pen {} }
+            1 => vt.attr(ui.tokens.ATTR_BOLD, true)
+            2 => vt.attr(ui.tokens.ATTR_DIM, true)
+            3 => vt.attr(ui.tokens.ATTR_ITALIC, true)
+            4 => vt.attr(ui.tokens.ATTR_UNDERLINE, !(end > i + 1 && vt.params[i + 1] == 0))
+            7 => vt.attr(ui.tokens.ATTR_REVERSE, true)
+            8 => vt.attr(ATTR_HIDDEN, true)
+            9 => vt.attr(ui.tokens.ATTR_STRIKE, true)
+            21 => vt.attr(ui.tokens.ATTR_UNDERLINE, true)
+            22 => {
+                vt.attr(ui.tokens.ATTR_BOLD, false)
+                vt.attr(ui.tokens.ATTR_DIM, false)
+            }
+            23 => vt.attr(ui.tokens.ATTR_ITALIC, false)
+            24 => vt.attr(ui.tokens.ATTR_UNDERLINE, false)
+            27 => vt.attr(ui.tokens.ATTR_REVERSE, false)
+            28 => vt.attr(ATTR_HIDDEN, false)
+            29 => vt.attr(ui.tokens.ATTR_STRIKE, false)
+            38 | 48 | 58 => {
+                let color: Option<ui.tokens.PackedColor> = .None
+                if end > i + 1 {
+                    // 38:5:n, 38:2:r:g:b or 38:2:space:r:g:b
+                    if vt.params[i + 1] == 5 && end >= i + 3 { color = .Some(indexed_color(vt.params[i + 2])) }
+                    if vt.params[i + 1] == 2 && end >= i + 5 {
+                        color = .Some(rgb_color(vt.params[end - 3], vt.params[end - 2], vt.params[end - 1]))
+                    }
+                } else if i + 2 < vt.params.len() && vt.params[i + 1] == 5 {
+                    color = .Some(indexed_color(vt.params[i + 2]))
+                    next = i + 3
+                } else if i + 4 < vt.params.len() && vt.params[i + 1] == 2 {
+                    color = .Some(rgb_color(vt.params[i + 2], vt.params[i + 3], vt.params[i + 4]))
+                    next = i + 5
+                }
+                if color is .Some(c) {
+                    if p == 38 { vt.cursor.pen.fg = c }
+                    if p == 48 { vt.cursor.pen.bg = c }
+                }
+            }
+            39 => { vt.cursor.pen.fg = ui.tokens.PackedColor.default() }
+            49 => { vt.cursor.pen.bg = ui.tokens.PackedColor.default() }
+            _ => {
+                if p >= 30 && p <= 37 { vt.cursor.pen.fg = indexed_color(p - 30) }
+                if p >= 40 && p <= 47 { vt.cursor.pen.bg = indexed_color(p - 40) }
+                if p >= 90 && p <= 97 { vt.cursor.pen.fg = indexed_color(p - 82) }
+                if p >= 100 && p <= 107 { vt.cursor.pen.bg = indexed_color(p - 92) }
+            }
+        }
+        i = next
+    }
+}
+
+// --- Reading ---
+
+/// The rows that exist to look at: the history, then the screen without its cleared top.
+pub fn Vt.row_count(vt: Vt) -> u64 { vt.history.len() + vt.rows - vt.hidden_rows() }
+
+fn Vt.hidden_rows(vt: Vt) -> u64 { if vt.in_full_screen() { 0 } else { std.num.min(vt.hidden, vt.rows - 1) } }
+
+/// How far up the view can go.
+pub fn Vt.max_scroll(vt: Vt) -> u64 { if vt.in_full_screen() { 0 } else { sub_sat(vt.row_count(), vt.rows) } }
+
+/// The screen row shown in row `i` of a view `scroll` rows up, or the history row.
+pub fn Vt.view_row(vt: Vt, i: u64, scroll: u64) -> Option<view VtRow> {
+    let hidden = vt.hidden_rows()
+    // Until the output fills the view again the prompt is at its top.
+    let first = sub_sat(vt.max_scroll(), scroll)
+    let at = if vt.in_full_screen() { vt.history.len() + i } else { first + i }
+    if at < vt.history.len() { return .Some(vt.history[at]) }
+    let y = at - vt.history.len() + hidden
+    if y < vt.rows { .Some(vt.lines[y]) } else { .None }
+}
+
+/// The view row the cursor is in, when the view shows the newest output.
+pub fn Vt.cursor_row(vt: Vt) -> u64 {
+    let above = vt.history.len() + sub_sat(vt.cursor.y, vt.hidden_rows())
+    if vt.in_full_screen() { vt.cursor.y } else { sub_sat(above, vt.max_scroll()) }
+}
+
+/// The text of a row, without the blanks at its end.
+pub fn VtRow.text(row: VtRow) -> str {
+    let text = ""
+    for g in row.glyphs {
+        if g.code == 0 { continue }
+        push_scalar(mut text, g.code)
+        if g.mark != 0 { push_scalar(mut text, g.mark) }
+    }
+    text.trim_end().clone()
+}

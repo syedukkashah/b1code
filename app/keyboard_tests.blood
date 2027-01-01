@@ -127,7 +127,7 @@ test "terminal events become keys" {
         == Option.Some(Key { code: .BackTab, shift: true })
     assert key_from_event(.Key { code: 'm', mods: terminal.MOD_CTRL | terminal.MOD_SHIFT, kind: press_kind })
         == Option.Some(Key { code: .Char('m'), ctrl: true, shift: true })
-    assert key_from_event(.Key { code: terminal.KEY_F1, mods: 0, kind: press_kind }) == Option.Some(Key { code: .Other })
+    assert key_from_event(.Key { code: terminal.KEY_F1, mods: 0, kind: press_kind }) == Option.Some(Key { code: .F(1) })
     assert key_from_event(.Key { code: 'a', mods: 0, kind: terminal.KEY_RELEASE }).is_none()
     assert key_from_event(.Focus { gained: true }).is_none()
 }
