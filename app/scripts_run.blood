@@ -1,0 +1,83 @@
+// Running a project's scripts in the terminal drawer: from the Scripts view, the command palette, a key
+// bound to `script.<id>.run`, and in a new worktree. Only scripts saved in the project run, never
+// anything a repository declares. Ported from t1code `runProjectScript` (ui.tsx), `projectScripts.ts`
+// and, for the worktree, `ChatView.tsx` of its web app.
+namespace app
+
+/// The size of a shell that starts before its drawer was drawn.
+const UNSEEN_COLS: u64 = 80
+const UNSEEN_ROWS: u64 = 24
+
+fn AppState.find_script(app: AppState, project_id: str, script_id: str) -> Option<orchestration.ProjectScript> {
+    for script in app.scripts_of(project_id) { if script.id == script_id { return .Some(script.clone()) } }
+    .None
+}
+
+/// Run a script of the active thread's project in the thread's folder.
+fn AppState.run_script(mut app: AppState, script_id: str) {
+    let project_id = if app.active_thread() is .Some(thread) { thread.project_id.clone() } else {
+        app.status = .Some("Open a thread before running scripts")
+        return
+    }
+    let .Some(script) = app.find_script(project_id, script_id) else {
+        app.status = .Some("This project has no script \"${plain(script_id)}\"")
+        return
+    }
+    let _ = app.start_script(script)
+}
+
+/// Type the script into the active thread's terminal. False, with a status, when it cannot run.
+fn AppState.start_script(mut app: AppState, script: orchestration.ProjectScript) -> bool {
+    let (cwd, env) = match app.shell_place() {
+        .Ok(place) => place
+        .Err(message) => {
+            app.status = .Some(message)
+            return false
+        }
+    }
+    if app.active_worktree() is .Some(path) { env.push(("T3CODE_WORKTREE_PATH", path)) }
+    if !app.run_in_terminal(script.command, cwd, env) { return false }
+    app.status = .Some("Running ${plain(script.name)}")
+    true
+}
+
+/// Run the setup script, if the project has one, in the worktree just made for `thread_id`. The user
+/// may be typing, or look at something else by now: the focus, the view and the thread stay.
+fn AppState.run_setup_script(mut app: AppState, thread_id: str) {
+    let project_id = if app.engine.model().thread(thread_id) is .Some(thread) { thread.project_id.clone() } else { return }
+    let .Some(script) = orchestration.setup_script(app.scripts_of(project_id)) else { return }
+    let here = app.is_selected(thread_id)
+    let (thread, focus, view, overlay) = (app.selected_thread.clone(), app.focus, app.views.current, app.overlay)
+    let (open, shown, popup) = (app.terminal_open, app.terminal.shown.clone(), app.sidebar.popup.clone())
+    app.selected_thread = .Some(thread_id.clone())
+    if app.start_script(script) && app.active_pane_at() is .Some(at) {
+        let (t, tab, p) = at
+        // A shell starts once it has a size, which it gets by being drawn.
+        if app.terminal.threads[t].tabs[tab].panes[p].area.cols == 0 {
+            app.terminal.threads[t].tabs[tab].panes[p].area.cols = UNSEEN_COLS
+            app.terminal.threads[t].tabs[tab].panes[p].area.rows = UNSEEN_ROWS
+        }
+    }
+    app.selected_thread = thread
+    app.focus = focus
+    app.views.current = view
+    app.overlay = overlay
+    app.sidebar.popup = popup
+    if !here {
+        app.terminal_open = open
+        app.terminal.shown = shown
+    }
+}
+
+/// The palette's entries for the scripts of the active project.
+fn AppState.script_palette_entries(app: AppState) -> Vec<PaletteEntry> {
+    let entries: Vec<PaletteEntry> = []
+    let .Some(project_id) = app.scripts_project() else { return entries }
+    for script in app.scripts_of(project_id) {
+        entries.push(PaletteEntry {
+            section: "Scripts", icon: script_icon(script.icon).0, label: "Run ${plain(script.name)}", description: plain(script.command),
+            keywords: "script action run", target: .Command(orchestration.script_command(script.id)),
+        })
+    }
+    entries
+}

@@ -309,6 +309,8 @@ fn click_overlay(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         if hit is .EffortRow(i) { app.choose_effort(i) } else { app.overlay = .None }
     } else if app.overlay == .SettingsSelect {
         if hit is .MenuItem(i) { app.choose_setting(i) } else { app.overlay = .None }
+    } else if app.overlay == .ScriptDelete {
+        app.answer_script_removal(hit == Hit.ConfirmButton(true))
     } else if app.overlay == .GitMenu {
         if hit is .MenuItem(i) { app.choose_git_item(i) } else { app.overlay = .None }
     }

@@ -49,7 +49,7 @@ test "the wheel goes to the open view and Tab swaps it with the sidebar" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
         app.run_command("view.scripts")
-        let at = cell_of(mut app, "Scripts is not available")
+        let at = cell_of(mut app, "Project actions")
         assert report(mut app, 65, at)
         assert app.views.scripts.scroll == WHEEL_ROWS
         press(mut app, .Tab)

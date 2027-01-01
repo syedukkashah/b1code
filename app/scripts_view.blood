@@ -1,27 +1,345 @@
-// The Scripts view. A stub: main_view.blood routes to these functions, the contents are still to come.
+// The Scripts view: a project's saved commands, and the form that adds or edits one. Running them is
+// the work of scripts_run.blood. Ported from t1code `ProjectScriptsPanel` and the functions around it.
 namespace app
+
+/// t1code's icons: the id saved with a script, the glyph and the label.
+const SCRIPT_ICONS: [(str, str, str); 6] = [
+    ("play", "\u{f040a}", "Play"), ("test", "\u{f0668}", "Test"), ("lint", "\u{f04db}", "Lint"),
+    ("configure", "\u{f0493}", "Configure"), ("build", "\u{f01a7}", "Build"), ("debug", "\u{f00e4}", "Debug"),
+]
+const SCRIPTS_GLYPH: str = "\u{f0bc3}"
+/// Below this width the icon buttons go under their row's text.
+const ICON_ROW_WIDTH: u64 = 92
+
+/// The script being written. `script_id` is none for a new one.
+struct ScriptDraft {
+    project_id: str,
+    script_id: Option<str> = .None,
+    name: str = "",
+    command: str = "",
+    icon: str = "play",
+    setup: bool = false,
+    error: Option<str> = .None,
+}
+
+/// The script the delete question is about.
+struct ScriptRemoval { project_id: str, script_id: str, name: str, yes: bool = false }
 
 pub struct ScriptsView {
     /// The first body row shown.
     pub scroll: u64 = 0,
+    controls: ViewControls = ViewControls {},
+    draft: Option<ScriptDraft> = .None,
+    removal: Option<ScriptRemoval> = .None,
 }
 
-/// What a cell of this view stands for; draw it as `hit: .View(.Scripts(..))`.
+/// What a cell of this view stands for; draw it as `hit: .View(.Scripts(..))`. Scripts go by id.
 @derive(Eq, Show)
-pub enum ScriptsViewHit { Row(u64) }
+pub enum ScriptsViewHit { Add, Run(str), Edit(str), Delete(str), Name, Command, Icon(str), Setup, Save, Cancel }
 
-/// Called each time the view opens.
-fn AppState.open_scripts_view(mut app: AppState) needs { std.sys.Clock } { app.views.scripts.scroll = 0 }
+fn script_hit(hit: ScriptsViewHit) -> Hit { .View(.Scripts(hit.clone())) }
+
+/// The glyph and label of an icon. One that is new here looks like "play".
+fn script_icon(id: str) -> (str, str) {
+    for icon in SCRIPT_ICONS { if icon.0 == id { return (icon.1.clone(), icon.2.clone()) } }
+    (SCRIPT_ICONS[0].1.clone(), SCRIPT_ICONS[0].2.clone())
+}
+
+fn AppState.scripts_of(app: AppState, project_id: str) -> Vec<orchestration.ProjectScript> {
+    if app.engine.model().project(project_id) is .Some(project) { project.scripts.clone() } else { [] }
+}
+
+/// The project whose scripts the view shows: the active thread's, or else the selected one.
+fn AppState.scripts_project(app: AppState) -> Option<str> {
+    if app.workspace_project() is .Some(found) { .Some(found.0) } else { .None }
+}
+
+/// Called each time the view opens. An unsaved script stays.
+fn AppState.open_scripts_view(mut app: AppState) needs { std.sys.Clock } {
+    app.views.scripts.scroll = 0
+    app.views.scripts.controls = ViewControls {}
+    app.views.scripts.removal = .None
+}
+
+// --- Drawing ---
+
+fn AppState.script_form(app: AppState, draft: ScriptDraft, width: u64, mut rows: Vec<Line>) {
+    let p = app.palette
+    let inner = sub_sat(width, 2)
+    let selected = app.views.scripts.controls.selected
+    settings_section(if draft.script_id.is_some() { "Edit script" } else { "New script" }, p, mut rows)
+    settings_row(SettingsItem {
+        title: "Name", description: "Short label shown in the scripts panel.",
+        status: if draft.error is .Some(problem) { [(problem.clone(), p.warning)] } else { [] },
+        children: settings_input(draft.name, "Test", selected == script_hit(.Name), inner, p, script_hit(.Name)),
+    }, width, p, mut rows)
+    settings_row(SettingsItem {
+        title: "Command", description: "Shell command run in the active project/worktree.",
+        children: settings_input(draft.command, "bun run test", selected == script_hit(.Command), inner, p, script_hit(.Command)),
+    }, width, p, mut rows)
+
+    let icons: Vec<Span> = []
+    let children: Vec<Line> = []
+    for icon in SCRIPT_ICONS {
+        let button = settings_button("${icon.1} ${icon.2}", if draft.icon == icon.0 { .Active } else { .Inset }, p, script_hit(.Icon(icon.0.clone())))
+        if width < ICON_ROW_WIDTH && !icons.is_empty() && spans_width(icons) + 1 + cells(button.text) > inner {
+            children.push(Line { spans: std.mem.take(mut icons) })
+        }
+        if !icons.is_empty() { icons.push(span(" ", p.text)) }
+        icons.push(button)
+    }
+    let control: Vec<Span> = []
+    if width < ICON_ROW_WIDTH { children.push(Line { spans: icons }) } else { control = icons }
+    settings_row(SettingsItem { title: "Icon", description: "Pick the semantic script icon used in t3code.", control, children }, width, p, mut rows)
+    settings_row(SettingsItem {
+        title: "Run on worktree create", description: "Mark this as the setup script for new project worktrees.",
+        status: [(if draft.setup { "Enabled" } else { "Disabled" }, p.subtle)],
+        control: toggle_pill(draft.setup, p, script_hit(.Setup)),
+    }, width, p, mut rows)
+    settings_row(SettingsItem {
+        title: "Save script", description: "Persist the script to this project's metadata.",
+        control: [settings_button("Save", .Inset, p, script_hit(.Save)), span(" ", p.text), settings_button("Cancel", .Inset, p, script_hit(.Cancel))],
+    }, width, p, mut rows)
+    end_settings_section(mut rows)
+}
+
+fn AppState.scripts_rows(app: AppState, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let rows: Vec<Line> = []
+    settings_section("Project actions", p, mut rows)
+    let .Some(project_id) = app.scripts_project() else {
+        settings_row(SettingsItem {
+            title: "No project selected", description: "Add or select a project before configuring scripts.", control: [span(SCRIPTS_GLYPH, p.muted)],
+        }, width, p, mut rows)
+        end_settings_section(mut rows)
+        return rows
+    }
+    let scripts = app.scripts_of(project_id)
+    let chosen = if orchestration.primary_script(scripts) is .Some(script) { "Default: ${script.name}" } else { "No default script" }
+    settings_row(SettingsItem {
+        title: "Project scripts", description: "Create reusable shell commands for this project, matching t3code actions.",
+        status: [("${scripts.len()} configured · $chosen", p.subtle)],
+        control: [settings_button("Add script", .Inset, p, script_hit(.Add))],
+    }, width, p, mut rows)
+    if scripts.is_empty() {
+        settings_row(SettingsItem {
+            title: "No scripts", description: "Add lint, test, build, or setup commands to run from the TUI.", control: [span(SCRIPT_ICONS[0].1, p.muted)],
+        }, width, p, mut rows)
+    }
+    for script in scripts {
+        let (glyph, label) = script_icon(script.icon)
+        settings_row(SettingsItem {
+            title: script.name.clone(), description: script.command.clone(),
+            status: [("$label icon${if script.run_on_worktree_create { " · Runs when a worktree is created" } else { "" }}", p.subtle)],
+            control: [
+                span(glyph, p.info), span(" ", p.text),
+                settings_button("Run", .Inset, p, script_hit(.Run(script.id.clone()))), span(" ", p.text),
+                settings_button("Edit", .Inset, p, script_hit(.Edit(script.id.clone()))), span(" ", p.text),
+                settings_button("Delete", .Inset, p, script_hit(.Delete(script.id.clone()))),
+            ],
+        }, width, p, mut rows)
+    }
+    end_settings_section(mut rows)
+    if app.views.scripts.draft is .Some(draft) { app.script_form(draft, width, mut rows) }
+    rows
+}
 
 /// The view's rows; the router cuts or pads them to `width` by `height` cells.
 fn AppState.draw_scripts_view(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
-    [line_of(span("Scripts is not available yet.", app.palette.subtle))]
+    // A draft belongs to its project.
+    let stale = if app.views.scripts.draft is .Some(draft) { app.scripts_project() != Option.Some(draft.project_id.clone()) } else { false }
+    if stale { app.views.scripts.draft = .None }
+    let rows = app.scripts_rows(width)
+    app.views.scripts.controls.show(rows, mut app.views.scripts.scroll, height, app.palette)
+}
+
+/// The question before a script is deleted.
+fn draw_script_removal(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64) {
+    let .Some(removal) = app.views.scripts.removal.clone() else { return }
+    let p = app.palette
+    let width = dialog_width(CONFIRM_WIDTH, screen_width)
+    let inner = sub_sat(width, 2)
+    let lines = text_rows("Delete ${removal.name}?", p.text, inner)
+    lines.push(blank_line())
+    push_all(mut lines, text_rows("This removes the project script from the current project.", p.muted, inner))
+    lines.push(blank_line())
+    lines.push(answer_row("Cancel", "Delete", removal.yes, inner, p, .ConfirmButton(false), .ConfirmButton(true)))
+    show_dialog(mut app, mut v, "script-delete", lines, width)
+}
+
+// --- Changes ---
+
+/// Save `scripts` as the project's. False, with a status, when that failed.
+fn AppState.save_scripts(mut app: AppState, project_id: str, scripts: Vec<orchestration.ProjectScript>) -> bool needs { std.sys.Clock } {
+    let events = app.dispatch(.ProjectMetaUpdate { project_id: project_id.clone(), title: .None, workspace_root: .None, scripts: .Some(scripts.clone()) })
+    // No event: dispatch has set the status.
+    if events.is_empty() { return false }
+    app.status = .Some("Scripts saved")
+    true
+}
+
+fn AppState.edit_script(mut app: AppState, move draft: ScriptDraft) {
+    app.views.scripts.draft = .Some(draft)
+    app.select_script_control(.Name)
+    app.views.scripts.controls.follow = true
+}
+
+fn AppState.select_script_control(mut app: AppState, hit: ScriptsViewHit) { app.views.scripts.controls.selected = script_hit(hit) }
+
+fn AppState.close_script_form(mut app: AppState) {
+    app.views.scripts.draft = .None
+    app.select_script_control(.Add)
+    app.views.scripts.controls.follow = true
+}
+
+fn AppState.save_script_draft(mut app: AppState) needs { std.sys.Clock } {
+    let .Some(draft) = app.views.scripts.draft.clone() else { return }
+    let name = draft.name.trim().clone()
+    let command = draft.command.trim().clone()
+    if name.is_empty() || command.is_empty() {
+        draft.error = .Some(if name.is_empty() { "Name is required." } else { "Command is required." })
+        app.views.scripts.draft = .Some(draft)
+        app.select_script_control(if name.is_empty() { .Name } else { .Command })
+        app.views.scripts.controls.follow = true
+        return
+    }
+    let scripts = app.scripts_of(draft.project_id)
+    let id = draft.script_id.clone() ?? orchestration.next_script_id(name, scripts)
+    let saved = orchestration.ProjectScript { id, name, command, icon: draft.icon.clone(), run_on_worktree_create: draft.setup }
+    if app.save_scripts(draft.project_id, orchestration.scripts_with(scripts, saved)) { return app.close_script_form() }
+    draft.error = .Some(app.status.clone() ?? "Failed to save script.")
+    app.views.scripts.draft = .Some(draft)
+}
+
+fn AppState.ask_to_delete_script(mut app: AppState, script_id: str) {
+    let .Some(project_id) = app.scripts_project() else { return }
+    let .Some(script) = app.find_script(project_id, script_id) else { return }
+    app.views.scripts.removal = .Some(ScriptRemoval { project_id, script_id: script_id.clone(), name: script.name.clone() })
+    app.overlay = .ScriptDelete
+}
+
+fn AppState.answer_script_removal(mut app: AppState, yes: bool) needs { std.sys.Clock } {
+    app.overlay = .None
+    let asked = std.mem.replace(mut app.views.scripts.removal, .None)
+    let .Some(removal) = asked else { return }
+    if !yes { return }
+    let left = app.scripts_of(removal.project_id)
+    left.retain { s => s.id != removal.script_id }
+    if !app.save_scripts(removal.project_id, left) { return }
+    // Saving the form would bring the script back.
+    let edited = if app.views.scripts.draft is .Some(draft) { draft.script_id == Option.Some(removal.script_id.clone()) } else { false }
+    if edited { app.views.scripts.draft = .None }
+}
+
+fn handle_script_removal(mut app: AppState, key: Key) needs { std.sys.Clock } {
+    let yes = if app.views.scripts.removal is .Some(removal) { removal.yes } else { false }
+    match key.code {
+        .Esc | .Char('n') | .Char('N') => app.answer_script_removal(false)
+        .Char('y') | .Char('Y') => app.answer_script_removal(true)
+        .Left | .Right | .Tab | .BackTab => if app.views.scripts.removal.clone() is .Some(removal) {
+            app.views.scripts.removal = .Some(ScriptRemoval { yes: !yes, ..removal })
+        }
+        .Enter => app.answer_script_removal(yes)
+        _ => ()
+    }
+}
+
+// --- Keys, clicks and text ---
+
+/// The input that takes typed text.
+fn AppState.script_input(app: AppState) -> Option<ScriptsViewHit> {
+    if app.views.scripts.draft.is_none() { return .None }
+    if app.views.scripts.controls.selected == script_hit(.Name) { return .Some(.Name) }
+    if app.views.scripts.controls.selected == script_hit(.Command) { return .Some(.Command) }
+    .None
+}
+
+/// Put `text` in the focused input.
+fn AppState.set_script_input(mut app: AppState, input: ScriptsViewHit, text: str) {
+    let .Some(draft) = app.views.scripts.draft.clone() else { return }
+    if input == .Name { draft.name = text.clone() } else { draft.command = text.clone() }
+    draft.error = .None
+    app.views.scripts.draft = .Some(draft)
+}
+
+fn AppState.script_input_text(app: AppState, input: ScriptsViewHit) -> str {
+    let .Some(draft) = app.views.scripts.draft else { return "" }
+    if input == .Name { draft.name.clone() } else { draft.command.clone() }
 }
 
 /// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
-fn AppState.key_scripts_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } { false }
+fn AppState.key_scripts_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    if app.views.scripts.draft.is_some() && key.code == .Esc {
+        app.close_script_form()
+        return true
+    }
+    if app.script_input() is .Some(input) {
+        match key.code {
+            .Enter => {
+                if input == .Name {
+                    app.select_script_control(.Command)
+                    app.views.scripts.controls.follow = true
+                } else { app.save_script_draft() }
+                return true
+            }
+            .Backspace => {
+                app.set_script_input(input, without_last_char(app.script_input_text(input)))
+                return true
+            }
+            // AltGr characters arrive with Ctrl and Alt both set.
+            .Char(c) => if key.ctrl == key.alt {
+                let text = app.script_input_text(input)
+                push_scalar(mut text, c)
+                app.set_script_input(input, text)
+                return true
+            }
+            _ => ()
+        }
+    }
+    match app.views.scripts.controls.key(key, mut app.views.scripts.scroll) {
+        .Used => true
+        .Press(hit) => {
+            if hit is .View(.Scripts(part)) { app.click_scripts_view(part) }
+            true
+        }
+        .Unused => {
+            if key.code != .Delete && key.code != .Backspace { return false }
+            // Delete asks about the script the keys are on.
+            if app.views.scripts.controls.selected is .View(.Scripts(part)) {
+                match part {
+                    .Run(id) | .Edit(id) | .Delete(id) => {
+                        app.ask_to_delete_script(id)
+                        return true
+                    }
+                    _ => ()
+                }
+            }
+            false
+        }
+    }
+}
 
-fn AppState.click_scripts_view(mut app: AppState, hit: ScriptsViewHit) needs { std.sys.Clock } {}
+fn AppState.click_scripts_view(mut app: AppState, hit: ScriptsViewHit) needs { std.sys.Clock } {
+    app.select_script_control(hit)
+    match hit {
+        .Add => if app.scripts_project() is .Some(project_id) { app.edit_script(ScriptDraft { project_id }) }
+        .Edit(id) => {
+            let .Some(project_id) = app.scripts_project() else { return }
+            let .Some(script) = app.find_script(project_id, id) else { return }
+            app.edit_script(ScriptDraft {
+                project_id, script_id: .Some(script.id.clone()), name: script.name.clone(), command: script.command.clone(),
+                icon: script.icon.clone(), setup: script.run_on_worktree_create,
+            })
+        }
+        .Run(id) => app.run_script(id)
+        .Delete(id) => app.ask_to_delete_script(id)
+        .Name | .Command => ()
+        .Icon(id) => if app.views.scripts.draft.clone() is .Some(draft) { app.views.scripts.draft = .Some(ScriptDraft { icon: id.clone(), ..draft }) }
+        .Setup => if app.views.scripts.draft.clone() is .Some(draft) { app.views.scripts.draft = .Some(ScriptDraft { setup: !draft.setup, ..draft }) }
+        .Save => app.save_script_draft()
+        .Cancel => app.close_script_form()
+    }
+}
 
 /// Drawing must clamp the position.
 fn AppState.wheel_scripts_view(mut app: AppState, up: bool) {
@@ -29,4 +347,6 @@ fn AppState.wheel_scripts_view(mut app: AppState, up: bool) {
 }
 
 /// Pasted text without line breaks.
-fn AppState.paste_scripts_view(mut app: AppState, text: str) {}
+fn AppState.paste_scripts_view(mut app: AppState, text: str) {
+    if app.script_input() is .Some(input) { app.set_script_input(input, "${app.script_input_text(input)}$text") }
+}

@@ -143,6 +143,7 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
         .Workspace => draw_workspace(mut app, mut v, sidebar_width, width, height)
         .SettingsSelect => draw_settings_select(mut app, mut v)
         .GitMenu => draw_git_menu(mut app, mut v)
+        .ScriptDelete => draw_script_removal(mut app, mut v, width)
         .None => ()
     }
     draw_sidebar_popup(mut app, mut v, width, height)
@@ -165,7 +166,7 @@ fn inset_lines(lines: Vec<Line>, width: u64, bg: ui.tokens.PackedColor) -> Vec<L
 
 /// Whether a dialog with a scrim behind it is open.
 fn AppState.shows_dialog(app: AppState) -> bool {
-    if app.overlay == .CommandPalette || app.overlay == .ProjectEntry { return true }
+    if app.overlay == .CommandPalette || app.overlay == .ProjectEntry || app.overlay == .ScriptDelete { return true }
     if app.overlay == .Workspace && app.workspace.menu == .Remove { return true }
     match app.sidebar.popup {
         .Confirm { .. } | .ConfirmArchive { .. } | .Rename { .. } => true

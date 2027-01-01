@@ -104,6 +104,7 @@ fn AppState.palette_entries(app: AppState, now: u64) -> Vec<PaletteEntry> {
     for entry in app.static_palette_entries() { if entry.matches(query) { found.push(entry.clone()) } }
     // The commands t1code has on a key or a button only: found by a search, not listed.
     if !query.is_empty() {
+        for entry in app.script_palette_entries() { if entry.matches(query) { found.push(entry.clone()) } }
         for action in palette_actions() {
             let entry = PaletteEntry {
                 section: "Actions", icon: "›", label: action.label.clone(), keywords: action.keywords.clone(), target: .Command(action.command.clone()),

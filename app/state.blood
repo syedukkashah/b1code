@@ -16,7 +16,7 @@ pub enum FocusArea { Projects, Threads, Composer, Timeline, Diff, Terminal, View
 
 /// The active modal overlay, if any.
 @derive(Copy, Eq, Show)
-pub enum Overlay { None, CommandPalette, ModelPicker, ProjectEntry, Workspace, Effort, SettingsSelect, GitMenu }
+pub enum Overlay { None, CommandPalette, ModelPicker, ProjectEntry, Workspace, Effort, SettingsSelect, GitMenu, ScriptDelete }
 
 /// A command-palette action. `keywords` are found by a search but not shown.
 @derive(Eq, Show)
@@ -524,6 +524,7 @@ pub fn AppState.run_command(mut app: AppState, command: str) needs { std.sys.Clo
         "view.thread" => app.return_to_thread_view()
         _ => {
             if app.run_view_command(command) { return }
+            if orchestration.script_id_from_command(command) is .Some(id) { return app.run_script(id) }
             if input.thread_jump_index_from_command(command) is .Some(index) { app.jump_thread(index) }
             if input.model_picker_jump_index_from_command(command) is .Some(index) { app.model_picker_jump(index) }
         }

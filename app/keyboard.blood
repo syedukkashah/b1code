@@ -149,6 +149,7 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
         .Effort => return handle_effort_menu(mut app, key)
         .SettingsSelect => return handle_settings_select(mut app, key)
         .GitMenu => return handle_git_menu(mut app, key)
+        .ScriptDelete => return handle_script_removal(mut app, key)
         .Workspace => return handle_workspace(mut app, key)
         .ProjectEntry => return handle_project_entry(mut app, key)
         .None => ()

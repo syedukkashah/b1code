@@ -17,11 +17,16 @@ struct WireEnvelope {
     channel: Option<str> = .None,
 }
 
+/// Ported from `ProjectScript` (packages/contracts/src/orchestration.ts).
+@derive(std.Json)
+struct WireScript { id: str, name: str, command: str, icon: str = "play", runOnWorktreeCreate: bool = false }
+
 @derive(std.Json)
 struct WireProject {
     id: str,
     title: str,
     workspaceRoot: str,
+    scripts: Vec<WireScript> = [],
     createdAt: str = "",
     updatedAt: str = "",
     deletedAt: Option<str> = .None,
@@ -305,6 +310,9 @@ fn read_snapshot(text: str) -> RemoteSnapshot fails { std.json.Bad } {
             id: project.id.clone(),
             title: plain(project.title),
             workspace_root: project.workspaceRoot.clone(),
+            scripts: project.scripts.map { s => orchestration.ProjectScript {
+                id: s.id.clone(), name: s.name.clone(), command: s.command.clone(), icon: s.icon.clone(), run_on_worktree_create: s.runOnWorktreeCreate,
+            } },
             created_at: iso_ms(project.createdAt),
             updated_at: iso_ms(project.updatedAt),
         })
@@ -369,11 +377,17 @@ fn wire_command(command: orchestration.Command, command_id: str, now: u64, image
             o.put("workspaceRoot", workspace_root)
             o.put("createdAt", iso_time(now))
         }
-        .ProjectMetaUpdate { project_id, title, workspace_root } => {
+        .ProjectMetaUpdate { project_id, title, workspace_root, scripts } => {
             o.put("type", "project.meta.update")
             o.put("projectId", project_id)
             if title is .Some(value) { o.put("title", value) }
             if workspace_root is .Some(root) { o.put("workspaceRoot", root) }
+            if scripts is .Some(list) {
+                let wire: Vec<WireScript> = list.map { s => WireScript {
+                    id: s.id.clone(), name: s.name.clone(), command: s.command.clone(), icon: s.icon.clone(), runOnWorktreeCreate: s.run_on_worktree_create,
+                } }
+                o.raw("scripts", std.json.encode(wire))
+            }
         }
         .ProjectDelete { project_id } => {
             o.put("type", "project.delete")

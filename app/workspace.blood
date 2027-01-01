@@ -369,6 +369,7 @@ fn AppState.apply_branch_report(mut app: AppState, report: BranchReport) needs {
                 app.status = .Some("The worktree ${plain(path)} was created, but its thread is gone")
                 return
             }
+            app.run_setup_script(thread_id)
             let .Some(draft) = app.release_turn(thread_id) else { return }
             app.workspace.names.push(BranchNameJob {
                 thread_id: thread_id.clone(), path: path.clone(), branch: branch.clone(), prompt: draft.text.clone(),
