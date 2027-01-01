@@ -1,0 +1,119 @@
+// A SQLite database: prepared statements, kept for reuse, with values bound by position (from 1).
+// SQL text is always a constant; values never become part of it.
+namespace server
+
+pub extern service Sqlite {
+    /// `path` and the SQL of `exec` end in NUL. Handles are 0 on failure.
+    fn open(path: [u8]) -> u64 = "b1db_open"
+    fn close(db: u64) -> i32 = "b1db_close"
+    fn exec(db: u64, sql: [u8]) -> i32 = "b1db_exec"
+    fn prepare(db: u64, sql: [u8]) -> u64 = "b1db_prepare"
+    fn finalize(statement: u64) -> i32 = "b1db_finalize"
+    fn reset(statement: u64) = "b1db_reset"
+    /// 1 for a row, 0 when done, -1 when it failed.
+    fn step(statement: u64) -> i32 = "b1db_step"
+    fn bind_text(statement: u64, at: i32, text: [u8]) -> i32 = "b1db_bind_text"
+    fn bind_int(statement: u64, at: i32, value: i64) -> i32 = "b1db_bind_int"
+    fn bind_null(statement: u64, at: i32) -> i32 = "b1db_bind_null"
+    /// Columns count from 0.
+    fn is_null(statement: u64, at: i32) -> i32 = "b1db_is_null"
+    fn column_int(statement: u64, at: i32) -> i64 = "b1db_column_int"
+    fn column_len(statement: u64, at: i32) -> u64 = "b1db_column_len"
+    fn column_copy(statement: u64, at: i32, mut out: [u8]) = "b1db_column_copy"
+    fn error(db: u64, mut out: [u8]) -> u64 = "b1db_error"
+    fn rowid(db: u64) -> i64 = "b1db_rowid"
+}
+
+@derive(Eq, Show)
+pub struct DbError { pub message: str }
+
+pub struct Db { priv handle: u64, priv statements: Map<str, u64> = Map.new() }
+
+/// A statement whose values are being bound, or that is at a row.
+@derive(Copy)
+pub struct Statement { priv handle: u64 }
+
+pub fn Db.open(path: str) -> Db needs { Sqlite } fails { DbError } {
+    let handle = Sqlite.open("$path\0")
+    if handle == 0 { fail DbError { message: "cannot open the database $path" } }
+    Db { handle }
+}
+
+pub fn Db.close(mut db: Db) needs { Sqlite } {
+    db.statements.for_each { _, statement => { let _ = Sqlite.finalize(statement) } }
+    db.statements = Map.new()
+    let _ = Sqlite.close(db.handle)
+}
+
+fn Db.error(db: Db) -> DbError needs { Sqlite } {
+    let text: Vec<u8> = Vec.filled(512, 0u8)
+    let n = Sqlite.error(db.handle, mut text)
+    text.truncate(n)
+    DbError { message: text.into_str_lossy() }
+}
+
+/// Run statements that take no values.
+pub fn Db.exec(db: Db, sql: str) needs { Sqlite } fails { DbError } {
+    if Sqlite.exec(db.handle, "$sql\0") != 0 { fail db.error() }
+}
+
+/// The statement for `sql`, ready for its values.
+pub fn Db.statement(mut db: Db, sql: str) -> Statement needs { Sqlite } fails { DbError } {
+    if db.statements.lookup(sql) is .Some(handle) {
+        Sqlite.reset(handle)
+        return Statement { handle }
+    }
+    let handle = Sqlite.prepare(db.handle, sql)
+    if handle == 0 { fail db.error() }
+    db.statements.insert(sql.clone(), handle)
+    Statement { handle }
+}
+
+pub fn Statement.text(s: Statement, at: i32, value: str) needs { Sqlite } { let _ = Sqlite.bind_text(s.handle, at, value) }
+
+pub fn Statement.optional(s: Statement, at: i32, value: Option<str>) needs { Sqlite } {
+    if value is .Some(text) { s.text(at, text) } else { let _ = Sqlite.bind_null(s.handle, at) }
+}
+
+pub fn Statement.int(s: Statement, at: i32, value: u64) needs { Sqlite } { let _ = Sqlite.bind_int(s.handle, at, value.to_i64()) }
+
+pub fn Statement.optional_int(s: Statement, at: i32, value: Option<u64>) needs { Sqlite } {
+    if value is .Some(n) { s.int(at, n) } else { let _ = Sqlite.bind_null(s.handle, at) }
+}
+
+/// Go to the next row; false when there is none.
+pub fn Db.next(db: Db, s: Statement) -> bool needs { Sqlite } fails { DbError } {
+    match Sqlite.step(s.handle) {
+        1 => true
+        0 => { Sqlite.reset(s.handle); false }
+        _ => {
+            let error = db.error()
+            Sqlite.reset(s.handle)
+            fail error
+        }
+    }
+}
+
+/// Run a statement that answers no rows.
+pub fn Db.run(db: Db, s: Statement) needs { Sqlite } fails { DbError } {
+    while db.next(s)? {}
+}
+
+/// The `sequence` or `row_id` of the last insert.
+pub fn Db.last_id(db: Db) -> u64 needs { Sqlite } { Sqlite.rowid(db.handle).to_u64() }
+
+pub fn Statement.get(s: Statement, at: i32) -> str needs { Sqlite } {
+    let bytes: Vec<u8> = Vec.filled(Sqlite.column_len(s.handle, at), 0u8)
+    Sqlite.column_copy(s.handle, at, mut bytes)
+    bytes.into_str_lossy()
+}
+
+pub fn Statement.get_optional(s: Statement, at: i32) -> Option<str> needs { Sqlite } {
+    if Sqlite.is_null(s.handle, at) != 0 { .None } else { .Some(s.get(at)) }
+}
+
+pub fn Statement.get_int(s: Statement, at: i32) -> u64 needs { Sqlite } { Sqlite.column_int(s.handle, at).to_u64() }
+
+pub fn Statement.get_optional_int(s: Statement, at: i32) -> Option<u64> needs { Sqlite } {
+    if Sqlite.is_null(s.handle, at) != 0 { .None } else { .Some(s.get_int(at)) }
+}

@@ -1,0 +1,50 @@
+namespace server
+
+test "values round trip and statements are reused" {
+    provide { Sqlite } {
+        let db = Db.open(":memory:")?
+        db.exec("CREATE TABLE t (a TEXT, b INTEGER)")?
+        for (text, n) in [("it's; DROP TABLE t; --", 1u64), ("", 2u64), ("héllo \0 wörld", 3u64)] {
+            let insert = db.statement("INSERT INTO t VALUES (?, ?)")?
+            insert.text(1, text)
+            insert.int(2, n)
+            db.run(insert)?
+            assert db.last_id() == n
+            let read = db.statement("SELECT a FROM t WHERE b = ?")?
+            read.int(1, n)
+            assert db.next(read)?
+            assert read.get(0) == text
+        }
+        let empty = db.statement("INSERT INTO t VALUES (?, ?)")?
+        empty.optional(1, .None)
+        empty.optional_int(2, .None)
+        db.run(empty)?
+        let read = db.statement("SELECT a, b FROM t WHERE a IS NULL")?
+        assert db.next(read)?
+        assert read.get_optional(0).is_none() && read.get_optional_int(1).is_none()
+        assert !db.next(read)?
+        db.close()
+    }
+}
+
+test "a failing statement says why" {
+    provide { Sqlite } {
+        let db = Db.open(":memory:")?
+        let said = try { let _ = db.statement("SELECT * FROM missing")?; "ok" } catch { e => e.message.clone() }
+        assert said == "no such table: missing"
+        db.close()
+    }
+}
+
+test "migrations run once" {
+    provide { Sqlite } {
+        let db = Db.open(":memory:")?
+        db.migrate()?
+        db.migrate()?
+        let count = db.statement("SELECT COUNT(*), MAX(name) FROM effect_sql_migrations WHERE migration_id = 18 OR migration_id < 18")?
+        assert db.next(count)?
+        assert count.get_int(0) == 18
+        assert db.has_column("projection_threads", "archived_at")?
+        db.close()
+    }
+}

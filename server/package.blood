@@ -1,0 +1,17 @@
+/// The server process: commands, events and projections in SQLite, pushed to clients over WebSocket.
+/// Ported from t1code `apps/server`.
+Package {
+    name: "server"
+    ffi: Ffi {
+        symbols: [
+            "b1db_open", "b1db_close", "b1db_exec", "b1db_prepare", "b1db_finalize", "b1db_reset", "b1db_step", "b1db_bind_text",
+            "b1db_bind_int", "b1db_bind_null", "b1db_is_null", "b1db_column_int", "b1db_column_len", "b1db_column_copy",
+            "b1db_error", "b1db_rowid",
+        ]
+        common: Link { c_sources: ["sqlite.c"] }
+        linux: Link { libs: ["sqlite3"] }
+        macos: Link { libs: ["sqlite3"] }
+        windows: Link { libs: ["winsqlite3"] }
+    }
+    deps: [Dep { name: "contract" }]
+}
