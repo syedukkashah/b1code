@@ -31,7 +31,8 @@ fn show_dialog(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, key: s
 fn show_centered(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, key: str, lines: Vec<Line>, width: u64) {
     let height = v.height().to_u64()
     let block = fit_block(lines, width, std.num.min(lines.len(), height), app.palette.popup)
-    let (x, y) = popup_origin(width, block.len(), v.width().to_u64(), height)
+    // t1code's layout rounds a half row or column up.
+    let (x, y) = ((sub_sat(v.width().to_u64(), width) + 1) / 2, (height - block.len() + 1) / 2)
     show_panel(mut app, mut v, key, block, x, y)
 }
 
