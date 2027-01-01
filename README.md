@@ -64,6 +64,15 @@ cd C:\path\to\your\project
   its own config folder and login.
 - **Keybindings and connections views**: edit shortcuts (saved in `keybindings.json`), open that file in
   your editor, and manage server connections.
+- **Project scripts**: save commands per project in the Scripts view, and run them in the terminal from
+  there, from the command palette (Ctrl+K), or with a key bound to `script.<id>.run`. One can be marked to run in each
+  new worktree. b1code never runs a script that a repository declares.
+- **Open in Editor and Open Folder** for threads and projects, from the sidebar menu or the palette.
+- **Settings, themes, archive and diagnostics** views, as in t1code. Replies appear when complete
+  unless you turn on assistant streaming in Settings, which is t1code's default too.
+- **Branches and worktrees** (under the composer): pick a branch, or start a thread in its own `git`
+  worktree. Removing a worktree asks first, refuses with uncommitted or untracked files, keeps the branch,
+  and deletes git-ignored files such as `.env`. Not available on a server connection.
 - **Git actions** (the `git` button in the header, or "Git actions" in the palette): commit, push, pull
   and pull requests. Pushes are never forced and pulls only fast-forward. `/publish owner/repo` makes the
   repository on GitHub, GitLab, Azure DevOps or Bitbucket. Needs the host's own CLI, such as `gh`.
@@ -104,8 +113,8 @@ cd C:\path\to\your\project
 - **Approval mode is not a full sandbox.** Codex runs allowed actions in its workspace sandbox, so
   writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
-- **It does not yet match t1code.** Missing: project scripts, Open in Editor and Open Folder for threads,
-  and `git` actions on a server connection. This list may not be complete.
+- **It does not yet match t1code.** Missing: images shown inside the terminal (the preview opens the
+  system's image viewer instead), and `git` actions on a server connection. This list may not be complete.
 - **Git actions start at once.** As in t1code's terminal app, choosing Commit, Push or Create PR asks
   nothing first. Commit stages every change that is not ignored, and sends the diff to Codex for the
   message. GitLab, Azure DevOps and Bitbucket have not been tried against the real services.

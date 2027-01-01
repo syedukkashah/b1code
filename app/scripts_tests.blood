@@ -1,0 +1,251 @@
+namespace app
+
+fn script_app() -> AppState needs { std.sys.Clock } {
+    let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), "C:\\work")
+    app.open_main_view(.Scripts)
+    app
+}
+
+/// The scripts of the shown project.
+fn saved_scripts(app: AppState) -> Vec<orchestration.ProjectScript> { app.scripts_of(app.scripts_project() ?? "") }
+
+fn add_script(mut app: AppState, name: str, command: str, setup: bool) needs { std.sys.Clock } {
+    app.open_main_view(.Scripts)
+    app.click_scripts_view(.Add)
+    app.paste_scripts_view(name)
+    app.click_scripts_view(.Command)
+    app.paste_scripts_view(command)
+    if setup { app.click_scripts_view(.Setup) }
+    app.click_scripts_view(.Save)
+}
+
+test "a script is added, edited and deleted with the keyboard" {
+    provide { std.sys.Clock.Fixed } {
+        let app = script_app()
+        assert render_text(mut app, 140, 44).contains("No scripts")
+        press(mut app, .Down)
+        press(mut app, .Enter)
+        assert render_text(mut app, 140, 44).contains("New script")
+        // Both fields are needed, and letters are text, not shortcuts.
+        app.click_scripts_view(.Save)
+        assert render_text(mut app, 140, 44).contains("Name is required.")
+        type_text(mut app, "Run tests")
+        press(mut app, .Enter)
+        press(mut app, .Enter)
+        assert render_text(mut app, 140, 44).contains("Command is required.")
+        type_text(mut app, "make testt")
+        press(mut app, .Backspace)
+        app.click_scripts_view(.Icon("test"))
+        app.click_scripts_view(.Save)
+        let scripts = saved_scripts(app)
+        assert scripts.len() == 1 && scripts[0].id == "run-tests" && scripts[0].name == "Run tests"
+        assert scripts[0].command == "make test" && scripts[0].icon == "test" && !scripts[0].run_on_worktree_create
+        let shown = render_text(mut app, 140, 44)
+        assert shown.contains("1 configured") && shown.contains("Default: Run tests") && shown.contains("Test icon")
+        assert app.terminal.threads.is_empty()
+
+        app.click_scripts_view(.Edit("run-tests"))
+        assert render_text(mut app, 140, 44).contains("Edit script")
+        type_text(mut app, "!")
+        app.click_scripts_view(.Save)
+        assert saved_scripts(app)[0].name == "Run tests!" && saved_scripts(app)[0].id == "run-tests"
+
+        // Esc leaves the form first, without saving.
+        app.click_scripts_view(.Edit("run-tests"))
+        type_text(mut app, "zzz")
+        press(mut app, .Esc)
+        assert app.in_view() && app.views.scripts.draft.is_none() && saved_scripts(app)[0].name == "Run tests!"
+
+        app.click_scripts_view(.Delete("run-tests"))
+        assert render_text(mut app, 140, 44).contains("Delete Run tests!?")
+        press(mut app, .Enter)
+        assert saved_scripts(app).len() == 1 && app.overlay == .None
+        app.click_scripts_view(.Delete("run-tests"))
+        press(mut app, .Right)
+        press(mut app, .Enter)
+        assert saved_scripts(app).is_empty()
+    }
+}
+
+test "the mouse runs a script and answers the delete question" {
+    provide { std.sys.Clock.Fixed } {
+        let app = script_app()
+        add_script(mut app, "Lint", "make lint", false)
+        render_text(mut app, 140, 44)
+        let .Some(row) = app.hits.find(.View(.Scripts(.Delete("lint")))) else { assert false; return }
+        let col: u64 = 0
+        while col < 140 && app.hits.at(col, row) != Hit.View(.Scripts(.Delete("lint"))) { col += 1 }
+        let _ = handle_mouse(mut app, terminal.MOUSE_PRESS, LEFT_BUTTON, col, row)
+        assert app.overlay == .ScriptDelete
+        click_overlay(mut app, .ConfirmButton(false))
+        assert app.overlay == .None && saved_scripts(app).len() == 1
+        app.click_scripts_view(.Run("lint"))
+        assert app.terminal_open && !app.in_view() && pending_input(app) == "make lint\r"
+        assert app.status == Option.Some("Running Lint")
+    }
+}
+
+test "only one script sets up worktrees" {
+    provide { std.sys.Clock.Fixed } {
+        let app = script_app()
+        add_script(mut app, "One", "1", true)
+        add_script(mut app, "Two", "2", true)
+        let scripts = saved_scripts(app)
+        assert !scripts[0].run_on_worktree_create && scripts[1].run_on_worktree_create
+    }
+}
+
+test "the palette and a bound command run a script, an unknown one does not" {
+    provide { std.sys.Clock.Fixed } {
+        let app = script_app()
+        add_script(mut app, "Build", "make all", false)
+        app.toggle_command_palette()
+        type_text(mut app, "run build")
+        press(mut app, .Enter)
+        assert pending_input(app) == "make all\r"
+
+        let other = script_app()
+        add_script(mut other, "Build", "make all", false)
+        other.run_command("script.nope.run")
+        assert other.terminal.threads.is_empty()
+        other.run_command("script.build.run")
+        assert pending_input(other) == "make all\r"
+    }
+}
+
+test "the setup script runs in the new worktree and leaves the user alone" {
+    provide { std.sys.Clock.Fixed } {
+        let app = script_app()
+        add_script(mut app, "Setup", "make deps", true)
+        app.return_to_thread_view()
+        let project = app.selected_project.clone() ?? ""
+        let thread_id = app.create_thread(project) ?? ""
+        let _ = app.dispatch(.ThreadWorkspaceSet { thread_id: thread_id.clone(), branch: .Some("b"), worktree_path: .Some("C:\\tree"), new_worktree: false })
+        // The user is in another thread by now.
+        let other = app.create_thread(project)
+        app.focus = .Composer
+        app.run_setup_script(thread_id)
+        assert app.selected_thread == other && app.focus == .Composer && !app.terminal_open
+        let .Some(at) = app.terminal.threads.find_index({ t => t.thread_id == thread_id }) else { assert false; return }
+        let pane = app.terminal.threads[at].tabs[0].panes[0].clone()
+        assert pane.cwd == "C:\\tree" && std.text.from_utf8_lossy(pane.input) == "make deps\r"
+        assert pane.area.cols > 0 && pane.area.rows > 0
+        assert pane.env.contains(("T3CODE_PROJECT_ROOT", "C:\\work")) && pane.env.contains(("T3CODE_WORKTREE_PATH", "C:\\tree"))
+    }
+}
+
+test "a server's scripts are read and saved there" {
+    provide { std.sys.Clock.Fixed } {
+        let text = SNAPSHOT_ANSWER.replace("\"scripts\":[]", "\"scripts\":[{\"id\":\"s\",\"name\":\"Serve\",\"command\":\"go\",\"icon\":\"play\",\"runOnWorktreeCreate\":true}]")
+        let snapshot = read_snapshot(text)?
+        assert snapshot.model.projects[0].scripts[0].name == "Serve" && snapshot.model.projects[0].scripts[0].run_on_worktree_create
+        let command = orchestration.Command.ProjectMetaUpdate { project_id: "p1", title: .None, workspace_root: .None, scripts: .Some(snapshot.model.projects[0].scripts.clone()) }
+        let wire = wire_command(command, "c", 0) ?? ""
+        assert wire.contains("\"scripts\":[{\"id\":\"s\"") && wire.contains("\"runOnWorktreeCreate\":true")
+        let app = connected()
+        app.selected_project = .Some("p1")
+        add_script(mut app, "Ship", "make ship", false)
+        let queued = app.remote.link.queued
+        assert queued[queued.len() - 1].contains("make ship")
+        assert app.views.scripts.draft.is_none()
+    }
+}
+
+test "the sidebar and the palette open a folder in an editor or the file manager" {
+    provide { std.sys.Clock.Fixed } {
+        let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), "C:\\work")
+        let project = app.selected_project.clone() ?? ""
+        app.run_sidebar_action(.Project(project.clone()), .OpenEditor)
+        app.run_sidebar_action(.Project(project.clone()), .OpenFolder)
+        app.run_command("folder.open")
+        assert app.editor_jobs.len() == 3 && app.editor_jobs[0].with == .Editor && app.editor_jobs[1].with == .Folder
+        for job in app.editor_jobs { assert job.path == "C:\\work" }
+        app.editor_jobs = []
+        app.run_sidebar_action(.Project("gone"), .OpenFolder)
+        assert app.editor_jobs.is_empty() && app.status == Option.Some("Path unavailable")
+        app.run_command("project.menu")
+        let shown = render_text(mut app, 140, 44)
+        assert shown.contains("Open in Editor") && shown.contains("Open Folder")
+    }
+}
+
+test "an image opens in the preview, and only an image in the viewer" {
+    provide { std.sys.Clock.Fixed } {
+        let app = image_app()
+        let here = if std.os.target() is .Windows { "C:\\pics\\a.png" } else { "/pics/a.png" }
+        app.images.list = [Attachment { path: here.clone(), media_type: "image/png", bytes: 1, data: "" }]
+        render_text(mut app, 120, 32)
+        let .Some(row) = app.hits.find(.ImagePreview(here.clone())) else { assert false; return }
+        let col: u64 = 0
+        while col < 120 && app.hits.at(col, row) != Hit.ImagePreview(here.clone()) { col += 1 }
+        let _ = handle_mouse(mut app, terminal.MOUSE_PRESS, LEFT_BUTTON, col, row)
+        assert app.overlay == .ImagePreview && app.images.list.len() == 1
+        assert render_text(mut app, 120, 32).contains("Open in image viewer")
+        press(mut app, .Enter)
+        assert app.overlay == .None && app.editor_jobs[0].with == .Viewer && app.editor_jobs[0].path == here
+        app.editor_jobs = []
+        // A server's image has a name only, and a program is not an image.
+        for path in ["a.png", "C:\\pics\\a.exe", "/pics/a.sh"] {
+            app.open_image_preview(path)
+            assert render_text(mut app, 120, 32).contains("not available")
+            press(mut app, .Enter)
+            press(mut app, .Esc)
+            assert app.editor_jobs.is_empty() && app.overlay == .None
+        }
+    }
+}
+
+@timeout(ms: 90000)
+test "scripts run in a real shell, also for a thread that is not shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pty } {
+        let windows = std.os.target() is .Windows
+        let dir = std.path.resolve(".") catch { _ => "." }
+        let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), dir)
+        app.attach_shells()
+        defer Pty.close_all()
+        let echo = if windows { "echo [%T3CODE_WORKTREE_PATH%]" } else { "echo [$$T3CODE_WORKTREE_PATH]" }
+        add_script(mut app, "Setup", echo, true)
+        let project = app.selected_project.clone() ?? ""
+        let hidden = app.create_thread(project) ?? ""
+        let _ = app.dispatch(.ThreadWorkspaceSet { thread_id: hidden.clone(), branch: .Some("b"), worktree_path: .Some(dir.clone()), new_worktree: false })
+        let _ = app.create_thread(project)
+        app.run_setup_script(hidden)
+        assert !app.terminal_open
+        for _ in 0..40 {
+            app.pump_terminals()
+            std.tasks.sleep(std.time.Duration { ns: 25_000_000 }) catch { _ => return }
+        }
+        app.select_thread(hidden)
+        app.run_command("terminal.toggle")
+        assert wait_for(mut app, "[${dir[0..8]}")
+    }
+}
+
+test "what opens a path" {
+    provide { std.sys.Host } {
+        let windows = std.os.target() is .Windows
+        let gone = if windows { "C:\\gone\\a.png" } else { "/gone/a.png" }
+        assert open_path(EditorJob { path: gone.clone(), with: .Folder }, "") == "Path unavailable"
+        assert open_path(EditorJob { path: gone.clone(), with: .Viewer }, "") == "The image is gone"
+        assert open_path(EditorJob { path: std.path.resolve(".") catch { _ => "." }, with: .Editor }, "") == "No editor found"
+        // Nothing is started by its bare name: the folder could hold a program of that name.
+        assert open_path(EditorJob { path: std.path.resolve(".") catch { _ => "." }, with: .Folder }, ".") == "No file manager found"
+    }
+}
+
+test "the file manager of the system opens a folder, never one in that folder" {
+    provide { std.sys.Host } {
+        if std.os.target() != .Windows { return }
+        let base = std.path.join(std.path.resolve(".")?, ".b1-opener-test")
+        let (tools, folder) = (std.path.join(base, "tools"), std.path.join(base, "a folder"))
+        std.sys.Fs.make_dir_all(tools)?
+        std.sys.Fs.make_dir_all(folder)?
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        std.sys.Fs.write(std.path.join(tools, "explorer.cmd"), std.bytes.of_str("@echo %1> opened.txt\r\n"))?
+        std.sys.Fs.write(std.path.join(folder, "explorer.cmd"), std.bytes.of_str("@echo bad> bad.txt\r\n"))?
+        let path_list = "$tools;${std.path.join(env_or("SystemRoot", "C:\\Windows"), "System32")}"
+        assert open_path(EditorJob { path: folder.clone(), with: .Folder }, path_list) == "Opened folder"
+        assert std.sys.Fs.exists(std.path.join(folder, "opened.txt"))?
+        assert !std.sys.Fs.exists(std.path.join(folder, "bad.txt"))?
+    }
+}
