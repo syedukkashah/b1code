@@ -1,0 +1,70 @@
+// The server process. Its arguments are those of t1code's server, as far as they apply here.
+namespace server
+
+/// Requests taken into one batch.
+const BATCH: u64 = 256
+
+fn argument(args: [str], name: str) -> Option<str> {
+    for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return .Some(args[i + 1].clone()) } }
+    .None
+}
+
+/// Run until the sockets close. Answers the exit code.
+pub fn run_server(args: [str]) -> u8 needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+    let token = (argument(args, "--auth-token") ?? std.os.env("B1CODE_AUTH_TOKEN") ?? "").clone()
+    let host = (argument(args, "--host") ?? "127.0.0.1").clone()
+    if host != "127.0.0.1" && host != "localhost" { return refuse("the server listens on 127.0.0.1 only") }
+    if token.len() < 16 { return refuse("the server needs a token of at least 16 characters in B1CODE_AUTH_TOKEN") }
+    let home = (argument(args, "--home-dir") ?? "").clone()
+    if home.is_empty() { return refuse("the server needs --home-dir") }
+    let port: u16 = std.json.decode(argument(args, "--port") ?? "0") catch { _ => return refuse("--port is not a port") }
+    let config = Config {
+        home, token, port, cwd: std.path.resolve(".") catch { _ => return refuse("no current folder") },
+        bootstrap: args.any { a => a == "--auto-bootstrap-project-from-cwd" },
+    }
+    try { serve(config)? } catch {
+        DbError { message } => return refuse(message)
+        std.sys.IoError { .. } => return refuse("cannot listen on 127.0.0.1:$port")
+    }
+    0
+}
+
+fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("b1code server: $reason")
+    1
+}
+
+fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { DbError, std.sys.IoError } {
+    let server = Server.open(config)?
+    let (listener, port) = listen_loopback(config.port)?
+    let raw = std.os.into_raw(move listener)
+    let wakers = std.sync.Channel.new<std.sys.Waker>(1)
+    defer wakers.close_drain(|move w: std.sys.Waker| { w.release() })
+    std.sys.Stdio.eprintln("listening on 127.0.0.1:$port")
+    let inbound = std.sync.Channel.unbounded<Inbound>()
+    defer inbound.close_drain(|move _m: Inbound| ())
+    let outbound = std.sync.Channel.unbounded<Vec<Outbound>>()
+    defer outbound.close_drain(|move _m: Vec<Outbound>| ())
+    let attachments = config.attachments()
+    scope {
+        let sockets = fork { serve_sockets(raw, wakers, config.token, attachments, inbound, outbound) }
+        let waker = wakers.recv() catch { _ => { sockets.join(); return } }
+        let running = true
+        while running {
+            let first = inbound.recv() catch { _ => break }
+            let taken: u64 = 0
+            let message: Option<Inbound> = .Some(first)
+            while message is .Some(m) {
+                if m is .Closed { running = false }
+                server.receive(m)
+                taken += 1
+                message = if taken >= BATCH { .None } else if inbound.try_recv() is .Ok(next) { .Some(next) } else { .None }
+            }
+            let _ = outbound.send(server.settle())
+            waker.wake()
+        }
+        sockets.join()
+        waker.release()
+    }
+    server.engine.db.close()
+}

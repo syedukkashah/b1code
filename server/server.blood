@@ -1,0 +1,214 @@
+// The server's engine thread: requests in, answers and pushes out.
+// Ported from t1code `apps/server/src/{wsServer,wsServer/pushBus}.ts`.
+namespace server
+
+pub const DOMAIN_EVENT: str = "orchestration.domainEvent"
+pub const SERVER_WELCOME: str = "server.welcome"
+
+@derive(std.Json)
+struct Request { id: str, @std.Json(raw) body: str }
+
+@derive(std.Json)
+struct RequestTag { @std.Json(rename: "_tag") tag: str }
+
+@derive(std.Json)
+struct DispatchBody { @std.Json(raw) command: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct ClientCommand { command_id: str, @std.Json(rename: "type") kind: str, thread_id: str = "", message: UploadMessage = UploadMessage {} }
+
+@derive(std.Json)
+struct UploadMessage { attachments: Vec<Upload> = [] }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct ReplayBody { from_sequence_exclusive: u64 }
+
+@derive(std.Json)
+struct ResultReply { id: str, @std.Json(raw) result: str }
+
+@derive(std.Json)
+struct ErrorReply { id: str, error: ErrorText }
+
+@derive(std.Json)
+struct ErrorText { message: str }
+
+@derive(std.Json)
+struct Push { @std.Json(rename: "type") kind: str, sequence: u64, channel: str, @std.Json(raw) data: str }
+
+@derive(std.Json)
+struct Dispatched { sequence: u64 }
+
+/// An answer that waits for the batch to be stored.
+struct Reply { client: u64, id: str, result: Result<str, str> }
+
+pub struct Server {
+    pub config: Config,
+    pub engine: Engine,
+    priv environment: Environment,
+    priv replies: Vec<Reply> = [],
+    priv joined: Vec<u64> = [],
+    priv pushes: u64 = 0,
+    priv bootstrap_project: Option<str> = .None,
+    priv bootstrap_thread: Option<str> = .None,
+}
+
+pub fn Server.open(config: Config) -> Server needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { DbError } {
+    config.make_folders() catch { e => fail DbError { message: "$e" } }
+    let engine = Engine.open(config.database())?
+    let environment = read_environment(config)
+    let s = Server { config: config.clone(), engine, environment }
+    if config.bootstrap { s.bootstrap() }
+    let _ = s.engine.commit()?
+    s
+}
+
+/// Add the folder the server runs in as a project with a thread, unless it is there.
+fn Server.bootstrap(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let cwd = s.config.cwd.clone()
+    let home = (std.os.env("USERPROFILE") ?? std.os.env("HOME") ?? "").clone()
+    if cwd == home { return }
+    let now = now_iso()
+    let found = s.engine.projection.model.projects.find_index { p => p.workspace_root == cwd && p.deleted_at.is_none() }
+    let project_id = ""
+    let model = "gpt-5-codex"
+    if found is .Some(i) {
+        project_id = s.engine.projection.model.projects[i].id.clone()
+        model = (s.engine.projection.model.projects[i].default_model ?? "gpt-5-codex").clone()
+    } else {
+        project_id = new_id()
+        let name = base_name(cwd)
+        let _ = s.engine.dispatch(contract.Command { command_id: new_id(), action: .ProjectCreate {
+            project_id: project_id.clone(), title: if name.is_empty() { "project" } else { name }, workspace_root: cwd,
+            default_model: .Some(model.clone()), created_at: now.clone(),
+        } }) catch { _ => return }
+    }
+    let thread = s.engine.projection.model.threads.find_index { t => t.project_id == project_id && t.deleted_at.is_none() }
+    let thread_id = new_id()
+    if thread is .Some(i) {
+        thread_id = s.engine.projection.model.threads[i].id.clone()
+    } else {
+        let _ = s.engine.dispatch(contract.Command { command_id: new_id(), action: .ThreadCreate {
+            thread_id: thread_id.clone(), project_id: project_id.clone(), title: "New thread", model, runtime_mode: .FullAccess,
+            interaction_mode: .Default, branch: .None, worktree_path: .None, created_at: now,
+        } }) catch { _ => return }
+    }
+    s.bootstrap_project = .Some(project_id)
+    s.bootstrap_thread = .Some(thread_id)
+}
+
+/// Take in one message of the sockets. What it leads to is sent by `settle`.
+pub fn Server.receive(mut s: Server, inbound: Inbound) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    match inbound {
+        .Joined { client } => s.joined.push(client)
+        .Left { .. } | .Closed => ()
+        .Message { client, text } => {
+            let request: Request = std.json.decode(text) catch { e => {
+                s.replies.push(Reply { client, id: "unknown", result: .Err("Invalid request format: $e") })
+                return
+            } }
+            let result: Result<str, str> = try { .Ok(s.answer(request.body)?) } catch { RequestError { message } => .Err(message.clone()) }
+            s.replies.push(Reply { client, id: request.id.clone(), result })
+        }
+    }
+}
+
+fn read_body<T: std.Json>(body: str) -> T fails { RequestError } {
+    std.json.decode(body) catch { e => fail RequestError { message: "Invalid request format: $e" } }
+}
+
+/// The result of a request, as JSON.
+fn Server.answer(mut s: Server, body: str) -> str needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { RequestError } {
+    let tag: RequestTag = read_body(body)?
+    match tag.tag {
+        "orchestration.getSnapshot" => std.json.encode(s.engine.projection.model)
+        "orchestration.dispatchCommand" => {
+            let wrapped: DispatchBody = read_body(body)?
+            let command = s.read_command(wrapped.command)?
+            let sequence = s.engine.dispatch(command) catch { e => fail RequestError { message: "$e" } }
+            std.json.encode(Dispatched { sequence })
+        }
+        "orchestration.replayEvents" => {
+            let from: ReplayBody = read_body(body)?
+            let events = s.engine.db.events_after(from.from_sequence_exclusive, std.i64.MAX.to_u64()) catch { e => fail RequestError { message: e.message.clone() } }
+            let out = "["
+            for event in events {
+                if out.len() > 1 { out.push(",") }
+                out.push(event.encode_with(event.payload.encode()))
+            }
+            out.push("]")
+            out
+        }
+        other => fail RequestError { message: "Unknown method: $other" }
+    }
+}
+
+/// A client's command, with its folder checked and its images stored.
+fn Server.read_command(s: Server, json: str) -> contract.Command needs { std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { RequestError } {
+    let sent: ClientCommand = read_body(json)?
+    let action: contract.Action = read_body(json)?
+    if !action.is_client() { fail RequestError { message: "Invalid request format: unknown command ${sent.kind}" } }
+    let checked: contract.Action = match move action {
+        .ProjectCreate { project_id, title, workspace_root, default_model, created_at } => {
+            .ProjectCreate { project_id, title, workspace_root: project_folder(workspace_root)?, default_model, created_at }
+        }
+        .ProjectMetaUpdate { project_id, title, workspace_root, default_model, scripts } => {
+            let root: Option<str> = if workspace_root is .Some(given) { .Some(project_folder(given)?) } else { .None }
+            .ProjectMetaUpdate { project_id, title, workspace_root: root, default_model, scripts }
+        }
+        .ThreadTurnStart { thread_id, message, provider, model_selection, model, model_options, provider_options, assistant_delivery_mode, source_proposed_plan, created_at } => {
+            let attachments: Vec<contract.Attachment> = []
+            for upload in sent.message.attachments { attachments.push(store_upload(s.config.attachments(), thread_id, upload)?) }
+            .ThreadTurnStart {
+                thread_id, message: contract.TurnMessage { message_id: message.message_id.clone(), text: message.text.clone(), attachments },
+                provider, model_selection, model, model_options, provider_options, assistant_delivery_mode, source_proposed_plan, created_at,
+            }
+        }
+        other => other
+    }
+    contract.Command { command_id: sent.command_id.clone(), action: checked }
+}
+
+/// The full path of a project's folder, which must exist.
+fn project_folder(given: str) -> str needs { std.sys.Env, std.sys.Fs } fails { RequestError } {
+    let path = given.trim().clone()
+    if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        path = "${std.os.env("USERPROFILE") ?? std.os.env("HOME") ?? "~"}${path[1..]}"
+    }
+    let stat = std.sys.Fs.stat(path) catch { _ => fail RequestError { message: "Project directory does not exist: $path" } }
+    if stat.kind != .Dir { fail RequestError { message: "Project path is not a directory: $path" } }
+    path
+}
+
+fn Server.push(mut s: Server, channel: str, data: str) -> str {
+    s.pushes += 1
+    std.json.encode(Push { kind: "push", sequence: s.pushes, channel: channel.clone(), data: data.clone() })
+}
+
+/// Store the batch, then tell the clients: events first, then answers.
+pub fn Server.settle(mut s: Server) -> Vec<Outbound> needs { Sqlite, std.sys.Clock } {
+    let out: Vec<Outbound> = []
+    let failure: Option<str> = .None
+    let events = s.engine.commit() catch { e => { failure = .Some("The database failed: ${e.message}"); [] } }
+    for stored in events {
+        out.push(.Broadcast { text: s.push(DOMAIN_EVENT, stored.json) })
+    }
+    for reply in std.mem.replace(mut s.replies, []) {
+        let text = if failure is .Some(message) {
+            std.json.encode(ErrorReply { id: reply.id.clone(), error: ErrorText { message: message.clone() } })
+        } else {
+            match reply.result {
+                .Ok(result) => std.json.encode(ResultReply { id: reply.id.clone(), result: result.clone() })
+                .Err(message) => std.json.encode(ErrorReply { id: reply.id.clone(), error: ErrorText { message: message.clone() } })
+            }
+        }
+        out.push(.Send { client: reply.client, text })
+    }
+    if !s.joined.is_empty() {
+        let welcome = std.json.encode(Welcome {
+            environment: s.environment.clone(), cwd: s.config.cwd.clone(), project_name: base_name(s.config.cwd),
+            bootstrap_project_id: s.bootstrap_project.clone(), bootstrap_thread_id: s.bootstrap_thread.clone(),
+        })
+        for client in std.mem.replace(mut s.joined, []) { out.push(.Welcome { client, text: s.push(SERVER_WELCOME, welcome) }) }
+    }
+    out
+}

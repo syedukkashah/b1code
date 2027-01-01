@@ -78,6 +78,26 @@ test "a command is run once, and a refused one stays refused" {
     }
 }
 
+test "two servers on one database see each other's events" {
+    provide { Sqlite, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("b1server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("state.sqlite")?
+        let a = Engine.open(path)?
+        let b = Engine.open(path)?
+        assert send(mut a, "a1", PROJECT) == "1"
+        let _ = a.commit()?
+        assert send(mut b, "b1", THREAD) == "2"
+        assert b.commit()?.len() == 2
+        assert send(mut a, "a2", "{\"type\":\"thread.archive\",\"threadId\":\"t1\"}") == "3"
+        let _ = a.commit()?
+        let c = a.db.load_projection()?
+        assert c == a.projection
+        a.db.close()
+        b.db.close()
+    }
+}
+
 test "times have milliseconds" {
     assert iso(1_767_225_600_007) == "2026-01-01T00:00:00.007Z"
     assert iso(1_767_225_600_120) == "2026-01-01T00:00:00.120Z"

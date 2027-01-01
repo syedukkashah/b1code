@@ -12,6 +12,8 @@ pub struct Engine {
     priv stored: Vec<StoredEvent> = [],
     priv open: bool = false,
     priv last_at: str = "",
+    /// Why the open batch was dropped. Nothing more runs until `commit` has reported it.
+    priv failure: Option<str> = .None,
 }
 
 /// A committed event and its JSON, the same text for every client.
@@ -53,9 +55,10 @@ pub fn Engine.open(path: str) -> Engine needs { Sqlite, std.sys.Clock } fails { 
 
 /// Run a command as part of the open batch. Answers the sequence of its last event.
 pub fn Engine.dispatch(mut e: Engine, command: contract.Command) -> u64 needs { Sqlite, std.sys.Clock, std.sys.Random } fails { DispatchError } {
+    if e.failure is .Some(message) { fail DispatchError.Storage { message: message.clone() } }
     try { e.run(command)? } catch {
         DbError { message } => {
-            e.abandon()
+            e.abandon(message)
             fail DispatchError.Storage { message: message.clone() }
         }
         DispatchError.Refused { error } => fail DispatchError.Refused { error: error.clone() }
@@ -68,6 +71,7 @@ fn Engine.run(mut e: Engine, command: contract.Command) -> u64 needs { Sqlite, s
     if !e.open {
         e.db.exec("BEGIN IMMEDIATE")?
         e.open = true
+        e.catch_up()?
     }
     if e.db.receipt(command.command_id)? is .Some(receipt) {
         if receipt.accepted { return receipt.sequence }
@@ -95,15 +99,26 @@ fn Engine.run(mut e: Engine, command: contract.Command) -> u64 needs { Sqlite, s
     last
 }
 
+/// Another server may have the same database open. Take over what it added since our last batch.
+fn Engine.catch_up(mut e: Engine) needs { Sqlite } fails { DbError } {
+    if e.db.last_sequence()? == e.projection.model.snapshot_sequence { return }
+    for event in e.db.events_after(e.projection.model.snapshot_sequence, std.i64.MAX.to_u64())? {
+        e.projection.apply(event)
+        e.stored.push(StoredEvent { event: event.clone(), json: event.encode_with(event.payload.encode()) })
+    }
+}
+
 /// End the batch. Answers its events, which clients may now hear of.
 pub fn Engine.commit(mut e: Engine) -> Vec<StoredEvent> needs { Sqlite, std.sys.Clock } fails { DbError } {
+    if std.mem.replace(mut e.failure, .None) is .Some(message) { fail DbError { message } }
     if !e.open { return [] }
     try {
         e.db.save_rows(e.projection, e.dirty)?
-        if !e.stored.is_empty() { e.db.save_progress(e.projection.model.snapshot_sequence, e.last_at)? }
+        if !e.stored.is_empty() { e.db.save_progress(e.projection.model.snapshot_sequence, if e.last_at.is_empty() { e.projection.model.updated_at } else { e.last_at })? }
         e.db.exec("COMMIT")?
     } catch { error => {
-        e.abandon()
+        e.abandon(error.message)
+        e.failure = .None
         fail error
     } }
     e.open = false
@@ -112,9 +127,10 @@ pub fn Engine.commit(mut e: Engine) -> Vec<StoredEvent> needs { Sqlite, std.sys.
 }
 
 /// Drop the batch and go back to what is stored.
-fn Engine.abandon(mut e: Engine) needs { Sqlite, std.sys.Clock } {
+fn Engine.abandon(mut e: Engine, reason: str) needs { Sqlite, std.sys.Clock } {
     if e.open { e.db.exec("ROLLBACK") catch { _ => () } }
     e.open = false
+    e.failure = .Some(reason.clone())
     e.dirty.clear()
     e.stored.clear()
     e.projection = e.db.load_projection() catch { _ => return }
