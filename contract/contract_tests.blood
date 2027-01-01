@@ -1,0 +1,114 @@
+namespace contract
+
+const T0: str = "2026-01-01T00:00:00.000Z"
+const T1: str = "2026-01-01T00:00:01.000Z"
+const T2: str = "2026-01-01T00:00:02.000Z"
+
+/// Decide and apply `json`, the way the server does. Answers the refusal, or "ok".
+fn run(mut p: Projection, json: str, now: str) -> str fails { std.json.Bad } {
+    let action: Action = std.json.decode(json)?
+    let n = p.model.snapshot_sequence
+    let input = DecideInput { now: now.clone(), first_id: "e$n-1", second_id: "e$n-2" }
+    let events = decide(Command { command_id: "c$n", action }, p.model, input) catch { e => return "$e" }
+    for event in events {
+        let stored = event.clone()
+        stored.sequence = p.model.snapshot_sequence + 1
+        // Every event must survive the trip to a client.
+        let .Some(read) = decode_event(stored.encode_with(stored.payload.encode()))? else { return "unknown event" }
+        assert read == stored
+        p.apply(read)
+    }
+    "ok"
+}
+
+fn seeded() -> Projection fails { std.json.Bad } {
+    let p = Projection.new(T0)
+    assert run(mut p, "{\"type\":\"project.create\",\"commandId\":\"c\",\"projectId\":\"p1\",\"title\":\"Demo\",\"workspaceRoot\":\"/repo\",\"createdAt\":\"$T0\"}", T0)? == "ok"
+    assert run(mut p, "{\"type\":\"thread.create\",\"threadId\":\"t1\",\"projectId\":\"p1\",\"title\":\"New\",\"model\":\"gpt\",\"runtimeMode\":\"full-access\",\"branch\":null,\"worktreePath\":null,\"createdAt\":\"$T0\"}", T0)? == "ok"
+    p
+}
+
+fn session(status: str, turn: str) -> str {
+    "{\"type\":\"thread.session.set\",\"threadId\":\"t1\",\"createdAt\":\"$T1\",\"session\":{\"threadId\":\"t1\",\"status\":\"$status\",\"providerName\":\"codex\",\"runtimeMode\":\"full-access\",\"activeTurnId\":$turn,\"lastError\":null,\"updatedAt\":\"$T1\"}}"
+}
+
+fn start(message: str) -> str {
+    "{\"type\":\"thread.turn.start\",\"threadId\":\"t1\",\"message\":{\"messageId\":\"$message\",\"role\":\"user\",\"text\":\"hi\",\"attachments\":[]},\"modelSelection\":{\"a\":1},\"runtimeMode\":\"approval-required\",\"interactionMode\":\"default\",\"createdAt\":\"$T1\"}"
+}
+
+fn delta(text: str) -> str { "{\"type\":\"thread.message.assistant.delta\",\"threadId\":\"t1\",\"messageId\":\"a1\",\"delta\":\"$text\",\"turnId\":\"turn1\",\"createdAt\":\"$T2\"}" }
+
+fn finish() -> str { "{\"type\":\"thread.message.assistant.complete\",\"threadId\":\"t1\",\"messageId\":\"a1\",\"turnId\":\"turn1\",\"createdAt\":\"$T2\"}" }
+
+fn checkpoint(turn: str, count: u64) -> str {
+    "{\"type\":\"thread.turn.diff.complete\",\"threadId\":\"t1\",\"turnId\":\"$turn\",\"completedAt\":\"$T2\",\"checkpointRef\":\"r$count\",\"status\":\"ready\",\"files\":[],\"assistantMessageId\":\"a1\",\"checkpointTurnCount\":$count,\"createdAt\":\"$T2\"}"
+}
+
+test "a turn goes from request to checkpoint" {
+    let p = seeded()?
+    assert run(mut p, start("u1"), T1)? == "ok"
+    // The thread's mode wins over the command's.
+    assert p.turns[0].pending.is_some()
+    assert p.model.threads[0].latest_turn.is_none()
+    assert run(mut p, session("running", "\"turn1\""), T1)? == "ok"
+    assert p.turns[0].pending.is_none()
+    assert run(mut p, delta("a"), T2)? == "ok"
+    assert run(mut p, delta("b"), T2)? == "ok"
+    assert p.model.threads[0].messages[1].text == "ab"
+    assert p.model.threads[0].messages[1].streaming
+    let .Some(running) = p.model.threads[0].latest_turn.clone() else { assert false; return }
+    assert running.state == .Running && running.requested_at == T1
+    assert run(mut p, finish(), T2)? == "ok"
+    let .Some(done) = p.model.threads[0].latest_turn.clone() else { assert false; return }
+    assert done.state == .Completed && done.completed_at == .Some(T2.clone())
+    assert p.model.threads[0].messages[1].text == "ab"
+    assert run(mut p, checkpoint("turn1", 1), T2)? == "ok"
+    assert p.model.threads[0].checkpoints.len() == 1
+}
+
+test "a client that continues from a snapshot matches the server" {
+    let server = seeded()?
+    for json in [start("u1"), session("running", "\"turn1\""), delta("a")] { assert run(mut server, json, T1)? == "ok" }
+    let client = Projection.from_snapshot(std.json.decode(std.json.encode(server.model))?)
+    assert client.model == server.model
+    for json in [delta("b"), finish(), checkpoint("turn1", 1), start("u2"), session("running", "\"turn2\""), "{\"type\":\"thread.revert.complete\",\"threadId\":\"t1\",\"turnCount\":1,\"createdAt\":\"$T2\"}"] {
+        assert run(mut server, json, T2)? == "ok"
+        assert run(mut client, json, T2)? == "ok"
+        assert client.model == server.model
+    }
+    // The second question went with its turn: one is kept for each turn.
+    assert server.model.threads[0].messages.len() == 2
+}
+
+test "commands are refused with t1code's words" {
+    let p = seeded()?
+    let head = "Orchestration command invariant failed"
+    assert run(mut p, "{\"type\":\"thread.delete\",\"threadId\":\"nope\"}", T1)? == "$head (thread.delete): Thread 'nope' does not exist for command 'thread.delete'."
+    assert run(mut p, "{\"type\":\"thread.unarchive\",\"threadId\":\"t1\"}", T1)? == "$head (thread.unarchive): Thread 't1' is not archived for command 'thread.unarchive'."
+    assert run(mut p, "{\"type\":\"thread.archive\",\"threadId\":\"t1\"}", T1)? == "ok"
+    assert run(mut p, "{\"type\":\"thread.archive\",\"threadId\":\"t1\"}", T1)? == "$head (thread.archive): Thread 't1' is already archived for command 'thread.archive'."
+    assert run(mut p, "{\"type\":\"project.create\",\"projectId\":\"p1\",\"title\":\"x\",\"workspaceRoot\":\"/r\",\"createdAt\":\"$T0\"}", T1)? == "$head (project.create): Project 'p1' already exists and cannot be created twice."
+}
+
+test "an update can clear a field or leave it" {
+    let p = seeded()?
+    assert run(mut p, "{\"type\":\"thread.meta.update\",\"threadId\":\"t1\",\"branch\":\"main\",\"worktreePath\":\"/w\"}", T1)? == "ok"
+    assert p.model.threads[0].branch == .Some("main")
+    assert run(mut p, "{\"type\":\"thread.meta.update\",\"threadId\":\"t1\",\"branch\":null,\"title\":\"Named\"}", T1)? == "ok"
+    assert p.model.threads[0].branch.is_none()
+    assert p.model.threads[0].worktree_path == .Some("/w")
+    assert p.model.threads[0].title == "Named"
+}
+
+test "an event type from a newer version is reported as unknown" {
+    assert decode_payload("thread.pinned", "{}")?.is_none()
+}
+
+test "activities are ordered by sequence, those without one first" {
+    let p = seeded()?
+    for (id, sequence) in [("a", ",\"sequence\":5"), ("b", ",\"sequence\":2"), ("c", "")] {
+        let json = "{\"type\":\"thread.activity.append\",\"threadId\":\"t1\",\"createdAt\":\"$T1\",\"activity\":{\"id\":\"$id\",\"tone\":\"info\",\"kind\":\"k\",\"summary\":\"s\",\"payload\":{\"requestId\":\"r\"},\"turnId\":null$sequence,\"createdAt\":\"$T1\"}}"
+        assert run(mut p, json, T1)? == "ok"
+    }
+    assert p.model.threads[0].activities.map({ a => a.id.clone() }) == ["c", "b", "a"]
+}

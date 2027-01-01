@@ -1,0 +1,359 @@
+// What an event changes. The server and its clients both apply events with this code, so a client
+// that has a snapshot and every event after it shows what a new snapshot would.
+// Ported from t1code `apps/server/src/orchestration/Layers/{ProjectionPipeline,ProjectionSnapshotQuery}.ts`.
+namespace contract
+
+/// A turn that was asked for and has not started.
+@derive(Eq, Show)
+pub struct PendingTurn { pub message_id: str, pub plan: Option<PlanReference>, pub requested_at: str }
+
+/// A row of `projection_turns`. A checkpoint's message and time are those of its turn.
+@derive(Eq, Show)
+pub struct Turn {
+    pub turn_id: str,
+    pub pending_message_id: Option<str> = .None,
+    pub plan: Option<PlanReference> = .None,
+    pub assistant_message_id: Option<str> = .None,
+    pub state: TurnState,
+    pub requested_at: str,
+    pub started_at: Option<str>,
+    pub completed_at: Option<str>,
+    pub checkpoint: Option<TurnCheckpoint> = .None,
+}
+
+@derive(Eq, Show)
+pub struct TurnCheckpoint { pub count: u64, pub ref: str, pub status: CheckpointStatus, pub files: Vec<CheckpointFile> }
+
+@derive(Eq, Show)
+pub struct ThreadTurns { pub pending: Option<PendingTurn> = .None, pub turns: Vec<Turn> = [] }
+
+/// The read model with the turns behind it; `turns[i]` belongs to `model.threads[i]`.
+@derive(Eq, Show)
+pub struct Projection { pub model: ReadModel, pub turns: Vec<ThreadTurns> = [] }
+
+pub fn Projection.new(now: str) -> Projection { Projection { model: ReadModel { updated_at: now.clone() } } }
+
+/// Continue from a snapshot, which has each thread's checkpoints and newest turn only.
+pub fn Projection.from_snapshot(move model: ReadModel) -> Projection {
+    let all: Vec<ThreadTurns> = []
+    for thread in model.threads {
+        let turns: Vec<Turn> = thread.checkpoints.map { c => Turn {
+            turn_id: c.turn_id.clone(),
+            assistant_message_id: c.assistant_message_id.clone(),
+            state: if c.status == .Error { .Error } else { .Completed },
+            requested_at: c.completed_at.clone(),
+            started_at: .Some(c.completed_at.clone()),
+            completed_at: .Some(c.completed_at.clone()),
+            checkpoint: .Some(TurnCheckpoint { count: c.checkpoint_turn_count, ref: c.checkpoint_ref.clone(), status: c.status, files: c.files.clone() }),
+        } }
+        if thread.latest_turn is .Some(latest) {
+            let turn = Turn {
+                turn_id: latest.turn_id.clone(),
+                plan: latest.source_proposed_plan.clone(),
+                assistant_message_id: latest.assistant_message_id.clone(),
+                state: latest.state,
+                requested_at: latest.requested_at.clone(),
+                started_at: latest.started_at.clone(),
+                completed_at: latest.completed_at.clone(),
+            }
+            if turns.find_index({ t => t.turn_id == latest.turn_id }) is .Some(i) {
+                turn.checkpoint = turns[i].checkpoint.clone()
+                turns[i] = turn
+            } else {
+                turns.push(turn)
+            }
+        }
+        all.push(ThreadTurns { turns })
+    }
+    Projection { model, turns: all }
+}
+
+fn text_order(a: str, b: str) -> std.Ordering { if a < b { .Less } else if a == b { .Equal } else { .Greater } }
+
+/// Oldest first, and by id when the times are the same.
+fn time_order(a_at: str, a_id: str, b_at: str, b_id: str) -> std.Ordering {
+    let order = text_order(a_at, b_at)
+    if order == .Equal { text_order(a_id, b_id) } else { order }
+}
+
+/// Activities without a sequence come first, then by sequence, time and id.
+fn activity_order(a: Activity, b: Activity) -> std.Ordering {
+    let left = a.sequence ?? 0
+    let right = b.sequence ?? 0
+    if a.sequence.is_some() != b.sequence.is_some() { return if b.sequence.is_some() { .Less } else { .Greater } }
+    if left != right { return if left < right { .Less } else { .Greater } }
+    time_order(a.created_at, a.id, b.created_at, b.id)
+}
+
+/// Insert in order. Nearly everything belongs at the end, so the search starts there.
+fn insert_sorted<T>(mut list: Vec<T>, move item: T, order: |T, T| -> std.Ordering) {
+    let at = list.len()
+    while at > 0 && order(list[at - 1], item) == .Greater { at -= 1 }
+    list.insert(at, item) catch { _ => () }
+}
+
+/// Where the message is. The one being written is the last or close to it.
+pub fn Thread.message_index(t: Thread, id: str) -> Option<u64> {
+    let i = t.messages.len()
+    while i > 0 {
+        i -= 1
+        if t.messages[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ThreadTurns.index(t: ThreadTurns, turn_id: str) -> Option<u64> {
+    let i = t.turns.len()
+    while i > 0 {
+        i -= 1
+        if t.turns[i].turn_id == turn_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Show the thread's turns in its summary: the newest turn and the checkpoints.
+fn Projection.refresh_turns(mut p: Projection, index: u64) {
+    let newest: Option<u64> = .None
+    let checkpoints: Vec<Checkpoint> = []
+    for i in 0..p.turns[index].turns.len() {
+        let turn = p.turns[index].turns[i]
+        if newest is .Some(best) {
+            let other = p.turns[index].turns[best]
+            if time_order(turn.requested_at, turn.turn_id, other.requested_at, other.turn_id) == .Greater { newest = .Some(i) }
+        } else {
+            newest = .Some(i)
+        }
+        if turn.checkpoint is .Some(c) {
+            insert_sorted(mut checkpoints, Checkpoint {
+                turn_id: turn.turn_id.clone(), checkpoint_turn_count: c.count, checkpoint_ref: c.ref.clone(), status: c.status,
+                files: c.files.clone(), assistant_message_id: turn.assistant_message_id.clone(),
+                completed_at: (turn.completed_at ?? "").clone(),
+            }) { a, b => if a.checkpoint_turn_count > b.checkpoint_turn_count { .Greater } else { .Less } }
+        }
+    }
+    p.model.threads[index].checkpoints = checkpoints
+    p.model.threads[index].latest_turn = if newest is .Some(i) {
+        let turn = p.turns[index].turns[i]
+        .Some(LatestTurn {
+            turn_id: turn.turn_id.clone(), state: turn.state, requested_at: turn.requested_at.clone(),
+            started_at: turn.started_at.clone(), completed_at: turn.completed_at.clone(),
+            assistant_message_id: turn.assistant_message_id.clone(), source_proposed_plan: turn.plan.clone(),
+        })
+    } else { .None }
+}
+
+/// Apply `event`, which must be the one after `p.model.snapshot_sequence`.
+pub fn Projection.apply(mut p: Projection, event: Event) {
+    p.model.snapshot_sequence = event.sequence
+    let at = event.occurred_at
+    if p.model.updated_at < at { p.model.updated_at = at.clone() }
+    match event.payload {
+        .ProjectCreated(x) => {
+            p.model.projects.retain { project => project.id != x.project_id }
+            insert_sorted(mut p.model.projects, Project {
+                id: x.project_id.clone(), title: x.title.clone(), workspace_root: x.workspace_root.clone(),
+                default_model: x.default_model.clone(), scripts: x.scripts.clone(), created_at: x.created_at.clone(),
+                updated_at: x.updated_at.clone(), deleted_at: .None,
+            }) { a, b => time_order(a.created_at, a.id, b.created_at, b.id) }
+            return
+        }
+        .ProjectMetaUpdated(x) => {
+            let .Some(i) = p.model.project_index(x.project_id) else { return }
+            if x.title is .Some(title) { p.model.projects[i].title = title.clone() }
+            if x.workspace_root is .Some(root) { p.model.projects[i].workspace_root = root.clone() }
+            p.model.projects[i].default_model = patched(p.model.projects[i].default_model, x.default_model)
+            if x.scripts is .Some(scripts) { p.model.projects[i].scripts = scripts.clone() }
+            p.model.projects[i].updated_at = x.updated_at.clone()
+            return
+        }
+        .ProjectDeleted(x) => {
+            let .Some(i) = p.model.project_index(x.project_id) else { return }
+            p.model.projects[i].deleted_at = .Some(x.deleted_at.clone())
+            p.model.projects[i].updated_at = x.deleted_at.clone()
+            return
+        }
+        .ThreadCreated(x) => {
+            if p.model.thread_index(x.thread_id).is_some() { return }
+            let place = p.model.threads.len()
+            while place > 0 && time_order(p.model.threads[place - 1].created_at, p.model.threads[place - 1].id, x.created_at, x.thread_id) == .Greater { place -= 1 }
+            p.model.threads.insert(place, Thread {
+                id: x.thread_id.clone(), project_id: x.project_id.clone(), title: x.title.clone(), model: x.model.clone(),
+                runtime_mode: x.runtime_mode, interaction_mode: x.interaction_mode, branch: x.branch.clone(),
+                worktree_path: x.worktree_path.clone(), latest_turn: .None, created_at: x.created_at.clone(),
+                updated_at: x.updated_at.clone(), deleted_at: .None, messages: [], activities: [], checkpoints: [], session: .None,
+            }) catch { _ => () }
+            p.turns.insert(place, ThreadTurns {}) catch { _ => () }
+            return
+        }
+        _ => ()
+    }
+    let .Some(i) = p.model.thread_index(event.aggregate_id) else { return }
+    match event.payload {
+        .ThreadDeleted(x) => {
+            p.model.threads[i].deleted_at = .Some(x.deleted_at.clone())
+            p.model.threads[i].updated_at = x.deleted_at.clone()
+        }
+        .ThreadArchived(x) => {
+            p.model.threads[i].archived_at = .Some(x.archived_at.clone())
+            p.model.threads[i].updated_at = x.updated_at.clone()
+        }
+        .ThreadUnarchived(x) => {
+            p.model.threads[i].archived_at = .None
+            p.model.threads[i].updated_at = x.updated_at.clone()
+        }
+        .ThreadMetaUpdated(x) => {
+            if x.title is .Some(title) { p.model.threads[i].title = title.clone() }
+            if x.model is .Some(slug) { p.model.threads[i].model = slug.clone() }
+            p.model.threads[i].branch = patched(p.model.threads[i].branch, x.branch)
+            p.model.threads[i].worktree_path = patched(p.model.threads[i].worktree_path, x.worktree_path)
+            p.model.threads[i].updated_at = x.updated_at.clone()
+        }
+        .ThreadRuntimeModeSet(x) => {
+            p.model.threads[i].runtime_mode = x.runtime_mode
+            p.model.threads[i].updated_at = x.updated_at.clone()
+        }
+        .ThreadInteractionModeSet(x) => {
+            p.model.threads[i].interaction_mode = x.interaction_mode
+            p.model.threads[i].updated_at = x.updated_at.clone()
+        }
+        .ThreadMessageSent(x) => {
+            p.apply_message(i, x)
+            p.model.threads[i].updated_at = at.clone()
+        }
+        .ThreadTurnStartRequested(x) => {
+            p.turns[i].pending = .Some(PendingTurn { message_id: x.message_id.clone(), plan: x.source_proposed_plan.clone(), requested_at: x.created_at.clone() })
+        }
+        .ThreadTurnInterruptRequested(x) => {
+            let .Some(turn_id) = x.turn_id else { return }
+            let t = p.turn(i, turn_id, x.created_at)
+            p.turns[i].turns[t].state = .Interrupted
+            if p.turns[i].turns[t].completed_at.is_none() { p.turns[i].turns[t].completed_at = .Some(x.created_at.clone()) }
+            p.refresh_turns(i)
+        }
+        .ThreadReverted(x) => {
+            p.revert(i, x.turn_count)
+            p.model.threads[i].updated_at = at.clone()
+        }
+        .ThreadSessionSet(x) => {
+            p.model.threads[i].session = .Some(x.session.clone())
+            p.model.threads[i].updated_at = at.clone()
+            if x.session.status == .Running && x.session.active_turn_id is .Some(turn_id) { p.start_turn(i, turn_id, at) }
+        }
+        .ThreadProposedPlanUpserted(x) => {
+            p.model.threads[i].proposed_plans.retain { plan => plan.id != x.proposed_plan.id }
+            insert_sorted(mut p.model.threads[i].proposed_plans, x.proposed_plan.clone()) { a, b => time_order(a.created_at, a.id, b.created_at, b.id) }
+            p.model.threads[i].updated_at = at.clone()
+        }
+        .ThreadTurnDiffCompleted(x) => {
+            for turn in mut p.turns[i].turns {
+                let clash = if turn.checkpoint is .Some(c) { c.count == x.checkpoint_turn_count && turn.turn_id != x.turn_id } else { false }
+                if clash { turn.checkpoint = .None }
+            }
+            let t = p.turn(i, x.turn_id, x.completed_at)
+            p.turns[i].turns[t].assistant_message_id = x.assistant_message_id.clone()
+            p.turns[i].turns[t].state = if x.status == .Error { .Error } else { .Completed }
+            p.turns[i].turns[t].completed_at = .Some(x.completed_at.clone())
+            p.turns[i].turns[t].checkpoint = .Some(TurnCheckpoint { count: x.checkpoint_turn_count, ref: x.checkpoint_ref.clone(), status: x.status, files: x.files.clone() })
+            p.refresh_turns(i)
+            p.model.threads[i].updated_at = at.clone()
+        }
+        .ThreadActivityAppended(x) => {
+            p.model.threads[i].activities.retain { a => a.id != x.activity.id }
+            insert_sorted(mut p.model.threads[i].activities, x.activity.clone()) { a, b => activity_order(a, b) }
+            p.model.threads[i].updated_at = at.clone()
+        }
+        _ => ()
+    }
+}
+
+/// The turn's place, adding it as running since `at` when it is new.
+fn Projection.turn(mut p: Projection, index: u64, turn_id: str, at: str) -> u64 {
+    if p.turns[index].index(turn_id) is .Some(i) {
+        if p.turns[index].turns[i].started_at.is_none() { p.turns[index].turns[i].started_at = .Some(at.clone()) }
+        return i
+    }
+    p.turns[index].turns.push(Turn {
+        turn_id: turn_id.clone(), state: .Running, requested_at: at.clone(), started_at: .Some(at.clone()), completed_at: .None,
+    })
+    p.turns[index].turns.len() - 1
+}
+
+/// The provider runs the turn: it takes over what the pending start asked for.
+fn Projection.start_turn(mut p: Projection, index: u64, turn_id: str, at: str) {
+    let pending = p.turns[index].pending.clone()
+    let asked = if pending is .Some(start) { start.requested_at.clone() } else { at.clone() }
+    let t = p.turn(index, turn_id, asked)
+    let state = p.turns[index].turns[t].state
+    if state == .Interrupted { p.turns[index].turns[t].state = .Running }
+    if pending is .Some(start) {
+        if p.turns[index].turns[t].pending_message_id.is_none() { p.turns[index].turns[t].pending_message_id = .Some(start.message_id.clone()) }
+        if p.turns[index].turns[t].plan.is_none() { p.turns[index].turns[t].plan = start.plan.clone() }
+    }
+    p.turns[index].pending = .None
+    p.refresh_turns(index)
+}
+
+fn Projection.apply_message(mut p: Projection, index: u64, x: ThreadMessageSent) {
+    if p.model.threads[index].message_index(x.message_id) is .Some(m) {
+        if x.streaming {
+            p.model.threads[index].messages[m].text.push(x.text)
+        } else if !x.text.is_empty() {
+            p.model.threads[index].messages[m].text = x.text.clone()
+        }
+        if x.attachments.is_some() { p.model.threads[index].messages[m].attachments = x.attachments.clone() }
+        p.model.threads[index].messages[m].role = x.role
+        p.model.threads[index].messages[m].turn_id = x.turn_id.clone()
+        p.model.threads[index].messages[m].streaming = x.streaming
+        p.model.threads[index].messages[m].updated_at = x.updated_at.clone()
+    } else {
+        insert_sorted(mut p.model.threads[index].messages, Message {
+            id: x.message_id.clone(), role: x.role, text: x.text.clone(), attachments: x.attachments.clone(), turn_id: x.turn_id.clone(),
+            streaming: x.streaming, created_at: x.created_at.clone(), updated_at: x.updated_at.clone(),
+        }) { a, b => time_order(a.created_at, a.id, b.created_at, b.id) }
+    }
+    if x.role != .Assistant { return }
+    let .Some(turn_id) = x.turn_id else { return }
+    let known = p.turns[index].index(turn_id)
+    // Streamed text changes nothing about a turn that already has this message.
+    if x.streaming && known is .Some(t) && p.turns[index].turns[t].assistant_message_id is .Some(id) && id == x.message_id { return }
+    let t = p.turn(index, turn_id, x.created_at)
+    p.turns[index].turns[t].assistant_message_id = .Some(x.message_id.clone())
+    if !x.streaming {
+        let state = p.turns[index].turns[t].state
+        if state == .Running { p.turns[index].turns[t].state = .Completed }
+        if p.turns[index].turns[t].completed_at.is_none() { p.turns[index].turns[t].completed_at = .Some(x.updated_at.clone()) }
+    }
+    p.refresh_turns(index)
+}
+
+/// Whether an entry stays: it has no turn, or a kept one.
+fn belongs(turn_id: Option<str>, kept: Vec<str>) -> bool { if turn_id is .Some(id) { kept.contains(id) } else { true } }
+
+/// Keep `count` turns and what belongs to them.
+fn Projection.revert(mut p: Projection, index: u64, count: u64) {
+    let kept: Vec<Turn> = p.turns[index].turns.filter { t => if t.checkpoint is .Some(c) { c.count <= count } else { false } }
+    let ids: Vec<str> = kept.map { t => t.turn_id.clone() }
+    let keep: Vec<bool> = p.model.threads[index].messages.map { m => m.role == .System || (m.turn_id.is_some() && belongs(m.turn_id, ids)) }
+    keep_oldest(p.model.threads[index].messages, mut keep, .User, ids, count)
+    keep_oldest(p.model.threads[index].messages, mut keep, .Assistant, ids, count)
+    let messages: Vec<Message> = []
+    for i in 0..keep.len() { if keep[i] { messages.push(p.model.threads[index].messages[i].clone()) } }
+    p.model.threads[index].messages = messages
+    p.model.threads[index].activities.retain { a => belongs(a.turn_id, ids) }
+    p.model.threads[index].proposed_plans.retain { plan => belongs(plan.turn_id, ids) }
+    p.turns[index] = ThreadTurns { turns: kept }
+    p.refresh_turns(index)
+}
+
+/// Messages without a turn: keep the oldest until there is one of `role` for each kept turn.
+fn keep_oldest(messages: [Message], mut keep: Vec<bool>, role: MessageRole, turns: Vec<str>, count: u64) {
+    let have: u64 = 0
+    for i in 0..keep.len() { if keep[i] && messages[i].role == role { have += 1 } }
+    for i in 0..keep.len() {
+        if have >= count { return }
+        if !keep[i] && messages[i].role == role && belongs(messages[i].turn_id, turns) {
+            keep[i] = true
+            have += 1
+        }
+    }
+}
