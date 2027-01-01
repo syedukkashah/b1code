@@ -29,6 +29,8 @@ pub struct ComposerImages {
     /// Images still being read.
     pub loading: u64 = 0,
     jobs: Vec<ImageJob> = [],
+    /// The path of the image in the preview (image_preview.blood).
+    preview: str = "",
 }
 
 /// The file name of an image, for display.
@@ -180,27 +182,30 @@ fn AppState.drain_images(mut app: AppState, reports: std.sync.Channel<ImageRepor
 
 // --- Drawing ---
 
-/// The attached images as chips, as many to a row as fit. A click on one removes it.
+/// The attached images as chips, as many to a row as fit. A click on one shows it, one on its × removes it.
 fn image_chips(app: AppState, width: u64) -> Vec<Line> {
     let palette = app.palette
-    let chips: Vec<Span> = []
+    let chips: Vec<Vec<Span>> = []
     for i in 0..app.images.list.len() {
         let image = app.images.list[i]
         let label = take_cells("${image_name(image.path)} (${image_size(image.bytes)})", sub_sat(width, 6))
-        chips.push(Span { text: " ▣ $label × ", fg: palette.text, bg: palette.surface_user, hit: .Image(i) })
+        chips.push([
+            Span { text: " ▣ $label ", fg: palette.text, bg: palette.surface_user, hit: .ImagePreview(image.path.clone()) },
+            Span { text: "× ", fg: palette.text, bg: palette.surface_user, hit: .Image(i) },
+        ])
     }
-    if app.images.loading > 0 { chips.push(span(" Loading image… ", palette.muted)) }
+    if app.images.loading > 0 { chips.push([span(" Loading image… ", palette.muted)]) }
 
     let rows: Vec<Line> = []
     let spans: Vec<Span> = []
     let used: u64 = 0
     for chip in chips {
-        let needed = cells(chip.text) + 1
+        let needed = spans_width(chip) + 1
         if used > 0 && used + needed > width {
             rows.push(Line { spans: std.mem.replace(mut spans, []) })
             used = 0
         }
-        spans.push(chip.clone())
+        for part in chip { spans.push(part.clone()) }
         spans.push(span(" ", palette.text))
         used += needed
     }
@@ -212,6 +217,6 @@ fn image_chips(app: AppState, width: u64) -> Vec<Line> {
 fn sent_image_lines(message: orchestration.Message, width: u64, palette: present.Palette, mut lines: Vec<Line>) {
     for path in message.images {
         let name = take_cells(image_name(path), sub_sat(width, 4))
-        lines.push(Line { spans: [Span { text: " ▣ $name ", fg: palette.muted, bg: palette.surface_user }], right: true })
+        lines.push(Line { spans: [Span { text: " ▣ $name ", fg: palette.muted, bg: palette.surface_user, hit: .ImagePreview(path.clone()) }], right: true })
     }
 }

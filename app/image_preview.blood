@@ -1,0 +1,60 @@
+// The image preview: a click on an attached or sent image opens it. Ported from t1code's `imagePreview`
+// overlay (ui.tsx). t1code draws the image only on a terminal with kitty graphics and says so on others;
+// `tui` cannot send images, so here it is always the latter, with the system's viewer one key away.
+namespace app
+
+const IMAGE_GLYPH: str = "\u{f02e9}"
+const PREVIEW_WIDTH: u64 = 72
+/// What the viewer may be given: nothing that runs when it is opened.
+const IMAGE_ENDINGS: [str; 5] = [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+
+fn is_image_file(path: str) -> bool {
+    let name = path.lower()
+    for ending in IMAGE_ENDINGS { if name.ends_with(ending) { return true } }
+    false
+}
+
+fn AppState.open_image_preview(mut app: AppState, path: str) {
+    app.images.preview = path.clone()
+    app.overlay = .ImagePreview
+}
+
+/// Whether the previewed file is on this computer. A server sends only the names of its images.
+fn AppState.can_view_image(app: AppState) -> bool {
+    let path = app.images.preview
+    is_image_file(path) && is_full_path(path, std.os.target() is .Windows)
+}
+
+fn AppState.view_image(mut app: AppState) {
+    if !app.can_view_image() { return }
+    let path = app.images.preview.clone()
+    app.overlay = .None
+    app.open_path_with(path, .Viewer)
+}
+
+fn handle_image_preview(mut app: AppState, key: Key) {
+    match key.code {
+        .Esc => { app.overlay = .None }
+        .Enter | .Char('o') => app.view_image()
+        _ => ()
+    }
+}
+
+fn draw_image_preview(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64) {
+    let p = app.palette
+    let width = dialog_width(PREVIEW_WIDTH, screen_width)
+    let inner = sub_sat(width, 2)
+    let title = "$IMAGE_GLYPH ${take_cells(image_name(app.images.preview), sub_sat(inner, 9))}"
+    let lines: Vec<Line> = [Line { spans: [
+        span(title, p.text), span(std.text.repeat(" ", sub_sat(inner, cells(title) + 5)), p.text),
+        Span { text: "Esc ", fg: p.subtle, hit: .HintKey(.Esc, "Esc") }, Span { text: "✕", fg: p.text, hit: .HintKey(.Esc, "Esc") },
+    ] }, blank_line()]
+    if app.can_view_image() {
+        push_all(mut lines, text_rows("This terminal does not report inline image support.", p.muted, inner))
+        lines.push(blank_line())
+        lines.push(line_of(settings_button("Open in image viewer", .Active, p, .HintKey(.Enter, "Enter"))))
+    } else {
+        push_all(mut lines, text_rows("This image preview is not available yet.", p.warning, inner))
+    }
+    show_dialog(mut app, mut v, "image-preview", lines, width)
+}

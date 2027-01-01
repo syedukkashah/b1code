@@ -16,7 +16,7 @@ pub enum FocusArea { Projects, Threads, Composer, Timeline, Diff, Terminal, View
 
 /// The active modal overlay, if any.
 @derive(Copy, Eq, Show)
-pub enum Overlay { None, CommandPalette, ModelPicker, ProjectEntry, Workspace, Effort, SettingsSelect, GitMenu, ScriptDelete }
+pub enum Overlay { None, CommandPalette, ModelPicker, ProjectEntry, Workspace, Effort, SettingsSelect, GitMenu, ScriptDelete, ImagePreview }
 
 /// A command-palette action. `keywords` are found by a search but not shown.
 @derive(Eq, Show)

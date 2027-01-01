@@ -35,6 +35,8 @@ pub enum Hit {
     ViewLink(MainView), View(ViewHit),
     /// The sidebar's controls, "+" of a project, and "Show more" (sidebar_view.blood).
     SidebarControl(SidebarControl), NewThreadIn(str), ShowMore(str), TerminalToggle, GitButton,
+    /// An attached or sent image, by its path: a click shows it. `Image` is the draft image to remove.
+    ImagePreview(str),
 }
 
 struct HitArea { x: u64, y: u64, width: u64, height: u64, hit: Hit }
@@ -242,6 +244,7 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         .Workspace(.Env) => app.toggle_workspace_menu(.Env)
         .Workspace(.Branch) => app.toggle_workspace_menu(.Branch)
         .Image(i) => app.remove_image(i)
+        .ImagePreview(path) => app.open_image_preview(path)
         .Question(part) => app.click_question(part)
         .PlanPanel => app.toggle_plan_panel()
         .CopyCode(code) => app.copy_text(code, "Copied to clipboard")
@@ -311,6 +314,8 @@ fn click_overlay(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         if hit is .MenuItem(i) { app.choose_setting(i) } else { app.overlay = .None }
     } else if app.overlay == .ScriptDelete {
         app.answer_script_removal(hit == Hit.ConfirmButton(true))
+    } else if app.overlay == .ImagePreview {
+        handle_image_preview(mut app, Key { code: if hit is .HintKey(code, _) { code } else { .Esc } })
     } else if app.overlay == .GitMenu {
         if hit is .MenuItem(i) { app.choose_git_item(i) } else { app.overlay = .None }
     }
