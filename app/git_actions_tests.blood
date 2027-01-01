@@ -1,0 +1,276 @@
+namespace app
+
+/// A bare repository, a clone of it with one pushed commit on `main`, and a second clone. All local.
+struct Trio { bare: str, mine: str, theirs: str }
+
+fn linked_repositories(base: str) -> Trio needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let trio = Trio { bare: std.path.join(base, "remote.git"), mine: std.path.join(base, "mine"), theirs: std.path.join(base, "theirs") }
+    git(base, ["init", "-q", "--bare", "-b", "main", trio.bare.clone()])?
+    git(base, ["clone", "-q", "-c", "core.autocrlf=false", trio.bare.clone(), trio.mine.clone()])?
+    name_me(trio.mine)?
+    put_text(trio.mine, "file.txt", "one\n")?
+    git(trio.mine, ["add", "-A"])?
+    git(trio.mine, ["commit", "-qm", "first"])?
+    git(trio.mine, ["push", "-qu", "origin", "HEAD:refs/heads/main"])?
+    git(base, ["clone", "-q", "-c", "core.autocrlf=false", trio.bare.clone(), trio.theirs.clone()])?
+    name_me(trio.theirs)?
+    trio
+}
+
+fn name_me(repo: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for pair in [("user.name", "t"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] {
+        git(repo, ["config", pair.0.clone(), pair.1.clone()])?
+    }
+}
+
+fn commit_file(repo: str, name: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    put_text(repo, name, text)?
+    git(repo, ["add", "-A"])?
+    git(repo, ["commit", "-qm", name.clone()])?
+}
+
+fn tip(repo: str, ref: str) -> str needs { std.sys.Process } fails { std.sys.IoError } { git_text(repo, ["rev-parse", ref.clone()])?.trim().clone() }
+
+/// A `gh` that logs its arguments, lists what is in `prs.json`, and never touches the network. It comes
+/// before the real one on PATH.
+fn with_fake_gh(setup: SnapshotSetup, base: str, prs: str) -> SnapshotSetup needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let folder = std.path.join(base, "bin")
+    std.sys.Fs.make_dir_all(folder)?
+    put_text(folder, "prs.json", prs)?
+    let windows = std.os.target() == .Windows
+    if windows {
+        put_text(folder, "gh.cmd", std.text.join([
+            "@echo off", "echo %*>>\"%~dp0log.txt\"", "if \"%1 %2\"==\"pr list\" type \"%~dp0prs.json\"",
+            "if \"%1 %2\"==\"repo create\" echo https://github.com/%3", "if \"%1\"==\"--version\" echo gh version 9.9",
+            "if \"%1 %2\"==\"auth status\" echo   Logged in to github.com account me (keyring)", "exit /b 0", "",
+        ], "\r\n"))?
+    } else {
+        put_text(folder, "gh", std.text.join([
+            "#!/bin/sh", "here=$$(dirname \"$$0\")", "echo \"$$*\" >> \"$$here/log.txt\"", "case \"$$1 $$2\" in",
+            "'pr list') cat \"$$here/prs.json\";;", "'repo create') echo \"https://github.com/$$3\";;",
+            "'--version ') echo 'gh version 9.9';;", "'auth status') echo '  Logged in to github.com account me (keyring)';;", "esac", "",
+        ], "\n"))?
+        let command = std.sys.command("chmod")
+        command.args = ["+x", std.path.join(folder, "gh")]
+        let _ = std.sys.Process.run(command)?
+    }
+    let next = setup.clone()
+    next.env = []
+    for entry in setup.env {
+        next.env.push(if entry.upper().starts_with("PATH=") { "${entry[0..5]}$folder${if windows { ";" } else { ":" }}${entry[5..entry.len()]}" } else { entry.clone() })
+    }
+    next
+}
+
+fn gh_log(base: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(std.path.join(base, "bin/log.txt")) catch { _ => "" } }
+
+test "a push sends new commits, sets the upstream once, and is never forced" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = snapshots_in(temp.path(), true)
+        let at = linked_repositories(temp.path())?
+        assert !push_branch(setup, at.mine)?
+
+        git(at.mine, ["checkout", "-q", "-b", "topic"])?
+        commit_file(at.mine, "a.txt", "a\n")?
+        let status = local_status(setup, at.mine)?
+        assert status.upstream.is_none() && status.ahead == 1 && status.has_origin && !status.is_default
+        assert push_branch(setup, at.mine)?
+        assert tip(at.bare, "refs/heads/topic")? == tip(at.mine, "HEAD")?
+        assert local_status(setup, at.mine)?.upstream == Option.Some("origin/topic")
+        assert !push_branch(setup, at.mine)?
+
+        // Both sides move: the push must fail and leave the other's commit.
+        git(at.theirs, ["fetch", "-q"])?
+        git(at.theirs, ["checkout", "-q", "topic"])?
+        commit_file(at.theirs, "b.txt", "b\n")?
+        git(at.theirs, ["push", "-q"])?
+        commit_file(at.mine, "c.txt", "c\n")?
+        // Even when the user's settings ask for force.
+        git(at.mine, ["config", "remote.origin.push", "+refs/heads/*:refs/heads/*"])?
+        let refused = try push_branch(setup, at.mine)
+        assert refused is .Err(_)
+        assert tip(at.bare, "refs/heads/topic")? == tip(at.theirs, "HEAD")?
+    }
+}
+
+test "a pull only fast-forwards and keeps uncommitted work" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = snapshots_in(temp.path(), true)
+        let at = linked_repositories(temp.path())?
+        assert pull_branch(setup, at.mine)? == "Already up to date"
+        commit_file(at.theirs, "b.txt", "b\n")?
+        git(at.theirs, ["push", "-q"])?
+        put_text(at.mine, "file.txt", "mine\n")?
+        // The status fetches, so it sees the other's commit.
+        let state = read_git_state(setup, at.mine, true)
+        let .Some(status) = state.status else { assert false; return }
+        assert status.behind == 1 && status.changed && quick_action(.Some(status.clone()), false) is .Run { .. }
+        assert pull_branch(setup, at.mine)? == "Pulled"
+        assert std.sys.Fs.read_text(std.path.join(at.mine, "file.txt"))? == "mine\n"
+
+        // The same file changed there: git refuses, whatever the user's settings say.
+        commit_file(at.theirs, "file.txt", "theirs\n")?
+        git(at.theirs, ["push", "-q"])?
+        git(at.mine, ["config", "rebase.autoStash", "true"])?
+        git(at.mine, ["config", "pull.rebase", "true"])?
+        let refused = try pull_branch(setup, at.mine)
+        assert refused is .Err(_)
+        assert std.sys.Fs.read_text(std.path.join(at.mine, "file.txt"))? == "mine\n"
+
+        // Diverged: no merge, no rebase.
+        git(at.mine, ["commit", "-qam", "mine"])?
+        let before = tip(at.mine, "HEAD")?
+        let diverged = try pull_branch(setup, at.mine)
+        assert diverged is .Err(_)
+        assert tip(at.mine, "HEAD")? == before
+    }
+}
+
+test "a refused commit keeps the work, and its hook's words are shown" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = snapshots_in(temp.path(), true)
+        let at = linked_repositories(temp.path())?
+        let hook = std.path.join(at.mine, ".git/hooks/pre-commit")
+        put_text(std.path.join(at.mine, ".git/hooks"), "pre-commit", "#!/bin/sh\necho 'lint says no'\nexit 1\n")?
+        if std.os.target() != .Windows {
+            let command = std.sys.command("chmod")
+            command.args = ["+x", hook.clone()]
+            let _ = std.sys.Process.run(command)?
+        }
+        put_text(at.mine, "new.txt", "new\n")?
+        git(at.mine, ["add", "-A"])?
+        let before = tip(at.mine, "HEAD")?
+        let reports = std.sync.Channel.new<GitReport>(0)
+        defer std.sync.Channel.release(move reports)
+        let result = try commit_with_progress(setup, at.mine, ["commit", "-m", "x"], reports)
+        let .Err(SnapshotError { message }) = result else { assert false; return }
+        assert message == "lint says no"
+        assert tip(at.mine, "HEAD")? == before
+        assert std.sys.Fs.read_text(std.path.join(at.mine, "new.txt"))? == "new\n"
+
+        std.sys.Fs.remove(hook)?
+        // A message is an argument, never a command.
+        commit_with_progress(setup, at.mine, ["commit", "-m", "--amend \"%PATH%\" & echo"], reports)?
+        assert git_text(at.mine, ["log", "-1", "--format=%s"])? == "--amend \"%PATH%\" & echo\n"
+        assert tip(at.mine, "HEAD~1")? == before
+    }
+}
+
+test "publishing keeps the remotes there are and pushes the branch" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = with_fake_gh(snapshots_in(temp.path(), true), temp.path(), "[]")?
+        let at = linked_repositories(temp.path())?
+        let made = std.path.join(temp.path(), "made.git")
+        git(temp.path(), ["init", "-q", "--bare", made.clone()])?
+        // The address that the host gives leads to a local repository.
+        git(at.mine, ["config", "url.$made.insteadOf", "git@github.com:me/made.git"])?
+        let .Some(request) = parse_publish("me/made") else { assert false; return }
+        assert publish(setup, at.mine, request)? == "Published me/made on main"
+        assert tip(made, "refs/heads/main")? == tip(at.mine, "HEAD")?
+        assert git_text(at.mine, ["config", "remote.origin-1.url"])? == "git@github.com:me/made.git\n"
+        assert git_text(at.mine, ["config", "remote.origin.url"])?.trim().replace("\\", "/") == at.bare.replace("\\", "/")
+        assert gh_log(temp.path()).contains("repo create me/made --private")
+
+        // A repository that was made but cannot be pushed to is named.
+        git(at.mine, ["config", "url.${std.path.join(temp.path(), "gone.git")}.insteadOf", "git@github.com:me/lost.git"])?
+        let .Some(lost) = parse_publish("me/lost") else { assert false; return }
+        let result = try publish(setup, at.mine, lost)
+        let .Err(SnapshotError { message }) = result else { assert false; return }
+        assert message.starts_with("Created me/lost, but could not push to it: ")
+    }
+}
+
+test "the status has the branch's pull request, and gh is asked only when there is a remote" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let prs = r#"[{"number":7,"title":"T","url":"https://github.com/o/r/pull/7","state":"OPEN","baseRefName":"main","updatedAt":"2026-01-01T00:00:00Z"}]"#
+        let setup = with_fake_gh(snapshots_in(temp.path(), true), temp.path(), prs)?
+        let alone = branchy_repository(temp.path())?
+        let state = read_git_state(setup, alone, true)
+        assert state.is_repo && !state.has_origin && state.status.is_some()
+        assert gh_log(temp.path()).is_empty()
+
+        let at = linked_repositories(temp.path())?
+        git(at.mine, ["checkout", "-q", "-b", "topic"])?
+        let .Some(status) = read_git_state(setup, at.mine, false).status else { assert false; return }
+        let .Some(pr) = status.open_pr() else { assert false; return }
+        assert pr.number == 7
+        assert gh_log(temp.path()).contains("pr list --head topic --state all")
+        assert !read_git_state(setup, temp.path(), false).is_repo
+    }
+}
+
+test "tools are found on PATH, and their sign-in is read" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = with_fake_gh(snapshots_in(temp.path(), true), temp.path(), "[]")?
+        let tool = probe_host(setup, .GitHub, "gh", "hint")
+        assert tool.available && tool.version == "gh version 9.9"
+        assert tool.auth == Option.Some(HostAuth { sign_in: .Yes, account: "me", detail: "Logged in to github.com account me (keyring)" })
+        let none = probe_host(setup, .GitLab, "b1-no-such-tool", "hint")
+        assert !none.available && tool_summary(none) == "Not available on this server: hint"
+        if std.os.target() == .Windows {
+            // The fake is a script: an argument that `cmd.exe` would act on is refused.
+            let result = try host_said(setup, temp.path(), "gh", ["pr", "a & echo b"])
+            assert result is .Err(_)
+            assert !gh_log(temp.path()).contains("echo b")
+        }
+    }
+}
+
+test "tokens are not shown, and hosts and accounts are read" {
+    let text = "github.com\n  ✓ Logged in to github.com account octo (keyring)\n  - Token: gho_secret\n  - Token scopes: 'repo'\n"
+    assert read_auth(true, text, "account ") == HostAuth { sign_in: .Yes, account: "octo", host: "github.com", detail: "github.com" }
+    assert read_auth(false, "- Token: gho_secret\nnot logged in", "account ").detail == "not logged in"
+    assert read_azure_auth(true, "me@x.y\n", "").account == "me@x.y"
+    assert read_azure_auth(false, "", "").detail == "Azure CLI is not authenticated."
+}
+
+test "each host's description of a repository is read" {
+    let gitlab = read_host_repository(.GitLab, r#"{"path_with_namespace":"g/r","web_url":"https://gitlab.com/g/r","ssh_url_to_repo":"git@gitlab.com:g/r.git"}"#)?
+    assert gitlab.name == "g/r" && gitlab.ssh_url == "git@gitlab.com:g/r.git"
+    let azure = read_host_repository(.AzureDevOps, r#"{"name":"r","project":{"name":"p"},"remoteUrl":"https://h/r","sshUrl":"git@ssh:r"}"#)?
+    assert azure.name == "p/r"
+    let bitbucket = read_host_repository(.Bitbucket, r#"{"full_name":"w/r","links":{"html":{"href":"https://b/w/r"},"clone":[{"name":"https","href":"https://b/w/r.git"},{"name":"ssh","href":"git@b:w/r.git"}]}}"#)?
+    assert bitbucket.url == "https://b/w/r.git" && bitbucket.ssh_url == "git@b:w/r.git"
+    let bad = try read_host_repository(.GitHub, "{}")
+    assert bad is .Err(_)
+    assert created_on_github("https://ghe.example/o/r\n", "o/r").ssh_url == "git@ghe.example:o/r.git"
+}
+
+test "only web addresses are opened" {
+    assert is_web_url("https://github.com/o/r/pull/7")
+    for url in ["file:///c:/x.exe", "calc.exe", "https://x/ y", "https://x/\"y", "-x", "", "https://x/\n"] { assert !is_web_url(url) }
+}
+
+test "Bitbucket is asked with the sign-in from the environment" {
+    let reply = r#"{"full_name":"w/r","links":{"clone":[{"name":"https","href":"https://b/w/r.git"},{"name":"ssh","href":"git@b:w/r.git"}]}}"#
+    let routes = http.ClientStubConfig {
+        routes: [
+            http.StubRoute.text(.Post, .Url { url: "https://api.bitbucket.org/2.0/repositories/w/r" }, 200, reply),
+            http.StubRoute.text(.Get, .Any, 404, "no such repository"),
+        ],
+    }
+    provide { std.sys.Host, http.Client.Stub(routes) } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = snapshots_in(temp.path(), true)
+        setup.env.push("T3CODE_BITBUCKET_ACCESS_TOKEN=secret")
+        let made = create_host_repository(setup, temp.path(), PublishRequest { repository: "w/r", host: .Bitbucket })?
+        assert made == HostRepository { name: "w/r", url: "https://b/w/r.git", ssh_url: "git@b:w/r.git" }
+        let asked = http.ClientStubCtrl.requests()
+        assert asked[0].headers.get("authorization") == Option.Some("Bearer secret")
+        let missing = try find_host_repository(setup, temp.path(), .Bitbucket, "w/gone")
+        assert missing is .Err(SnapshotError { message: "Bitbucket refused: no such repository" })
+    }
+}
