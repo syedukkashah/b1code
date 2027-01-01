@@ -147,10 +147,11 @@ fn tracking_branch(setup: SnapshotSetup, folder: str, name: str) -> Option<str> 
 }
 
 /// Switch `folder` to `name`, local or remote. Returns the branch it is on afterwards. Git carries
-/// uncommitted changes over, or fails when the switch would overwrite them.
+/// uncommitted changes over, or fails when the switch would overwrite them. `switch` and not t1code's
+/// `checkout`, which forgets a merge that is not committed yet.
 fn checkout_branch(setup: SnapshotSetup, root: str, name: str) -> Option<str> needs { std.sys.Process } fails { SnapshotError } {
     let folder = absolute_path(root, setup.base, setup.home)
-    let args: Vec<str> = ["checkout", "--no-overwrite-ignore"]
+    let args: Vec<str> = ["switch", "--no-overwrite-ignore"]
     let target = name.clone()
     if !ref_exists(setup, folder, "refs/heads/$name") && ref_exists(setup, folder, "refs/remotes/$name") {
         if tracking_branch(setup, folder, name) is .Some(local) {
@@ -159,12 +160,10 @@ fn checkout_branch(setup: SnapshotSetup, root: str, name: str) -> Option<str> ne
             let slash = name.find("/") catch { _ => name.len() }
             let local = name[std.num.min(slash + 1, name.len())..name.len()].clone()
             // As in t1code: a local branch of that name that follows something else is left alone.
-            if !ref_exists(setup, folder, "refs/heads/$local") { args.push("--track") }
+            args.push(if ref_exists(setup, folder, "refs/heads/$local") { "--detach" } else { "--track" })
         }
     }
     args.push(target)
-    // Without this a file with the branch's name makes the command ambiguous.
-    args.push("--")
     let _ = git_said(setup, folder, args, CHECKOUT_NS)?
     head_branch(setup, folder)
 }
@@ -201,10 +200,11 @@ fn create_worktree(setup: SnapshotSetup, thread_id: str, root: str, base: str, b
 }
 
 /// Remove a worktree, but not its branch. Git refuses when it has uncommitted changes. Commits made
-/// without a branch would be lost too, so then this refuses.
+/// without a branch would be lost too, so then this refuses. Git looks for untracked files only as far
+/// as the user's `status.showUntrackedFiles` says, so that is set here.
 fn remove_worktree(setup: SnapshotSetup, removal: Removal) needs { std.sys.Process } fails { SnapshotError } {
     if head_branch(setup, removal.path).is_none() { fail SnapshotError { message: "it is not on a branch" } }
-    let _ = git_said(setup, absolute_path(removal.root, setup.base, setup.home), ["worktree", "remove", removal.path.clone()], CHECKOUT_NS)?
+    let _ = git_said(setup, absolute_path(removal.root, setup.base, setup.home), ["-c", "status.showUntrackedFiles=normal", "worktree", "remove", removal.path.clone()], CHECKOUT_NS)?
 }
 
 fn answer_branch_job(setup: SnapshotSetup, job: BranchJob) -> BranchReport needs { std.sys.Process, std.sys.Fs } {

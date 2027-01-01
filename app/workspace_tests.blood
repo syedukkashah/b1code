@@ -1,0 +1,299 @@
+namespace app
+
+/// A repository with the branches `main`, `other` and, checked out, `work`.
+fn branchy_repository(base: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let repo = std.path.join(base, "repo")
+    std.sys.Fs.make_dir_all(repo)?
+    git(repo, ["init", "-q", "-b", "main"])?
+    git(repo, ["config", "core.autocrlf", "false"])?
+    put_text(repo, "file.txt", "one\n")?
+    put_text(repo, ".gitignore", "secret\n")?
+    git(repo, ["add", "-A"])?
+    git(repo, ["commit", "-qm", "first"])?
+    git(repo, ["branch", "other"])?
+    git(repo, ["checkout", "-q", "-b", "work"])?
+    put_text(repo, "file.txt", "two\n")?
+    git(repo, ["commit", "-qam", "second"])?
+    repo
+}
+
+/// Do what the app asked git for until it asks for nothing more, as the worker and the frame loop do.
+fn settle(mut app: AppState, setup: SnapshotSetup) needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    loop {
+        app.ask_for_branches()
+        let jobs = std.mem.take(mut app.workspace.jobs)
+        if jobs.is_empty() { return }
+        for job in jobs { app.apply_branch_report(answer_branch_job(setup, job)) }
+    }
+}
+
+fn pick_branch(mut app: AppState, name: str) needs { std.sys.Clock } {
+    app.toggle_workspace_menu(.Branch)
+    let at = app.workspace.list.branches.find_index({ b => b.name == name }) ?? 999
+    app.pick_workspace_item(at)
+}
+
+fn said(app: AppState) -> str { app.status.clone() ?? "" }
+
+fn worktree_of(app: AppState) -> str { app.active_worktree() ?? "" }
+
+fn branch_of(app: AppState) -> Option<str> {
+    if app.active_thread() is .Some(thread) { thread.branch.clone() } else { .None }
+}
+
+test "the first prompt makes a worktree, and everything follows it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = branchy_repository(temp.path())?
+        let setup = snapshots_in(temp.path(), true)
+        let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), repo)
+        let project = app.selected_project.clone() ?? ""
+        let _ = app.create_thread(project)
+        settle(mut app, setup)
+        let shown = render(mut app, 120, 32)
+        assert shown.contains("Local")
+        assert shown.contains("work")
+
+        app.toggle_workspace_menu(.Env)
+        press(mut app, .Down)
+        press(mut app, .Enter)
+        assert render(mut app, 120, 32).contains("New worktree")
+        pick_branch(mut app, "other")
+        // Choosing the base checks nothing out.
+        assert app.workspace.jobs.is_empty()
+
+        app.composer = "do it"
+        app.submit_composer()
+        assert app.take_pending().is_none()
+        assert app.composer == "do it"
+        // A second Enter does not start it twice.
+        app.submit_composer()
+        assert app.workspace.jobs.len() == 1
+        settle(mut app, setup)
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        let path = worktree_of(app)
+        assert !path.is_empty()
+        assert turn.request.cwd == path
+        assert app.composer.is_empty()
+        assert std.sys.Fs.exists(std.path.join(path, "file.txt"))?
+        assert head_branch(setup, repo) == Option.Some("work")
+        assert (head_branch(setup, path) ?? "").starts_with("t3code/")
+        // The base was `other`, which has the first commit.
+        assert git_text(path, ["log", "--format=%s"])? == "first\n"
+
+        assert app.active_root() == path
+        let .Ok((cwd, env)) = app.shell_place() else { assert false; return }
+        assert cwd == path
+        assert env[0].1 == repo
+        app.open_diff()
+        app.apply_provider_event(.Completed)
+        if app.next_diff_query() is .Some((_, query)) { assert query.root == path }
+
+        // The branch gets a name that fits; the thread follows.
+        assert app.workspace.names.len() == 1
+        let job = app.workspace.names[0].clone()
+        git(repo, ["branch", "t3code/better"])?
+        let .Some(report) = rename_worktree_branch(setup, job, "better") else { assert false; return }
+        app.apply_branch_report(report)
+        assert head_branch(setup, path) == Option.Some("t3code/better-1")
+        assert branch_of(app) == Option.Some("t3code/better-1")
+
+        // `chat.new` stays in the worktree, `chat.newLocal` does not.
+        app.run_command("chat.new")
+        assert worktree_of(app) == path
+        app.run_command("chat.newLocal")
+        assert worktree_of(app).is_empty()
+        assert app.active_root() == repo
+    }
+}
+
+test "a failed worktree keeps the prompt" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = branchy_repository(temp.path())?
+        let setup = snapshots_in(temp.path(), true)
+        let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), repo)
+        app.prefs.defaultThreadEnvMode = "worktree"
+        let _ = app.create_thread(app.selected_project.clone() ?? "")
+        git(repo, ["checkout", "-q", "--detach"])?
+        settle(mut app, setup)
+        app.composer = "keep me"
+        app.submit_composer()
+        settle(mut app, setup)
+        assert app.take_pending().is_none()
+        assert app.composer == "keep me"
+        assert said(app).contains(NO_BASE_BRANCH)
+        pick_branch(mut app, "main")
+        app.submit_composer()
+        settle(mut app, setup)
+        assert app.take_pending().is_some()
+    }
+}
+
+test "changing the branch never loses work" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = branchy_repository(temp.path())?
+        let setup = snapshots_in(temp.path(), true)
+        let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), repo)
+        let _ = app.create_thread(app.selected_project.clone() ?? "")
+        settle(mut app, setup)
+
+        // A change that the other branch would overwrite: git refuses.
+        put_text(repo, "file.txt", "mine\n")?
+        pick_branch(mut app, "other")
+        // No prompt starts while the files change.
+        app.composer = "wait"
+        app.submit_composer()
+        assert app.take_pending().is_none()
+        settle(mut app, setup)
+        assert said(app).starts_with("⚠")
+        assert head_branch(setup, repo) == Option.Some("work")
+        assert std.sys.Fs.read_text(std.path.join(repo, "file.txt"))? == "mine\n"
+        git(repo, ["checkout", "-q", "--", "file.txt"])?
+
+        // An ignored file that the other branch has: git refuses too.
+        git(repo, ["checkout", "-q", "-b", "has-secret"])?
+        put_text(repo, "secret", "theirs\n")?
+        git(repo, ["add", "-f", "secret"])?
+        git(repo, ["commit", "-qm", "secret"])?
+        git(repo, ["checkout", "-q", "work"])?
+        put_text(repo, "secret", "mine\n")?
+        app.refresh_branches()
+        settle(mut app, setup)
+        pick_branch(mut app, "has-secret")
+        settle(mut app, setup)
+        assert said(app).starts_with("⚠")
+        assert std.sys.Fs.read_text(std.path.join(repo, "secret"))? == "mine\n"
+
+        // A merge that is not committed yet is not forgotten.
+        git(repo, ["checkout", "-q", "other"])?
+        put_text(repo, "side.txt", "side\n")?
+        git(repo, ["add", "side.txt"])?
+        git(repo, ["commit", "-qm", "side"])?
+        git(repo, ["checkout", "-q", "work"])?
+        git(repo, ["merge", "-q", "--no-commit", "other"])?
+        pick_branch(mut app, "other")
+        settle(mut app, setup)
+        assert said(app).starts_with("⚠")
+        assert std.sys.Fs.exists(std.path.join(repo, ".git/MERGE_HEAD"))?
+        git(repo, ["merge", "--abort"])?
+
+        // Changes that do not conflict come along.
+        put_text(repo, "loose.txt", "loose\n")?
+        pick_branch(mut app, "other")
+        settle(mut app, setup)
+        assert head_branch(setup, repo) == Option.Some("other")
+        assert branch_of(app) == Option.Some("other")
+        assert std.sys.Fs.exists(std.path.join(repo, "loose.txt"))?
+
+        // Not under a turn that runs in the folder.
+        app.composer = "go"
+        app.submit_composer()
+        assert app.take_pending().is_some()
+        pick_branch(mut app, "main")
+        assert app.workspace.jobs.is_empty()
+        assert said(app).contains("A turn is running")
+    }
+}
+
+test "a remote branch gets a local one that follows it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let origin = branchy_repository(temp.path())?
+        git(origin, ["checkout", "-q", "main"])?
+        git(temp.path(), ["clone", "-q", origin.clone(), "copy"])?
+        let copy = std.path.join(temp.path(), "copy")
+        let setup = snapshots_in(temp.path(), true)
+        let list = list_branches(setup, copy)
+        assert list.branches.map({ b => b.name.clone() })[0] == "main"
+        assert list.branches[0].is_default
+        assert list.branches.find_index({ b => b.name == "origin/main" }).is_none()
+        assert checkout_branch(setup, copy, "origin/work")? == Option.Some("work")
+        assert tracking_branch(setup, copy, "origin/work") == Option.Some("work")
+        // A local branch of that name that follows nothing is left alone.
+        git(copy, ["branch", "--no-track", "other", "main"])?
+        assert checkout_branch(setup, copy, "origin/other")?.is_none()
+        assert tracking_branch(setup, copy, "origin/other").is_none()
+    }
+}
+
+test "deleting the last thread of a worktree asks, and never takes changes along" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let repo = branchy_repository(temp.path())?
+        let setup = snapshots_in(temp.path(), true)
+        // With this, `git worktree remove` does not see untracked files.
+        git(repo, ["config", "status.showUntrackedFiles", "no"])?
+        let path = std.path.join(temp.path(), "tree")
+        git(repo, ["worktree", "add", "-q", path.clone(), "other"])?
+        let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), repo)
+        let project = app.selected_project.clone() ?? ""
+        let _ = app.create_thread(project)
+        settle(mut app, setup)
+        // The branch is checked out there, so the thread goes there.
+        pick_branch(mut app, "other")
+        assert same_folder(worktree_of(app), path)
+        app.run_command("chat.new")
+        let second = app.selected_thread.clone() ?? ""
+        assert same_folder(worktree_of(app), path)
+
+        app.answer_delete(.Thread(second), true)
+        assert app.overlay != .Workspace
+        let first = app.engine.model().threads.filter({ t => t.worktree_path.is_some() }).map({ t => t.id.clone() })[0].clone()
+
+        put_text(path, "new.txt", "precious\n")?
+        app.answer_delete(.Thread(first), true)
+        assert app.overlay == .Workspace
+        assert render(mut app, 120, 32).contains("No other thread uses this worktree")
+        // Enter alone keeps it.
+        press(mut app, .Enter)
+        assert app.workspace.jobs.is_empty()
+
+        let removal = Removal { root: repo.clone(), path: path.clone() }
+        app.offer_worktree_removal([removal.clone()])
+        press(mut app, .Char('y'))
+        settle(mut app, setup)
+        assert said(app).contains("Worktree kept")
+        assert std.sys.Fs.read_text(std.path.join(path, "new.txt"))? == "precious\n"
+
+        std.sys.Fs.remove(std.path.join(path, "new.txt"))?
+        // Commits that no branch has would be lost.
+        git(path, ["checkout", "-q", "--detach"])?
+        app.offer_worktree_removal([removal.clone()])
+        press(mut app, .Char('y'))
+        settle(mut app, setup)
+        assert said(app).contains("not on a branch")
+        git(path, ["checkout", "-q", "other"])?
+        app.offer_worktree_removal([removal.clone()])
+        press(mut app, .Char('y'))
+        settle(mut app, setup)
+        assert said(app) == "Worktree removed"
+        assert !std.sys.Fs.exists(path)?
+        assert ref_exists(setup, repo, "refs/heads/other")
+    }
+}
+
+test "a folder without git has no controls and runs its prompt there" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = snapshots_in(temp.path(), true)
+        setup.env.push("GIT_CEILING_DIRECTORIES=${std.path.parent(temp.path())?}")
+        let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), temp.path())
+        app.prefs.defaultThreadEnvMode = "worktree"
+        let _ = app.create_thread(app.selected_project.clone() ?? "")
+        settle(mut app, setup)
+        assert !app.has_workspace_controls()
+        app.composer = "go"
+        app.submit_composer()
+        settle(mut app, setup)
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        assert turn.request.cwd == temp.path()
+    }
+}
