@@ -27,6 +27,8 @@ pub enum Hit {
     Suggestion(str), FileItem(str),
     /// The questions over the composer, the plan panel's button and the panel itself.
     Question(QuestionHit), PlanPanel, PlanPane, Decide(provider.Decision),
+    /// The copy button of a code block, with its code.
+    CopyCode(str),
     /// A key named in a panel's hint, with its text: the same key can mean something else next.
     HintKey(KeyCode, str),
     /// A sidebar footer entry, and a cell of the open view (main_view.blood).
@@ -241,6 +243,7 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         .Image(i) => app.remove_image(i)
         .Question(part) => app.click_question(part)
         .PlanPanel => app.toggle_plan_panel()
+        .CopyCode(code) => app.copy_text(code, "Copied to clipboard")
         .Send => {
             app.focus = .Composer
             if !app.sends_stop() {

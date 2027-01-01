@@ -69,6 +69,9 @@ cd C:\path\to\your\project
 - **Branches and worktrees** (under the composer): pick a branch, or start a thread in its own `git`
   worktree. Removing a worktree asks first, refuses with uncommitted or untracked files, keeps the branch,
   and deletes git-ignored files such as `.env`. Not available on a server connection.
+- **During a turn:** a collapsible tool log, answering the agent's questions, proposed plans with a plan
+  panel, and formatted replies with tables and a copy button on code blocks. On Windows, if Codex's
+  sandbox needs setup, accept the admin prompt it raises, or approved commands are reported as blocked.
 - **Diff view** (`/diff` or Ctrl+D): what the thread or one turn changed, unified or split, with
   highlighted hunks.
 - **T3 Code server** (`/connect`): use a server's projects and threads, stream turns, answer approvals and
@@ -103,7 +106,7 @@ cd C:\path\to\your\project
 - **Approval mode is not a full sandbox.** Codex runs allowed actions in its workspace sandbox, so
   writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
-- **It does not yet match t1code.** Missing: source control and `git` actions, project scripts, answering an agent's questions, the plan sidebar, Open in Editor and Open
+- **It does not yet match t1code.** Missing: source control and `git` actions, project scripts, Open in Editor and Open
   Folder for threads. The Source Control and Scripts views are placeholders. This list may not be
   complete.
 - **Diffs need a `git` repository.** b1code snapshots the tree before and after each turn into

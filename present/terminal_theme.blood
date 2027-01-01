@@ -153,6 +153,7 @@ pub fn Palette.terminal_match(colors: TerminalColors, mode: ThemeMode) -> Palett
     p.status_pulse = cyan
     p.code_block_bg = element
     p.code_block_language = muted
+    p.code_block_copy = muted
     p.send_dot_idle = muted
     p.send_dot_active = on_primary
     p.work_entry_error_accent = bright_red

@@ -1,0 +1,141 @@
+// Markdown tables as OpenTUI draws them for t1code: a grid over the full width, cells to the left,
+// columns widened evenly, or narrowed by how much each has to give.
+namespace app
+
+/// The cells of a table row, without the outer bars. `\|` is a bar inside a cell.
+fn table_cells(row: str) -> Vec<str> {
+    let text = row.trim()
+    let out: Vec<str> = []
+    let cell = ""
+    let from: u64 = if text.starts_with("|") { 1 } else { 0 }
+    let at = from
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == 0x5C && at + 1 < text.len() && text.byte(at + 1) == 0x7C {
+            cell.push(text[from..at].clone())
+            from = at + 1
+            at += 2
+            continue
+        }
+        if b == 0x7C {
+            cell.push(text[from..at].clone())
+            out.push(cell.trim())
+            cell = ""
+            from = at + 1
+        }
+        at += 1
+    }
+    if from < text.len() || !cell.is_empty() {
+        cell.push(text[from..text.len()].clone())
+        out.push(cell.trim())
+    }
+    out
+}
+
+/// Whether `below` is the `|---|---|` row that makes `row` the head of a table.
+fn starts_table(row: str, below: str) -> bool {
+    if !row.contains("|") || !below.contains("-") { return false }
+    let marks = table_cells(below)
+    for cell in marks {
+        let from: u64 = if cell.starts_with(":") { 1 } else { 0 }
+        let to = if cell.len() > from && cell.ends_with(":") { cell.len() - 1 } else { cell.len() }
+        let dashes = cell[from..to].clone()
+        if dashes.is_empty() || dashes.byte(0) != 0x2D || run_of(dashes, 0) != dashes.len() { return false }
+    }
+    marks.len() > 0 && marks.len() == table_cells(row).len()
+}
+
+/// Column widths that add up to `room`, from the widths of their contents (OpenTUI's
+/// `expandColumnWidths` and `fitColumnWidthsProportional`). `room` holds a cell for every column.
+fn fit_columns(wanted: Vec<u64>, room: u64) -> Vec<u64> {
+    let count = wanted.len()
+    let base: Vec<u64> = wanted.map { w => std.num.max(w, 1) }
+    let total = base.fold(0) { n: u64, w => n + w }
+    if total <= room {
+        let extra = room - total
+        let out: Vec<u64> = []
+        for i in 0..count { out.push(base[i] + extra / count + if i < extra % count { 1 } else { 0 }) }
+        return out
+    }
+    let least: Vec<u64> = base.map { w => std.num.min(w, 2) }
+    let floor = least.fold(0) { n: u64, w => n + w }
+    if floor > room { least = base.map { _ => 1 } }
+    let give: u64 = 0
+    for i in 0..count { give += base[i] - least[i] }
+    let shrink = total - room
+    // Whole cells first, then one more for the largest remainders.
+    let cut: Vec<u64> = []
+    let rest: Vec<u64> = []
+    let left = shrink
+    for i in 0..count {
+        let share = (base[i] - least[i]) * shrink
+        cut.push(share / give)
+        rest.push(share % give)
+        left -= share / give
+    }
+    while left > 0 {
+        let best: Option<u64> = .None
+        for i in 0..count {
+            if cut[i] >= base[i] - least[i] { continue }
+            if best is .Some(b) && rest[i] <= rest[b] { continue }
+            best = .Some(i)
+        }
+        let .Some(i) = best else { break }
+        cut[i] += 1
+        rest[i] = 0
+        left -= 1
+    }
+    let out: Vec<u64> = []
+    for i in 0..count { out.push(base[i] - cut[i]) }
+    out
+}
+
+fn table_border(widths: Vec<u64>, left: str, middle: str, right: str, palette: present.Palette) -> Line {
+    let parts: Vec<str> = widths.map { w => std.text.repeat("─", w) }
+    line_of(span("$left${std.text.join(parts, middle)}$right", palette.subtle))
+}
+
+/// Draw the table in `rows`, whose second one is the divider. False when `width` is too small.
+fn table_lines(rows: Vec<str>, look: Span, width: u64, palette: present.Palette, mut lines: Vec<Line>) -> bool {
+    let count = table_cells(rows[0]).len()
+    if width < count * 2 + 1 { return false }
+    let table: Vec<Vec<Vec<Span>>> = []
+    let wanted: Vec<u64> = []
+    for _ in 0..count { wanted.push(1) }
+    for i in 0..rows.len() {
+        if i == 1 { continue }
+        let found = table_cells(rows[i])
+        let row: Vec<Vec<Span>> = []
+        for c in 0..count {
+            let spans: Vec<Span> = []
+            let style = Span { text: "", fg: look.fg, bg: look.bg, bold: look.bold || i == 0, attrs: look.attrs }
+            if c < found.len() { inline_into(found[c], style, palette, 0, mut spans) }
+            wanted[c] = std.num.max(wanted[c], spans.fold(0) { n: u64, s => n + cells(s.text) })
+            row.push(spans)
+        }
+        table.push(row)
+    }
+    let widths = fit_columns(wanted, width - count - 1)
+    lines.push(table_border(widths, "┌", "┬", "┐", palette))
+    for i in 0..table.len() {
+        if i > 0 { lines.push(table_border(widths, "├", "┼", "┤", palette)) }
+        let wrapped: Vec<Vec<Line>> = []
+        let height: u64 = 1
+        for c in 0..count {
+            let cell = wrap_spans(table[i][c], widths[c])
+            height = std.num.max(height, cell.len())
+            wrapped.push(cell)
+        }
+        for y in 0..height {
+            let spans: Vec<Span> = [span("│", palette.subtle)]
+            for c in 0..count {
+                let cell = if y < wrapped[c].len() { fit_line(wrapped[c][y], widths[c], look.bg) } else { fit_line(blank_line(), widths[c], look.bg) }
+                for s in cell.spans { spans.push(s.clone()) }
+                spans.push(span("│", palette.subtle))
+            }
+            lines.push(Line { spans })
+        }
+    }
+    lines.push(table_border(widths, "└", "┴", "┘", palette))
+    true
+}

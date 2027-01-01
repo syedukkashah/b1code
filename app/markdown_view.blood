@@ -1,9 +1,18 @@
-// Draws markdown: headings, bold, inline code and links without their markers, and code blocks.
-// Ported from t1code's `MessageMarkdown`, which leaves the inline part to OpenTUI.
+// Draws markdown the way t1code's `MessageMarkdown` shows it through OpenTUI: headings, emphasis,
+// code and links without their markers, list markers kept, quotes, rules, tables and code blocks.
 namespace app
 
-/// t1code's `markup.raw.inline`.
+/// t1code's `markup.raw.inline`, `markup.link.label` and `markup.link.url`.
 fn inline_code_color() -> ui.tokens.PackedColor { ui.tokens.PackedColor.rgb(0x9b, 0xd1, 0xff) }
+fn link_label_color() -> ui.tokens.PackedColor { ui.tokens.PackedColor.rgb(0xb7, 0xd7, 0xff) }
+fn link_url_color() -> ui.tokens.PackedColor { ui.tokens.PackedColor.rgb(0x7f, 0xb7, 0xff) }
+
+/// Emphasis and links nested deeper than this stay as written.
+const MAX_INLINE_DEPTH: u64 = 6
+/// A link's text and address are not looked for further than this.
+const MAX_LINK_BYTES: u64 = 4096
+/// A quote in less room than this keeps its marker, which also bounds their nesting.
+const MIN_QUOTE_WIDTH: u64 = 8
 
 /// Where `needle` starts in `text` at or after `from`.
 fn find_from(text: str, needle: str, from: u64) -> Option<u64> {
@@ -12,47 +21,176 @@ fn find_from(text: str, needle: str, from: u64) -> Option<u64> {
     .Some(from + at)
 }
 
-/// One line of prose as styled spans.
-fn inline_spans(line: str, color: ui.tokens.PackedColor, palette: present.Palette) -> Vec<Span> {
-    let text = line.clone()
-    let heading = false
-    let trimmed = line.trim_start()
-    let marks: u64 = 0
-    while marks < trimmed.len() && marks < 7 && trimmed.byte(marks) == 0x23 { marks += 1 }
-    if marks > 0 && marks < 7 && marks < trimmed.len() && trimmed.byte(marks) == 0x20 {
-        heading = true
-        text = trimmed[marks..trimmed.len()].trim()
-    }
-    let spans: Vec<Span> = []
-    let from: u64 = 0
-    let bold = heading
-    let at: u64 = 0
+/// How many times the byte at `at` stands there in a row.
+fn run_of(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() && text.byte(end) == text.byte(at) { end += 1 }
+    end - at
+}
+
+fn is_blank_byte(b: u8) -> bool { b == 0x20 || b == 0x09 }
+
+fn is_punctuation(b: u8) -> bool {
+    (b >= 0x21 && b <= 0x2F) || (b >= 0x3A && b <= 0x40) || (b >= 0x5B && b <= 0x60) || (b >= 0x7B && b <= 0x7E)
+}
+
+/// The bytes on both sides of `start..end`, a space at the edges of `text`.
+fn bytes_around(text: str, start: u64, end: u64) -> (u8, u8) {
+    (if start > 0 { text.byte(start - 1) } else { 0x20 }, if end < text.len() { text.byte(end) } else { 0x20 })
+}
+
+/// CommonMark's flanking rule: whether the run between `outer` and `inner` can open emphasis, or,
+/// seen from the other side, close it. `_` never does so inside a word.
+fn can_delimit(mark: u8, outer: u8, inner: u8) -> bool {
+    if is_blank_byte(inner) { return false }
+    let apart = is_blank_byte(outer) || is_punctuation(outer)
+    apart || (mark != 0x5F && !is_punctuation(inner))
+}
+
+/// Where the `size` markers start that close an emphasis whose text begins at `from`.
+fn closing_mark(text: str, mark: u8, size: u64, from: u64) -> Option<u64> {
+    let at = from
     while at < text.len() {
         let b = text.byte(at)
+        if b == 0x5C {
+            at += 2
+        } else if b == 0x60 {
+            at = if find_from(text, "`", at + 1) is .Some(close) { close + 1 } else { at + 1 }
+        } else if b == mark {
+            let run = run_of(text, at)
+            let (before, after) = bytes_around(text, at, at + run)
+            if at > from && (run == size || (run >= 3 && size < 3)) && can_delimit(mark, after, before) { return .Some(at + run - size) }
+            at += run
+        } else {
+            at += 1
+        }
+    }
+    .None
+}
+
+/// The end of the bracket that opens at `at`.
+fn closing_bracket(text: str, at: u64, open: u8, close: u8) -> Option<u64> {
+    let depth: u64 = 0
+    let end = std.num.min(text.len(), at + MAX_LINK_BYTES)
+    for i in at..end {
+        let b = text.byte(i)
+        if b == open { depth += 1 }
+        if b == close {
+            depth = sub_sat(depth, 1)
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+fn push_styled(text: str, look: Span, mut out: Vec<Span>) {
+    if !text.is_empty() { out.push(Span { text: text.clone(), fg: look.fg, bg: look.bg, bold: look.bold, attrs: look.attrs }) }
+}
+
+/// `text` in the style of `look`, without the markers of its inline markdown.
+fn inline_into(text: str, look: Span, palette: present.Palette, depth: u64, mut out: Vec<Span>) {
+    let from: u64 = 0
+    let at: u64 = 0
+    // Markers without a closing one further on, so that each kind is searched for in vain once.
+    let unclosed: Vec<(u8, u64)> = []
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == 0x5C {
+            at += 2
+            continue
+        }
         if b == 0x60 {
             if find_from(text, "`", at + 1) is .Some(close) {
                 if close > at + 1 {
-                    if at > from { spans.push(Span { text: text[from..at].clone(), fg: color, bold }) }
-                    spans.push(Span { text: text[at + 1..close].clone(), fg: inline_code_color(), bg: palette.surface_alt })
+                    push_styled(text[from..at].clone(), look, mut out)
+                    out.push(Span { text: text[at + 1..close].clone(), fg: inline_code_color(), bg: palette.surface_alt, attrs: look.attrs })
                     at = close + 1
                     from = at
                     continue
                 }
             }
-        } else if b == 0x2A && at + 1 < text.len() && text.byte(at + 1) == 0x2A {
-            // An opening marker needs its closing one; otherwise it is text, like a glob.
-            if (bold && !heading) || find_from(text, "**", at + 2).is_some() {
-                if at > from { spans.push(Span { text: text[from..at].clone(), fg: color, bold }) }
-                if !heading { bold = !bold }
-                at += 2
-                from = at
-                continue
+        } else if depth < MAX_INLINE_DEPTH && (b == 0x2A || b == 0x5F || b == 0x7E) {
+            let size = run_of(text, at)
+            let (before, after) = bytes_around(text, at, at + size)
+            let known = size <= 3 && (b != 0x7E || size == 2) && !unclosed.contains((b, size))
+            if known && can_delimit(b, before, after) {
+                if closing_mark(text, b, size, at + size) is .Some(close) {
+                    push_styled(text[from..at].clone(), look, mut out)
+                    let inner = Span { text: "", fg: look.fg, bg: look.bg, bold: look.bold, attrs: look.attrs }
+                    // OpenTUI hides the markers of struck text and does not strike it.
+                    if b != 0x7E {
+                        if size != 2 { inner.attrs = inner.attrs | ui.tokens.ATTR_ITALIC }
+                        if size >= 2 { inner.bold = true }
+                    }
+                    inline_into(text[at + size..close].clone(), inner, palette, depth + 1, mut out)
+                    at = close + size
+                    from = at
+                    continue
+                }
+                unclosed.push((b, size))
+            }
+            at += size
+            continue
+        } else if depth < MAX_INLINE_DEPTH && b == 0x5B {
+            if closing_bracket(text, at, 0x5B, 0x5D) is .Some(label_end) {
+                if label_end > at + 1 && label_end + 1 < text.len() && text.byte(label_end + 1) == 0x28 {
+                    if closing_bracket(text, label_end + 1, 0x28, 0x29) is .Some(end) {
+                        push_styled(text[from..at].clone(), look, mut out)
+                        let attrs = look.attrs | ui.tokens.ATTR_UNDERLINE
+                        inline_into(text[at + 1..label_end].clone(), Span { text: "", fg: link_label_color(), bg: look.bg, bold: look.bold, attrs }, palette, depth + 1, mut out)
+                        push_styled(" ", look, mut out)
+                        // The address always shows, so a link cannot pretend to lead elsewhere.
+                        push_styled(text[label_end + 1..end + 1].clone(), Span { text: "", fg: link_url_color(), bg: look.bg, attrs }, mut out)
+                        at = end + 1
+                        from = at
+                        continue
+                    }
+                }
             }
         }
         at += 1
     }
-    if from < text.len() { spans.push(Span { text: text[from..text.len()].clone(), fg: color, bold }) }
-    spans
+    if from < text.len() { push_styled(text[from..text.len()].clone(), look, mut out) }
+}
+
+/// The length of a heading's `#` marks, 0 for other lines.
+fn heading_marks(trimmed: str) -> u64 {
+    if trimmed.is_empty() || trimmed.byte(0) != 0x23 { return 0 }
+    let marks = run_of(trimmed, 0)
+    if marks < 7 && marks < trimmed.len() && trimmed.byte(marks) == 0x20 { marks } else { 0 }
+}
+
+/// Where the text of a list item starts, after its indent, marker and space; 0 for other lines.
+fn list_marker_end(line: str) -> u64 {
+    let at: u64 = 0
+    while at < line.len() && is_blank_byte(line.byte(at)) { at += 1 }
+    let digits = at
+    while digits < line.len() && digits < at + 9 && line.byte(digits) >= 0x30 && line.byte(digits) <= 0x39 { digits += 1 }
+    if digits >= line.len() { return 0 }
+    let b = line.byte(digits)
+    let marker = if digits > at { b == 0x2E || b == 0x29 } else { b == 0x2D || b == 0x2A || b == 0x2B }
+    if marker && digits + 1 < line.len() && line.byte(digits + 1) == 0x20 { digits + 2 } else { 0 }
+}
+
+/// One line of prose in the style of `look`.
+fn prose_spans(line: str, look: Span, palette: present.Palette) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let trimmed = line.trim_start()
+    let marks = heading_marks(trimmed)
+    if marks > 0 {
+        let attrs = if marks == 1 { look.attrs | ui.tokens.ATTR_UNDERLINE } else { look.attrs }
+        inline_into(trimmed[marks..trimmed.len()].trim(), Span { text: "", fg: look.fg, bg: look.bg, bold: true, attrs }, palette, 0, mut out)
+        return out
+    }
+    let item = list_marker_end(line)
+    if item > 0 { out.push(Span { text: line[0..item].clone(), fg: palette.muted }) }
+    inline_into(line[item..line.len()].clone(), look, palette, 0, mut out)
+    out
+}
+
+/// One line of prose as styled spans.
+fn inline_spans(line: str, color: ui.tokens.PackedColor, palette: present.Palette) -> Vec<Span> {
+    prose_spans(line, Span { text: "", fg: color }, palette)
 }
 
 /// Wrap styled text to `width` cells at spaces, like `wrap_cells`.
@@ -76,7 +214,7 @@ fn wrap_spans(spans: Vec<Span>, width: u64) -> Vec<Line> {
         while from < row_end {
             while run < ends.len() && ends[run] <= from { run += 1 }
             let end = std.num.min(ends[run], row_end)
-            out.push(Span { text: whole[from..end].clone(), fg: spans[run].fg, bg: spans[run].bg, bold: spans[run].bold })
+            out.push(Span { text: whole[from..end].clone(), fg: spans[run].fg, bg: spans[run].bg, bold: spans[run].bold, attrs: spans[run].attrs })
             from = end
         }
         lines.push(Line { spans: out })
@@ -84,21 +222,86 @@ fn wrap_spans(spans: Vec<Span>, width: u64) -> Vec<Line> {
     lines
 }
 
-/// Markdown as rows of at most `width` cells.
-fn markdown_lines(content: str, color: ui.tokens.PackedColor, width: u64, palette: present.Palette, mut lines: Vec<Line>) {
-    for segment in present.parse_message_markdown_segments(plain(content)) {
-        match segment {
-            .Markdown { content: text } => {
-                for raw in text.lines() { lines.append_move(wrap_spans(inline_spans(raw, color, palette), width)) }
-            }
-            .Code { content: code, language } => {
-                lines.push(line_of(Span {
-                    text: " ${language.clone() ?? "code"} ",
-                    fg: palette.code_block_language,
-                    bg: palette.code_block_bg,
-                }))
-                code_lines(code, language, width, palette, mut lines)
+/// A line of three or more `-`, `*` or `_`, and nothing else but spaces.
+fn is_rule(line: str) -> bool {
+    let text = line.replace(" ", "")
+    text.len() >= 3 && (text.byte(0) == 0x2D || text.byte(0) == 0x2A || text.byte(0) == 0x5F) && run_of(text, 0) == text.len()
+}
+
+/// Markdown without code blocks as rows of at most `width` cells.
+fn prose_lines(text: str, look: Span, width: u64, palette: present.Palette, mut lines: Vec<Line>) {
+    let rows: Vec<str> = text.split("\n")
+    let at: u64 = 0
+    while at < rows.len() {
+        let row = rows[at].clone()
+        if at + 1 < rows.len() && starts_table(row, rows[at + 1]) {
+            let end = at + 2
+            while end < rows.len() && rows[end].contains("|") { end += 1 }
+            if table_lines(rows[at..end].to_vec(), look, width, palette, mut lines) {
+                at = end
+                continue
             }
         }
+        // Right below text, dashes make a heading of it instead.
+        if is_rule(row) && (at == 0 || rows[at - 1].trim().is_empty() || !row.contains("-")) {
+            lines.push(line_of(span(std.text.repeat("─", width), palette.subtle)))
+        } else if row.trim_start().starts_with(">") && width >= MIN_QUOTE_WIDTH {
+            let quoted: Vec<str> = []
+            while at < rows.len() && rows[at].trim_start().starts_with(">") {
+                let inner = rows[at].trim_start()
+                let skip: u64 = if inner.len() > 1 && inner.byte(1) == 0x20 { 2 } else { 1 }
+                quoted.push(inner[skip..inner.len()].clone())
+                at += 1
+            }
+            let body: Vec<Line> = []
+            let inner = Span { text: "", fg: palette.muted, bold: look.bold, attrs: look.attrs | ui.tokens.ATTR_ITALIC }
+            prose_lines(std.text.join(quoted, "\n"), inner, width - 2, palette, mut body)
+            for line in body {
+                let spans: Vec<Span> = [span("│ ", palette.subtle)]
+                for s in line.spans { spans.push(s.clone()) }
+                lines.push(Line { spans })
+            }
+            continue
+        } else {
+            lines.append_move(wrap_spans(prose_spans(row, look, palette), width))
+        }
+        at += 1
+    }
+}
+
+/// `text` without blank rows at its start and end.
+fn without_blank_edges(text: str) -> str {
+    let rows: Vec<str> = text.split("\n")
+    let start: u64 = 0
+    let end = rows.len()
+    while start < end && rows[start].trim().is_empty() { start += 1 }
+    while end > start && rows[end - 1].trim().is_empty() { end -= 1 }
+    std.text.join(rows[start..end].to_vec(), "\n")
+}
+
+/// A code block: its language, the code, and a row with the button that copies it.
+fn code_block_lines(code: str, language: Option<str>, width: u64, palette: present.Palette, mut lines: Vec<Line>) {
+    let block = std.num.max(width * 85 / 100, std.num.min(width, 4))
+    let rows: Vec<Line> = []
+    if language is .Some(name) { rows.push(line_of(span(" $name", palette.code_block_language))) }
+    if code.is_empty() { rows.push(blank_line()) }
+    code_lines(code, language, block, palette, mut rows)
+    let hit: Hit = .CopyCode(code.clone())
+    rows.push(Line { spans: [span(std.text.repeat(" ", sub_sat(block, 3)), palette.text), span("󰆏", palette.code_block_copy)], hit })
+    for row in rows { lines.push(fit_line(row, block, palette.code_block_bg)) }
+}
+
+/// Markdown as rows of at most `width` cells, with a row between prose and code blocks.
+fn markdown_lines(content: str, color: ui.tokens.PackedColor, width: u64, palette: present.Palette, mut lines: Vec<Line>) {
+    let segments = present.parse_message_markdown_segments(plain(content))
+    for i in 0..segments.len() {
+        match segments[i] {
+            .Markdown { content: text } => {
+                let body = without_blank_edges(text)
+                if !body.is_empty() { prose_lines(body, Span { text: "", fg: color }, width, palette, mut lines) }
+            }
+            .Code { content: code, language } => code_block_lines(code, language, width, palette, mut lines)
+        }
+        if i + 1 < segments.len() { lines.push(blank_line()) }
     }
 }

@@ -144,6 +144,23 @@ test "codex starts the thread, then the turn, and answers a command request" {
     assert no.sent[2] == "{\"id\":0,\"result\":{\"decision\":\"decline\"}}\n"
 }
 
+fn warned(answer: str) -> bool {
+    let ran = codex_turn([answer.clone()], true)
+    let found = ran.events[ran.events.len() - 1] == ProviderEvent.Completed && ran.sent[0].contains("\"method\":\"windowsSandbox/readiness\"")
+    let warnings: u64 = 0
+    for event in ran.events { if event is .Activity { summary, .. } { if summary == CODEX_SANDBOX_WARNING { warnings += 1 } } }
+    assert found
+    warnings == 1
+}
+
+test "codex warns when its windows sandbox is not set up, and goes on" {
+    assert warned(r#"{"id":4,"result":{"status":"updateRequired"}}"#)
+    assert !warned(r#"{"id":4,"result":{"status":"ready"}}"#)
+    assert !warned(r#"{"id":4,"result":{"status":"notConfigured"}}"#)
+    // A Codex that does not know the request still runs the turn.
+    assert !warned(r#"{"id":4,"error":{"code":-32600,"message":"unknown method"}}"#)
+}
+
 test "codex file changes list the announced files" {
     let started = r#"{"method":"item/started","params":{"threadId":"th-1","item":{"type":"fileChange","id":"f1","changes":[{"path":"a.txt","kind":{"type":"add"},"diff":""},{"path":"b.txt","kind":{"type":"update","move_path":"c.txt"},"diff":""}]}}}"#
     let request = r#"{"id":7,"method":"item/fileChange/requestApproval","params":{"threadId":"th-1","itemId":"f1"}}"#

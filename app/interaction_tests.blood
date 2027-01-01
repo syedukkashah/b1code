@@ -222,3 +222,55 @@ test "markdown loses its markers and no text" {
     assert wrapped_rows == ["one two", "three", "four five"]
     assert wrapped[1].spans[0].bold
 }
+
+fn markdown_rows(text: str, width: u64) -> Vec<str> {
+    let palette = present.Palette.default_dark()
+    let lines: Vec<Line> = []
+    markdown_lines(text, palette.text, width, palette, mut lines)
+    lines.map { l => line_text(l).trim_end() }
+}
+
+test "emphasis, links and escapes read like t1code's" {
+    assert markdown_rows("Some *slanted* _under_ ***both*** ~~gone~~ [label](https://e.com/a)", 80) == ["Some slanted under both gone label (https://e.com/a)"]
+    // Words and sums with the same characters stay whole.
+    assert markdown_rows("snake_case_name and 2 * 3 * 4", 80) == ["snake_case_name and 2 * 3 * 4"]
+    assert markdown_rows("open **bold and `code", 80) == ["open **bold and `code"]
+    let palette = present.Palette.default_dark()
+    let spans = inline_spans("*a* **b**", palette.text, palette)
+    assert spans[0].attrs == ui.tokens.ATTR_ITALIC && !spans[0].bold
+    assert spans[2].bold && spans[2].attrs != ui.tokens.ATTR_ITALIC
+}
+
+test "lists keep their markers; quotes and rules are drawn" {
+    assert markdown_rows("- one\n  - two\n* star\n1. first\n- [x] ready", 40) == ["- one", "  - two", "* star", "1. first", "- [x] ready"]
+    assert markdown_rows("> quoted words", 40) == ["│ quoted words"]
+    assert markdown_rows("a\n\n---\n\nb", 5) == ["a", "", "─────", "", "b"]
+}
+
+test "tables fill the width and never lose a cell" {
+    let text = "| Name | Count |\n|:--|--:|\n| alpha | 1 |\n| b\\|c |"
+    assert markdown_rows(text, 21) == [
+        "┌─────────┬─────────┐",
+        "│Name     │Count    │",
+        "├─────────┼─────────┤",
+        "│alpha    │1        │",
+        "├─────────┼─────────┤",
+        "│b|c      │         │",
+        "└─────────┴─────────┘",
+    ]
+    // Too narrow for a grid: the source shows instead.
+    assert markdown_rows(text, 4).len() > 4
+    assert fit_columns([10, 2], 8) == [6, 2]
+    assert fit_columns([1, 1, 1], 8) == [3, 3, 2]
+}
+
+test "a code block has a button that copies its code" {
+    let palette = present.Palette.default_dark()
+    let lines: Vec<Line> = []
+    markdown_lines("x\n```ts\nconst a = 1;\n```\ny", palette.text, 40, palette, mut lines)
+    let found = ""
+    for line in lines {
+        for s in line.spans { if s.hit is .CopyCode(code) { found = code.clone() } }
+    }
+    assert found == "const a = 1;"
+}
