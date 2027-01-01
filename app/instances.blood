@@ -126,12 +126,12 @@ fn AppState.pin_old_sessions(mut app: AppState) {
     }
 }
 
-/// After the user selected another thread. One without messages takes the draft as it is.
+/// After the user selected another thread: its modes, and its model unless it has no messages yet.
 fn AppState.follow_selected(mut app: AppState) {
     let .Some(found) = app.active_thread() else { return }
-    if found.messages.is_empty() { return }
     let thread = found.to_owned()
-    app.follow_thread(thread)
+    app.follow_modes(thread)
+    if !thread.messages.is_empty() { app.follow_thread(thread) }
 }
 
 /// An instance's catalog entry, with the account's own models where they are known.

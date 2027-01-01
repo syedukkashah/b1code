@@ -136,9 +136,16 @@ fn AppState.open_directory(mut app: AppState, cwd: str) needs { std.sys.Clock } 
 /// Point the draft at how the thread last ran. Another provider instance could not resume its session, and the
 /// default runtime would give full access to a thread that asked for approval.
 fn AppState.continue_draft(mut app: AppState, thread: orchestration.Thread) {
-    app.draft_runtime = if thread.session is .Some(session) { session.runtime_mode } else { thread.runtime_mode }
-    app.draft_interaction = thread.interaction_mode
+    app.follow_modes(thread)
     app.follow_thread(thread)
+}
+
+/// Take over the thread's modes. Its last turn and its own setting can differ, when the mode was changed
+/// during the turn or by an older version: then the one that asks for approval counts.
+fn AppState.follow_modes(mut app: AppState, thread: orchestration.Thread) {
+    let last = if thread.session is .Some(session) { session.runtime_mode } else { thread.runtime_mode }
+    app.draft_runtime = if last == .ApprovalRequired { last } else { thread.runtime_mode }
+    app.draft_interaction = thread.interaction_mode
 }
 
 /// Whether two absolute paths name the same directory. Windows ignores case.

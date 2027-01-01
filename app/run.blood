@@ -61,6 +61,7 @@ pub fn run_interactive() -> u8 needs {
     app.attach_settings(settings)
     app.attach_servers(input.resolve_tui_paths_from_process().home_dir, unique_id())
     app.attach_unread(input.resolve_tui_paths_from_process().home_dir)
+    app.attach_drafts(input.resolve_tui_paths_from_process().home_dir)
     app.attach_keybindings(input.resolve_tui_paths_from_process().home_dir)
     app.attach_preferences(input.resolve_tui_paths_from_process().home_dir)
     // Capturing the mouse takes text selection from the terminal, which then needs Shift held (Option
@@ -161,6 +162,7 @@ pub fn run_interactive() -> u8 needs {
                     app.save()
                     app.send_turn_requests(turns, desk)
                 }
+                app.save_drafts(false)
                 draw(mut app, mut v)
             },
             { mut app, move event =>
@@ -182,6 +184,7 @@ pub fn run_interactive() -> u8 needs {
                 app.save_diff_prefs()
                 app.send_remote_requests(remote_jobs)
                 app.save_unread()
+                app.save_drafts(app.should_quit)
                 app.send_copies(copy_jobs)
                 action
             },

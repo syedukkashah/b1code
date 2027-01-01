@@ -1,0 +1,102 @@
+namespace app
+
+test "drafts, their images and efforts survive a restart" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.join("data")?
+        let picture = temp.join("a.png")?
+        std.sys.Fs.write(picture, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0])?
+        let app = launch(dir, "/work/demo")
+        app.attach_drafts(dir)
+        let one = app.selected_thread.clone() ?? ""
+        let two = app.create_thread(app.selected_project.clone() ?? "") ?? ""
+        app.selected_thread = .Some(one.clone())
+        app.sync_thread()
+        app.composer = "for \"one\"\nünï"
+        let .Some(image) = draft_image(picture) else { assert false; return }
+        assert image.media_type == "image/png"
+        app.images.list = [image.clone()]
+        app.set_effort("low")
+        app.selected_thread = .Some(two.clone())
+        app.sync_thread()
+        app.composer = "for two"
+        app.save()
+        app.save_drafts(true)
+
+        let again = launch(dir, "/work/demo")
+        again.attach_drafts(dir)
+        again.selected_thread = .Some(one.clone())
+        again.sync_thread()
+        assert again.composer == "for \"one\"\nünï"
+        assert again.images.list == [image]
+        assert again.work.effort == Option.Some("low")
+        again.selected_thread = .Some(two.clone())
+        again.sync_thread()
+        assert again.composer == "for two"
+
+        // What is no longer unsent goes, and the draft of a thread only another b1code knows stays.
+        let path = std.path.join(dir, DRAFTS_FILE)
+        let other = SavedDraft { thread_id: "elsewhere", text: "x", images: [], effort: "" }
+        write_drafts(path, [], [other])?
+        again.composer = ""
+        again.save_drafts(true)
+        let left = read_drafts(path).map { d => d.thread_id.clone() }
+        assert left.contains(one) && left.contains("elsewhere") && !left.contains(two)
+
+        std.sys.Fs.write(path, b"{broken")?
+        assert read_drafts(path).is_empty()
+    }
+}
+
+test "a prompt that waits for a turn is saved, the answer to a question is not" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, first, second, _, b) = two_turns()
+        send_in(mut app, second, "later")
+        assert app.unsent(second).text == "later"
+        assert app.unsent(first).text.is_empty()
+        app.composer = "my draft"
+        assert app.unsent(second).text == "later\n\nmy draft"
+        app.ask_questions(second, b, "q", [provider.Question { id: "1", header: "H", text: "Which?", options: [] }])
+        app.open_questions()
+        app.composer = "an answer"
+        assert app.unsent(second).text == "later\n\nmy draft"
+        // Nor does the answer become a draft when another thread is shown.
+        app.selected_thread = .Some(first.clone())
+        app.sync_thread()
+        assert app.unsent(second).text == "later\n\nmy draft"
+    }
+}
+
+test "every thread gets its own access and mode back when it is selected" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        let project = app.selected_project.clone() ?? ""
+        let careful = app.create_thread(project) ?? ""
+        let free = app.create_thread(project) ?? ""
+        app.select_thread(careful)
+        app.set_runtime(.ApprovalRequired)
+        app.set_interaction(.Plan)
+        app.select_thread(free)
+        assert app.draft_runtime == .FullAccess && app.draft_interaction == .Default
+        app.select_thread(careful)
+        assert app.draft_runtime == .ApprovalRequired && app.draft_interaction == .Plan
+        send_in(mut app, careful, "go")
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        assert turn.request.runtime_mode == .ApprovalRequired && turn.request.interaction_mode == .Plan
+    }
+}
+
+test "access changed during a turn leaves the turn alone and never comes back looser" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, first, second, _, _) = two_turns()
+        app.select_thread(second)
+        app.set_runtime(.ApprovalRequired)
+        let .Some(thread) = app.active_thread() else { assert false; return }
+        assert app.shown_runtime(thread) == .FullAccess
+        app.select_thread(first)
+        assert app.draft_runtime == .FullAccess
+        app.select_thread(second)
+        assert app.draft_runtime == .ApprovalRequired
+    }
+}

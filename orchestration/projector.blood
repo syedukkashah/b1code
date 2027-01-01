@@ -81,7 +81,10 @@ pub fn project(mut model: ReadModel, event: Event) {
         .ThreadRuntimeModeSet { thread_id, runtime_mode } => {
             with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
                 thread.runtime_mode = runtime_mode
-                edit(mut thread.session) { (mut session: Session) -> () => session.runtime_mode = runtime_mode }
+                // The session of a running turn keeps the mode the turn was started with.
+                if !thread.is_running() {
+                    edit(mut thread.session) { (mut session: Session) -> () => session.runtime_mode = runtime_mode }
+                }
             }
         }
         .ThreadInteractionModeSet { thread_id, interaction_mode } => {

@@ -419,9 +419,13 @@ pub fn AppState.shown_runtime(app: AppState, thread: orchestration.Thread) -> pr
     if thread.is_running() && thread.session is .Some(session) { session.runtime_mode } else { app.draft_runtime }
 }
 
-/// Set the runtime mode of the next turns; a running turn keeps its own.
-fn AppState.set_runtime(mut app: AppState, mode: provider.RuntimeMode) {
+/// Set the runtime mode of the next turns, and the thread's; a running turn keeps its own. A server
+/// learns it with the next prompt, since it applies the mode to a running session too.
+fn AppState.set_runtime(mut app: AppState, mode: provider.RuntimeMode) needs { std.sys.Clock } {
     app.draft_runtime = mode
+    if !app.remote.is_on() && app.selected_thread.clone() is .Some(thread_id) {
+        app.dispatch(.ThreadRuntimeModeSet { thread_id, runtime_mode: mode })
+    }
     app.status = .Some("Runtime: ${mode.label()}")
 }
 

@@ -51,6 +51,8 @@ cd C:\path\to\your\project
 - **Threads and projects.** Rename, archive, delete or mark unread from the right-click menu (`M` or
   `Del` in the sidebar). Select several threads with Ctrl+click, Shift+click, Shift+Up/Down or Space.
   Add a folder with `/project add <path>`, or clone one with `/clone <url|owner/repo> [folder]`.
+- **Turns.** Several threads can run at once. Stop one with the stop button, Esc or `/stop`. A prompt
+  sent during a turn waits for it. Drafts survive a restart.
 - **Composer.** `@` completes files and folders of the project. Alt+V attaches a clipboard image, and so
   does pasting an image file's path. Codex and Claude accept images (8 per message, 10 MB each).
 - **Mouse.** Click, scroll and right-click. To select text, most terminals need Shift held;
@@ -113,7 +115,6 @@ cd C:\path\to\your\project
   `/publish`, `/implement-plan`, `/approve` and `/answer`, which are sent to the agent as
   ordinary prompts, and so is a misspelled `/runtime` value. `/plan` changes the label only and is not
   passed to the CLI.
-- **One turn runs at a time.** In local mode only quitting stops it; `/stop` works on a server.
 - **Some symbols and emoji are lost on input** in terminals that send text as plain UTF-8
   (Alacritty-based ones, for example): typed or pasted `✓`, `€`, `→` and emoji vanish. Blood's
   `terminal` library drops them.

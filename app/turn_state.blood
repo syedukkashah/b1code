@@ -25,6 +25,8 @@ pub struct ThreadWork {
     /// Requests of turns whose thread is not on screen, oldest first.
     approvals: Vec<Approval> = [],
     drafts: Vec<ThreadDraft> = [],
+    /// Where drafts are kept over a restart (drafts_file.blood); `.None` in tests and the demo.
+    draft_store: Option<DraftStore> = .None,
     /// The thread the composer's draft belongs to.
     shown: Option<str> = .None,
     /// The effort chosen in the composer, and what was chosen in each thread (effort_menu.blood).

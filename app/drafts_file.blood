@@ -1,0 +1,124 @@
+// The unsent draft and the chosen effort of every local thread, kept over a restart in `drafts.json` in
+// the data directory. Ported from t1code `prefs.ts` (composerDraftsByThreadId). Images are kept by path:
+// their copies are already in the images directory.
+namespace app
+
+const DRAFTS_FILE: str = "drafts.json"
+/// Typing changes the draft with every key, so it is written at most this often.
+const DRAFTS_SAVE_MS: u64 = 1000
+
+@derive(Eq, std.Json)
+struct SavedDraft { thread_id: str, text: str, images: Vec<str>, effort: str }
+
+@derive(std.Json)
+struct DraftsFile { threads: Vec<SavedDraft> }
+
+struct DraftStore { path: str, saved: Vec<SavedDraft>, tried_ms: u64 }
+
+/// A missing or damaged file means no drafts.
+fn read_drafts(path: str) -> Vec<SavedDraft> needs { std.sys.Fs } {
+    try {
+        let file: DraftsFile = std.json.decode(settings_text(path)?)?
+        file.threads
+    } catch { _ => [] }
+}
+
+fn draft_image(path: str) -> Option<Attachment> needs { std.sys.Fs } {
+    let .Some(bytes) = read_image_file(path) catch { _ => .None } else { return .None }
+    let .Some((kind, _)) = media_type(bytes) else { return .None }
+    .Some(Attachment { path: path.clone(), media_type: kind, bytes: bytes.len(), data: std.enc.base64_str(bytes, .Standard) })
+}
+
+/// Take over the saved drafts. Without a saved conversation (the demo) there are no threads to match.
+fn AppState.attach_drafts(mut app: AppState, data_dir: str) needs { std.sys.Fs } {
+    if app.store.is_none() { return }
+    let path = std.path.join(data_dir, DRAFTS_FILE)
+    let saved: Vec<SavedDraft> = []
+    for draft in read_drafts(path) {
+        // Those of threads another running b1code made stay in the file.
+        if app.engine.model().thread(draft.thread_id).is_none() { continue }
+        let images: Vec<Attachment> = []
+        for p in draft.images { if draft_image(p) is .Some(image) { images.push(image) } }
+        if images.len() < draft.images.len() { app.status = .Some("An image of a saved draft is gone") }
+        if !draft.text.is_empty() || !images.is_empty() {
+            app.work.drafts.push(ThreadDraft { thread_id: draft.thread_id.clone(), text: draft.text.clone(), images })
+        }
+        if !draft.effort.is_empty() {
+            app.work.efforts.push(ThreadEffort { thread_id: draft.thread_id.clone(), effort: draft.effort.clone() })
+        }
+        saved.push(draft.clone())
+    }
+    app.work.draft_store = .Some(DraftStore { path, saved, tried_ms: 0 })
+}
+
+/// What is unsent in a thread: prompts that wait for its turn, its draft, and the composer if it shows it.
+fn AppState.unsent(app: AppState, thread_id: str) -> SavedDraft {
+    let parts: Vec<str> = []
+    let images: Vec<str> = []
+    for q in app.work.queued {
+        if q.thread_id != thread_id { continue }
+        if !q.text.is_empty() { parts.push(q.text.clone()) }
+        for image in q.images { images.push(image.path.clone()) }
+    }
+    // While questions are open the composer holds their answer, and they hold the draft's text.
+    let asked = false
+    for q in app.work.questions {
+        if q.thread_id != thread_id || !q.opened || q.is_remote() { continue }
+        asked = true
+        if !q.saved.is_empty() { parts.push(q.saved.clone()) }
+    }
+    for d in app.work.drafts {
+        if d.thread_id != thread_id { continue }
+        if !asked && !d.text.is_empty() { parts.push(d.text.clone()) }
+        for image in d.images { images.push(image.path.clone()) }
+    }
+    let shown = if app.work.shown is .Some(id) { id == thread_id } else { false }
+    if shown {
+        if !asked && !app.composer.is_empty() { parts.push(app.composer.clone()) }
+        for image in app.images.list { images.push(image.path.clone()) }
+    }
+    let effort = ""
+    for e in app.work.efforts { if e.thread_id == thread_id { effort = e.effort.clone() } }
+    SavedDraft { thread_id: thread_id.clone(), text: std.text.join(parts, "\n\n"), images, effort }
+}
+
+/// Write the drafts that changed into the file as it is now, so that those of another running b1code
+/// stay. `now` also writes what was typed a moment ago. A failed write is tried again.
+fn AppState.save_drafts(mut app: AppState, now: bool) needs { std.sys.Clock, std.sys.Fs } {
+    // The composer then belongs to a thread of the server.
+    if app.remote.is_on() { return }
+    let .Some(store) = std.mem.take(mut app.work.draft_store) else { return }
+    let next = store
+    let at = now_ms()
+    if now || at < next.tried_ms || at - next.tried_ms >= DRAFTS_SAVE_MS {
+        let current: Vec<SavedDraft> = []
+        for thread in app.engine.model().threads {
+            let draft = app.unsent(thread.id)
+            if !draft.text.is_empty() || !draft.images.is_empty() || !draft.effort.is_empty() { current.push(draft) }
+        }
+        if current != next.saved {
+            next.tried_ms = at
+            try {
+                write_drafts(next.path, next.saved, current)?
+                next.saved = current
+            } catch {
+                e => { app.status = .Some("⚠ Drafts could not be saved ($e)") }
+            }
+        }
+    }
+    app.work.draft_store = .Some(next)
+}
+
+fn write_drafts(path: str, old: Vec<SavedDraft>, current: Vec<SavedDraft>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { _ => "." })?
+    let lock = std.sys.Fs.lock_path_within(path, std.time.Duration { ns: SAVE_WAIT_NS })?
+    defer std.sys.Fs.Lock.release(move lock)
+    let drafts = read_drafts(path)
+    for d in old { if !current.contains(d) { drafts.retain { x => x.thread_id != d.thread_id } } }
+    for d in current {
+        if old.contains(d) { continue }
+        drafts.retain { x => x.thread_id != d.thread_id }
+        drafts.push(d.clone())
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode(DraftsFile { threads: drafts })}\n"))?
+}
