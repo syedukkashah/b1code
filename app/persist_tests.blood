@@ -210,3 +210,43 @@ test "an append that could not get the lock is saved by the next one" {
         assert thread.messages[0].text == "wait for it"
     }
 }
+
+test "reply text is saved once by the next frame, and a failed frame save waits for an event" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let app = launch(temp.path(), "/work/demo")
+        app.prefs.enableAssistantStreaming = true
+        send(mut app, "go")
+        let before = log_text(temp.path())?
+        app.apply_provider_event(.AssistantDelta("one "))
+        app.apply_provider_event(.AssistantDelta("two "))
+        assert log_text(temp.path())? == before
+        app.save_new()
+        let first = launch(temp.path(), "/work/demo")
+        let .Some(thread) = first.active_thread() else { assert false; return }
+        assert thread.messages[1].text == "one two "
+
+        let lock = std.sys.Fs.lock_path(temp.join(LOG_FILE)?)?
+        app.apply_provider_event(.AssistantDelta("three"))
+        app.save_new()
+        assert (app.status ?? "").contains("Could not save")
+        // The next frame must not wait for the lock again.
+        app.status = .None
+        app.save_new()
+        assert app.status.is_none()
+        std.sys.Fs.Lock.release(move lock)
+        stream(mut app, .Completed)
+        let second = launch(temp.path(), "/work/demo")
+        let .Some(whole) = second.active_thread() else { assert false; return }
+        assert whole.messages[1].text == "one two three"
+    }
+}
+
+test "only text of a reply may wait for the frame" {
+    assert is_reply_text(.AssistantDelta("x"))
+    assert is_reply_text(.OfTurn { turn_id: "t", event: std.Box.new(backend.ProviderEvent.AssistantDelta("x")) })
+    assert !is_reply_text(.Completed)
+    assert !is_reply_text(.OfTurn { turn_id: "t", event: std.Box.new(backend.ProviderEvent.Completed) })
+    assert !is_reply_text(.SessionReady { session_id: .None })
+}

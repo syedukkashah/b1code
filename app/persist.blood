@@ -11,8 +11,8 @@ const LOG_FILE: str = "events.jsonl"
 const LOAD_WAIT_NS: i64 = 5_000_000_000
 const SAVE_WAIT_NS: i64 = 250_000_000
 
-/// Where the log is saved and how many of the engine's events are in it.
-struct EventStore { log_path: str, saved: u64 }
+/// Where the log is saved, how many of the engine's events are in it, and how many `save` has tried.
+struct EventStore { log_path: str, saved: u64, tried: u64 = 0 }
 
 /// What a log file held.
 struct LoadedLog {
@@ -81,6 +81,7 @@ fn AppState.save(mut app: AppState) needs { std.sys.Clock, std.sys.Fs } {
     let .Some(store) = std.mem.take(mut app.store) else { return }
     let next = store
     let events = app.engine.events()
+    next.tried = events.len()
     if events.len() > next.saved {
         let failure: Option<str> = .None
         try {
@@ -92,6 +93,22 @@ fn AppState.save(mut app: AppState) needs { std.sys.Clock, std.sys.Fs } {
         if failure.is_some() { app.status = failure }
     }
     app.store = .Some(next)
+}
+
+/// `save` for every frame: only when there are events it has not tried. A failing save can block for
+/// SAVE_WAIT_NS, so frames do not repeat it; the next event or key press does.
+fn AppState.save_new(mut app: AppState) needs { std.sys.Clock, std.sys.Fs } {
+    if app.store is .Some(store) && app.engine.events().len() > store.tried { app.save() }
+}
+
+/// Whether an event only adds text to a reply. The event loop saves that once per frame, before the
+/// frame shows it, and saves after every other event at once.
+fn is_reply_text(event: backend.ProviderEvent) -> bool {
+    match event {
+        .AssistantDelta(_) => true
+        .OfTurn { event: inner, .. } => inner.view() is .AssistantDelta(_)
+        _ => false
+    }
 }
 
 /// Select the project at `cwd`, adding it if it is new, and its most recently used thread.

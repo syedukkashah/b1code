@@ -189,12 +189,13 @@ pub fn run_interactive() -> u8 needs {
                     app.send_turn_requests(turns, desk)
                 }
                 app.save_drafts(false)
+                app.save_new()
                 draw(mut app, mut v)
             },
             { mut app, move event =>
                 if is_terminal_news(event) { return .Redraw }
                 app.apply_provider_event(event)
-                app.save()
+                if !is_reply_text(event) { app.save() }
                 app.send_turn_requests(turns, desk)
                 .Redraw
             },
@@ -215,6 +216,8 @@ pub fn run_interactive() -> u8 needs {
                 action
             },
         )
+        // A lost terminal can end the loop before the frame that saves new reply text.
+        app.save()
         // A worker waiting for an answer gets a no.
         desk_close(desk)
         std.sync.Channel.close(changed)
