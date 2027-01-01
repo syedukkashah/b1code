@@ -1,0 +1,116 @@
+// The server's half of a WebSocket connection, without any I/O: the upgrade request with its token,
+// and putting messages together from frames. After t1code `apps/server/src/wsServer.ts`.
+namespace server
+
+/// A request's line and headers may take this much.
+const MAX_HEAD_BYTES: u64 = 16_384
+/// A message with ten images of 10 MiB, in base64.
+const MAX_MESSAGE_BYTES: u64 = 160_000_000
+
+enum Handshake {
+    /// The head is not complete yet.
+    Waiting,
+    /// Answer `reply` and keep the connection; the head was `used` bytes.
+    Open { reply: str, used: u64 },
+    /// A plain GET for an image: its id.
+    Attachment { id: str },
+    /// Answer `reply` and close.
+    Refuse { reply: str },
+}
+
+fn http_reply(status: str, body: str) -> str {
+    "HTTP/1.1 $status\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// Compare without telling by the time taken how much of the token was right.
+fn same_token(given: str, token: str) -> bool {
+    if given.len() != token.len() { return false }
+    let difference: u8 = 0
+    for i in 0..token.len() { difference = difference | (given.byte(i) ^ token.byte(i)) }
+    difference == 0
+}
+
+/// Read the request at the start of `rx`. `token` must not be empty.
+fn read_handshake(rx: [u8], token: str) -> Handshake {
+    let .Some(end) = head_end(rx) else {
+        return if rx.len() > MAX_HEAD_BYTES { .Refuse { reply: http_reply("431 Request Header Fields Too Large", "") } } else { .Waiting }
+    }
+    if end > MAX_HEAD_BYTES { return .Refuse { reply: http_reply("431 Request Header Fields Too Large", "") } }
+    let head = std.bytes.to_str(rx[0..end]) ?? return .Refuse { reply: http_reply("400 Bad Request", "Invalid request") }
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[0] != "GET" || words[2] != "HTTP/1.1" { return .Refuse { reply: http_reply("400 Bad Request", "Invalid request") } }
+    let target = words[1].split("?")
+    let upgrade = ""
+    let key = ""
+    for i in 1..lines.len() {
+        let colon = lines[i].find(":") ?? continue
+        let name = lines[i][0..colon].lower()
+        let value = lines[i][colon + 1..].trim()
+        if name == "upgrade" { upgrade = value.lower() }
+        if name == "sec-websocket-key" { key = value.clone() }
+    }
+    if upgrade != "websocket" {
+        let path = target[0]
+        if path.starts_with("/attachments/") { return .Attachment { id: path["/attachments/".len()..].clone() } }
+        return .Refuse { reply: http_reply("503 Service Unavailable", "No static directory configured and no dev URL set.") }
+    }
+    let given = ""
+    if target.len() > 1 {
+        for pair in target[1].split("&") { if pair.starts_with("token=") { given = pair["token=".len()..].clone() } }
+    }
+    if token.is_empty() || !same_token(given, token) { return .Refuse { reply: http_reply("401 Unauthorized", "Unauthorized WebSocket connection") } }
+    let accept = http.websocket_accept_key(key)
+    if accept.is_empty() { return .Refuse { reply: http_reply("400 Bad Request", "Invalid WebSocket key") } }
+    .Open { reply: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n", used: end + 4 }
+}
+
+/// Where the empty line after the headers starts.
+fn head_end(rx: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= rx.len() && i <= MAX_HEAD_BYTES {
+        if rx[i] == 13 && rx[i + 1] == 10 && rx[i + 2] == 13 && rx[i + 3] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// What came in. `parts` holds the start of a message sent in several frames.
+struct Incoming { parts: Vec<u8> = [], in_message: bool = false }
+
+enum FrameResult {
+    Waiting,
+    Message { text: str, used: u64 },
+    /// Nothing to pass on; `reply` is a frame to send back, or empty.
+    Control { reply: std.bytes.Bytes, used: u64 },
+    Close,
+}
+
+/// Read one frame at the start of `rx`.
+fn Incoming.read(mut i: Incoming, rx: [u8]) -> FrameResult {
+    match http.ws_decode_frame(rx, MAX_MESSAGE_BYTES) {
+        .Incomplete => .Waiting
+        .TooLarge { .. } | .Malformed => .Close
+        .Frame { frame, consumed } => {
+            // Clients must mask what they send.
+            if !frame.masked { return .Close }
+            if frame.opcode == http.WS_OPCODE_PING {
+                return .Control { reply: http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload, .None), used: consumed }
+            }
+            if frame.opcode == http.WS_OPCODE_PONG { return .Control { reply: std.bytes.Bytes.new(), used: consumed } }
+            // Every request is JSON text.
+            let starts = frame.opcode == http.WS_OPCODE_TEXT
+            if !starts && frame.opcode != http.WS_OPCODE_CONTINUATION { return .Close }
+            if starts == i.in_message || i.parts.len() + frame.payload.len() > MAX_MESSAGE_BYTES { return .Close }
+            if starts && frame.fin { return .Message { text: std.bytes.to_str(frame.payload) ?? return .Close, used: consumed } }
+            i.parts.push_bytes(frame.payload)
+            i.in_message = !frame.fin
+            if !frame.fin { return .Control { reply: std.bytes.Bytes.new(), used: consumed } }
+            let text = std.bytes.to_str(i.parts) ?? return .Close
+            i.parts = []
+            .Message { text, used: consumed }
+        }
+    }
+}
+
+fn text_frame(text: str) -> std.bytes.Bytes { http.ws_encode_frame(true, http.WS_OPCODE_TEXT, text, .None) }

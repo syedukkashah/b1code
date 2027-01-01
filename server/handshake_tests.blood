@@ -1,0 +1,37 @@
+namespace server
+
+fn upgrade(target: str) -> str {
+    "GET $target HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+}
+
+test "only the right token opens a connection" {
+    let .Open { reply, used } = read_handshake(upgrade("/?token=secret"), "secret") else { assert false; return }
+    assert used == upgrade("/?token=secret").len()
+    assert reply.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    for target in ["/", "/?token=", "/?token=secreT", "/?token=secrets", "/?other=secret"] {
+        let .Refuse { reply } = read_handshake(upgrade(target), "secret") else { assert false; return }
+        assert reply.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+    }
+    // A server without a token accepts nobody.
+    assert read_handshake(upgrade("/?token="), "") is .Refuse { .. }
+}
+
+test "a partial request waits and a long one is refused" {
+    assert read_handshake("GET / HT", "t") is .Waiting
+    assert read_handshake("x".repeat(20_000), "t") is .Refuse { .. }
+    assert read_handshake("GET /attachments/abc HTTP/1.1\r\nHost: x\r\n\r\n", "t") is .Attachment { .. }
+}
+
+fn masked(fin: bool, opcode: u8, text: str) -> std.bytes.Bytes { http.ws_encode_frame(fin, opcode, text, .Some([1, 2, 3, 4])) }
+
+test "messages come from one frame or several" {
+    let incoming = Incoming {}
+    let .Message { text, used } = incoming.read(masked(true, http.WS_OPCODE_TEXT, "héllo").view_of()) else { assert false; return }
+    assert text == "héllo" && used == 12
+    assert incoming.read(masked(false, http.WS_OPCODE_TEXT, "ab").view_of()) is .Control { .. }
+    assert incoming.read(masked(true, http.WS_OPCODE_PING, "p").view_of()) is .Control { .. }
+    let .Message { text, .. } = incoming.read(masked(true, http.WS_OPCODE_CONTINUATION, "cd").view_of()) else { assert false; return }
+    assert text == "abcd"
+    assert incoming.read(masked(true, http.WS_OPCODE_CONTINUATION, "cd").view_of()) is .Close
+    assert incoming.read(text_frame("not masked").view_of()) is .Close
+}
