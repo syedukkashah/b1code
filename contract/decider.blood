@@ -1,0 +1,235 @@
+// What a command does: checks it against the read model and answers the events to store.
+// Ported from t1code `apps/server/src/orchestration/{decider,commandInvariants}.ts`.
+namespace contract
+
+/// Why a command was refused.
+@derive(Eq)
+pub struct InvariantError { pub command_type: str, pub detail: str }
+
+impl std.Show for InvariantError {
+    fn show(x: InvariantError, mut s: str) { s.push("Orchestration command invariant failed (${x.command_type}): ${x.detail}") }
+}
+
+/// What `decide` cannot know: the time, and an id for each event (a command makes two at most).
+pub struct DecideInput { pub now: str, pub first_id: str, pub second_id: str }
+
+fn refuse(action: Action, move detail: str) -> InvariantError { InvariantError { command_type: action.kind(), detail } }
+
+fn require_project(model: ReadModel, action: Action, id: str) fails { InvariantError } {
+    if model.project_index(id).is_none() {
+        fail refuse(action, "Project '$id' does not exist for command '${action.kind()}'.")
+    }
+}
+
+fn require_thread(model: ReadModel, action: Action, id: str) -> u64 fails { InvariantError } {
+    if model.thread_index(id) is .Some(index) { return index }
+    fail refuse(action, "Thread '$id' does not exist for command '${action.kind()}'.")
+}
+
+fn require_active(model: ReadModel, action: Action, id: str) fails { InvariantError } {
+    let index = require_thread(model, action, id)?
+    if model.threads[index].archived_at.is_some() {
+        fail refuse(action, "Thread '$id' is already archived for command '${action.kind()}'.")
+    }
+}
+
+/// The request an activity is about, from its payload.
+pub fn activity_request_id(payload: str) -> Option<str> {
+    let fields: ActivityRequest = std.json.decode(payload) catch { _ => return .None }
+    fields.request_id.clone()
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct ActivityRequest { request_id: Option<str> = .None }
+
+/// The plan a turn implements must exist, on a thread of the same project.
+fn require_plan(model: ReadModel, action: Action, thread: u64, plan: PlanReference) fails { InvariantError } {
+    let source = require_thread(model, action, plan.thread_id)?
+    if !model.threads[source].proposed_plans.any({ p => p.id == plan.plan_id }) {
+        fail refuse(action, "Proposed plan '${plan.plan_id}' does not exist on thread '${plan.thread_id}'.")
+    }
+    if model.threads[source].project_id != model.threads[thread].project_id {
+        fail refuse(action, "Proposed plan '${plan.plan_id}' belongs to thread '${plan.thread_id}' in a different project.")
+    }
+}
+
+/// The events `command` leads to, without a sequence yet.
+pub fn decide(command: Command, model: ReadModel, input: DecideInput) -> Vec<Event> fails { InvariantError } {
+    let action = command.action
+    let now = input.now
+    let at = now.clone()
+    let metadata = EventMetadata {}
+    let payload: EventPayload = match action {
+        .ProjectCreate { project_id, title, workspace_root, default_model, created_at } => {
+            if model.project_index(project_id).is_some() {
+                fail refuse(action, "Project '$project_id' already exists and cannot be created twice.")
+            }
+            at = created_at.clone()
+            .ProjectCreated(ProjectCreated {
+                project_id: project_id.clone(), title: title.clone(), workspace_root: workspace_root.clone(),
+                default_model: default_model.clone(), scripts: [], created_at: at.clone(), updated_at: at.clone(),
+            })
+        }
+        .ProjectMetaUpdate { project_id, title, workspace_root, default_model, scripts } => {
+            require_project(model, action, project_id)?
+            .ProjectMetaUpdated(ProjectMetaUpdated {
+                project_id: project_id.clone(), title: title.clone(), workspace_root: workspace_root.clone(),
+                default_model: if default_model is .Some(slug) { std.json.encode(slug) } else { "" },
+                scripts: scripts.clone(), updated_at: now.clone(),
+            })
+        }
+        .ProjectDelete { project_id } => {
+            require_project(model, action, project_id)?
+            .ProjectDeleted(ProjectDeleted { project_id: project_id.clone(), deleted_at: now.clone() })
+        }
+        .ThreadCreate { thread_id, project_id, title, model: slug, runtime_mode, interaction_mode, branch, worktree_path, created_at } => {
+            require_project(model, action, project_id)?
+            if model.thread_index(thread_id).is_some() {
+                fail refuse(action, "Thread '$thread_id' already exists and cannot be created twice.")
+            }
+            at = created_at.clone()
+            .ThreadCreated(ThreadCreated {
+                thread_id: thread_id.clone(), project_id: project_id.clone(), title: title.clone(), model: slug.clone(),
+                runtime_mode, interaction_mode, branch: branch.clone(), worktree_path: worktree_path.clone(),
+                created_at: at.clone(), updated_at: at.clone(),
+            })
+        }
+        .ThreadDelete { thread_id } => {
+            require_active(model, action, thread_id)?
+            .ThreadDeleted(ThreadDeleted { thread_id: thread_id.clone(), deleted_at: now.clone() })
+        }
+        .ThreadArchive { thread_id } => {
+            require_active(model, action, thread_id)?
+            .ThreadArchived(ThreadArchived { thread_id: thread_id.clone(), archived_at: now.clone(), updated_at: now.clone() })
+        }
+        .ThreadUnarchive { thread_id } => {
+            let index = require_thread(model, action, thread_id)?
+            if model.threads[index].archived_at.is_none() {
+                fail refuse(action, "Thread '$thread_id' is not archived for command '${action.kind()}'.")
+            }
+            .ThreadUnarchived(ThreadUnarchived { thread_id: thread_id.clone(), updated_at: now.clone() })
+        }
+        .ThreadMetaUpdate { thread_id, title, model: slug, branch, worktree_path } => {
+            let _ = require_thread(model, action, thread_id)?
+            .ThreadMetaUpdated(ThreadMetaUpdated {
+                thread_id: thread_id.clone(), title: title.clone(), model: slug.clone(), branch: branch.clone(),
+                worktree_path: worktree_path.clone(), updated_at: now.clone(),
+            })
+        }
+        .ThreadRuntimeModeSet { thread_id, runtime_mode, .. } => {
+            let _ = require_thread(model, action, thread_id)?
+            .ThreadRuntimeModeSet(ThreadRuntimeModeSet { thread_id: thread_id.clone(), runtime_mode, updated_at: now.clone() })
+        }
+        .ThreadInteractionModeSet { thread_id, interaction_mode, .. } => {
+            let _ = require_thread(model, action, thread_id)?
+            .ThreadInteractionModeSet(ThreadInteractionModeSet { thread_id: thread_id.clone(), interaction_mode, updated_at: now.clone() })
+        }
+        .ThreadTurnStart { thread_id, message, provider, model_selection, model: slug, model_options, provider_options, assistant_delivery_mode, source_proposed_plan, created_at } => {
+            let index = require_thread(model, action, thread_id)?
+            if source_proposed_plan is .Some(plan) { require_plan(model, action, index, plan)? }
+            let sent = command.event(input.first_id, created_at, .ThreadMessageSent(ThreadMessageSent {
+                thread_id: thread_id.clone(), message_id: message.message_id.clone(), role: .User, text: message.text.clone(),
+                attachments: .Some(message.attachments.clone()), turn_id: .None, streaming: false,
+                created_at: created_at.clone(), updated_at: created_at.clone(),
+            }))
+            let start = command.event(input.second_id, created_at, .ThreadTurnStartRequested(ThreadTurnStartRequested {
+                thread_id: thread_id.clone(), message_id: message.message_id.clone(), provider: provider.clone(),
+                model_selection: model_selection.clone(), model: slug.clone(), model_options: model_options.clone(),
+                provider_options: provider_options.clone(),
+                assistant_delivery_mode: .Some((assistant_delivery_mode ?? "buffered").clone()),
+                runtime_mode: model.threads[index].runtime_mode, interaction_mode: model.threads[index].interaction_mode,
+                source_proposed_plan: source_proposed_plan.clone(), created_at: created_at.clone(),
+            }))
+            start.causation_event_id = .Some(input.first_id.clone())
+            return [sent, start]
+        }
+        .ThreadTurnInterrupt { thread_id, turn_id, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            .ThreadTurnInterruptRequested(ThreadTurnInterruptRequested { thread_id: thread_id.clone(), turn_id: turn_id.clone(), created_at: at.clone() })
+        }
+        .ThreadApprovalRespond { thread_id, request_id, decision, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            metadata.request_id = .Some(request_id.clone())
+            .ThreadApprovalResponseRequested(ThreadApprovalResponseRequested {
+                thread_id: thread_id.clone(), request_id: request_id.clone(), decision: decision.clone(), created_at: at.clone(),
+            })
+        }
+        .ThreadUserInputRespond { thread_id, request_id, answers, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            metadata.request_id = .Some(request_id.clone())
+            .ThreadUserInputResponseRequested(ThreadUserInputResponseRequested {
+                thread_id: thread_id.clone(), request_id: request_id.clone(), answers: answers.clone(), created_at: at.clone(),
+            })
+        }
+        .ThreadCheckpointRevert { thread_id, turn_count, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            .ThreadCheckpointRevertRequested(ThreadCheckpointRevertRequested { thread_id: thread_id.clone(), turn_count, created_at: at.clone() })
+        }
+        .ThreadSessionStop { thread_id, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            .ThreadSessionStopRequested(ThreadSessionStopRequested { thread_id: thread_id.clone(), created_at: at.clone() })
+        }
+        .ThreadSessionSet { thread_id, session, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            .ThreadSessionSet(ThreadSessionSet { thread_id: thread_id.clone(), session: session.clone() })
+        }
+        .ThreadMessageAssistantDelta { thread_id, message_id, delta, turn_id, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            .ThreadMessageSent(ThreadMessageSent {
+                thread_id: thread_id.clone(), message_id: message_id.clone(), role: .Assistant, text: delta.clone(),
+                turn_id: turn_id.clone(), streaming: true, created_at: at.clone(), updated_at: at.clone(),
+            })
+        }
+        .ThreadMessageAssistantComplete { thread_id, message_id, turn_id, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            .ThreadMessageSent(ThreadMessageSent {
+                thread_id: thread_id.clone(), message_id: message_id.clone(), role: .Assistant, text: "",
+                turn_id: turn_id.clone(), streaming: false, created_at: at.clone(), updated_at: at.clone(),
+            })
+        }
+        .ThreadProposedPlanUpsert { thread_id, proposed_plan, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            .ThreadProposedPlanUpserted(ThreadProposedPlanUpserted { thread_id: thread_id.clone(), proposed_plan: proposed_plan.clone() })
+        }
+        .ThreadTurnDiffComplete { thread_id, turn_id, completed_at, checkpoint_ref, status, files, assistant_message_id, checkpoint_turn_count, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            .ThreadTurnDiffCompleted(ThreadTurnDiffCompleted {
+                thread_id: thread_id.clone(), turn_id: turn_id.clone(), checkpoint_turn_count,
+                checkpoint_ref: checkpoint_ref.clone(), status, files: files.clone(),
+                assistant_message_id: assistant_message_id.clone(), completed_at: completed_at.clone(),
+            })
+        }
+        .ThreadActivityAppend { thread_id, activity, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            metadata.request_id = activity_request_id(activity.payload)
+            .ThreadActivityAppended(ThreadActivityAppended { thread_id: thread_id.clone(), activity: activity.clone() })
+        }
+        .ThreadRevertComplete { thread_id, turn_count, created_at } => {
+            let _ = require_thread(model, action, thread_id)?
+            at = created_at.clone()
+            .ThreadReverted(ThreadReverted { thread_id: thread_id.clone(), turn_count })
+        }
+    }
+    let event = command.event(input.first_id, at, payload)
+    event.metadata = metadata
+    [event]
+}
+
+fn Command.event(c: Command, id: str, at: str, move payload: EventPayload) -> Event {
+    let (kind, aggregate) = c.action.aggregate()
+    Event {
+        event_id: id.clone(), aggregate_kind: kind, aggregate_id: aggregate, occurred_at: at.clone(),
+        command_id: .Some(c.command_id.clone()), correlation_id: .Some(c.command_id.clone()), payload,
+    }
+}
