@@ -64,11 +64,9 @@ cd C:\path\to\your\project
   its own config folder and login.
 - **Keybindings and connections views**: edit shortcuts (saved in `keybindings.json`), open that file in
   your editor, and manage server connections.
-- **Settings, themes, archive and diagnostics** views, as in t1code. Replies appear when complete
-  unless you turn on assistant streaming in Settings, which is t1code's default too.
-- **Branches and worktrees** (under the composer): pick a branch, or start a thread in its own `git`
-  worktree. Removing a worktree asks first, refuses with uncommitted or untracked files, keeps the branch,
-  and deletes git-ignored files such as `.env`. Not available on a server connection.
+- **Git actions** (the `git` button in the header, or "Git actions" in the palette): commit, push, pull
+  and pull requests. Pushes are never forced and pulls only fast-forward. `/publish owner/repo` makes the
+  repository on GitHub, GitLab, Azure DevOps or Bitbucket. Needs the host's own CLI, such as `gh`.
 - **During a turn:** a collapsible tool log, answering the agent's questions, proposed plans with a plan
   panel, and formatted replies with tables and a copy button on code blocks. On Windows, if Codex's
   sandbox needs setup, accept the admin prompt it raises, or approved commands are reported as blocked.
@@ -106,9 +104,11 @@ cd C:\path\to\your\project
 - **Approval mode is not a full sandbox.** Codex runs allowed actions in its workspace sandbox, so
   writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
-- **It does not yet match t1code.** Missing: source control and `git` actions, project scripts, Open in Editor and Open
-  Folder for threads. The Source Control and Scripts views are placeholders. This list may not be
-  complete.
+- **It does not yet match t1code.** Missing: project scripts, Open in Editor and Open Folder for threads,
+  and `git` actions on a server connection. This list may not be complete.
+- **Git actions start at once.** As in t1code's terminal app, choosing Commit, Push or Create PR asks
+  nothing first. Commit stages every change that is not ignored, and sends the diff to Codex for the
+  message. GitLab, Azure DevOps and Bitbucket have not been tried against the real services.
 - **Diffs need a `git` repository.** b1code snapshots the tree before and after each turn into
   `snapshots/` in the data folder, including untracked files that are not ignored. Your index, branches
   and stash are left alone. A running turn shows its changes when it ends. Snapshots are never deleted.
@@ -119,7 +119,7 @@ cd C:\path\to\your\project
 - **Deleting hides, it does not erase.** A deleted thread's text stays in `events.jsonl` and its images
   stay in the data folder.
 - **Some inherited commands do nothing yet.** The `/` menu lists `/help`, `/thread`, `/interaction`,
-  `/publish`, `/implement-plan`, `/approve` and `/answer`, which are sent to the agent as
+  `/implement-plan`, `/approve` and `/answer`, which are sent to the agent as
   ordinary prompts, and so is a misspelled `/runtime` value. `/plan` changes the label only and is not
   passed to the CLI.
 - **Some symbols and emoji are lost on input** in terminals that send text as plain UTF-8

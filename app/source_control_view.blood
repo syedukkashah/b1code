@@ -1,30 +1,149 @@
-// The Source Control view. A stub: main_view.blood routes to these functions, the contents are still to come.
+// The Source Control view: which version control tools and hosts there are, and how often to fetch.
+// Ported from t1code `apps/tui/src/ui.tsx`. As there, the tools are looked for when Refresh is pressed.
 namespace app
 
 pub struct SourceControlView {
     /// The first body row shown.
     pub scroll: u64 = 0,
+    controls: ViewControls = ViewControls {},
     /// `.None` until the first refresh.
     found: Option<Discovery> = .None,
     loading: bool = false,
 }
 
-/// What a cell of this view stands for; draw it as `hit: .View(.SourceControl(..))`.
+/// What a cell of this view stands for; draw it as `hit: .View(.SourceControl(..))`. The two buttons do
+/// the same and are told apart for the keys.
 @derive(Eq, Show)
-pub enum SourceControlViewHit { Row(u64) }
+pub enum SourceControlViewHit { RefreshSystems, RefreshHosts }
 
 /// Called each time the view opens.
-fn AppState.open_source_control_view(mut app: AppState) needs { std.sys.Clock } { app.views.source_control.scroll = 0 }
+fn AppState.open_source_control_view(mut app: AppState) needs { std.sys.Clock } {
+    app.views.source_control.scroll = 0
+    app.views.source_control.controls = ViewControls {}
+}
+
+/// One tool: a light, its name and version, what it is good for, and its own message.
+fn tool_rows(tool: FoundTool, width: u64, p: present.Palette, mut rows: Vec<Line>) {
+    let signed_in = if tool.auth is .Some(auth) { auth.sign_in == .Yes } else { true }
+    let light = if !tool.implemented { p.subtle } else if tool.available && signed_in { p.success } else { p.warning }
+    let head: Vec<Span> = [span("● ", light), span(tool.label, p.text)]
+    if !tool.version.is_empty() { head.push(span(" · ${plain(tool.version)}", p.subtle)) }
+    if !tool.implemented { head.push(span(" · Coming Soon", p.warning)) }
+    if tool.auth is .Some(auth) {
+        if auth.sign_in == .No { head.push(span(" · Sign-in needed", p.warning)) }
+        if auth.sign_in == .Unknown { head.push(span(" · Unknown auth", p.warning)) }
+    }
+    let body: Vec<Line> = [Line { spans: head }]
+    let inner = sub_sat(width, 2)
+    for row in wrap_cells(plain(tool_summary(tool)), inner) { body.push(line_of(span(row, p.subtle))) }
+    if !tool.detail.is_empty() && tool.detail != tool.hint {
+        for row in wrap_cells(plain(tool.detail), inner) { body.push(line_of(span(row, p.subtle))) }
+    }
+    for line in body {
+        let spans: Vec<Span> = [span(" ", p.text)]
+        for s in line.spans { spans.push(s.clone()) }
+        rows.push(fit_line(Line { spans }, width, p.surface_alt))
+    }
+    rows.push(blank_line())
+}
+
+fn tool_summary(tool: FoundTool) -> str {
+    if !tool.implemented { return "Support for ${tool.label} is coming soon." }
+    if !tool.available { return "Not available on this server: ${tool.hint}" }
+    let .Some(auth) = tool.auth else { return "Available" }
+    if auth.sign_in == .Yes {
+        if auth.account.is_empty() { return "Authenticated" }
+        return if auth.host.is_empty() { auth.account.clone() } else { "${auth.account} on ${auth.host}" }
+    }
+    if !auth.detail.is_empty() { auth.detail.clone() } else if !tool.detail.is_empty() { tool.detail.clone() } else { tool.hint.clone() }
+}
+
+fn available_tools(tools: Vec<FoundTool>) -> u64 { tools.filter({ t => t.available }).len() }
+
+fn AppState.refresh_button(app: AppState, hit: SourceControlViewHit) -> Vec<Span> {
+    let loading = app.views.source_control.loading
+    [settings_button(if loading { "Refreshing..." } else { "Refresh" }, if loading || app.remote.is_on() { .Disabled } else { .Plain }, app.palette, .View(.SourceControl(hit.clone())))]
+}
+
+fn AppState.source_control_rows(app: AppState, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let found = app.views.source_control.found.clone()
+    let rows: Vec<Line> = []
+    let card = sub_sat(width, 2)
+
+    settings_section("Version Control", p, mut rows)
+    let systems: Vec<Line> = []
+    if found is .Some(f) { for tool in f.systems { tool_rows(tool, card, p, mut systems) } } else {
+        systems.push(line_of(span("No version-control tools discovered yet.", p.subtle)))
+    }
+    settings_row(SettingsItem {
+        title: "Server environment",
+        description: "Discover Git-compatible version-control tools available to this backend.",
+        status: match found {
+            .Some(f) => [
+                ("${available_tools(f.systems)}/${f.systems.len()} available", p.text),
+                ("Git is enabled now; Jujutsu appears here as a coming-soon integration.", p.subtle),
+            ]
+            .None => [("No version-control snapshot loaded.", p.text), ("Refresh to probe git and jj on the server host.", p.subtle)]
+        },
+        control: app.refresh_button(.RefreshSystems),
+        children: systems,
+    }, width, p, mut rows)
+    let seconds = app.prefs.automaticGitFetchInterval / 1000
+    let open = app.overlay == .SettingsSelect && app.views.settings.select == .FetchInterval
+    settings_row(SettingsItem {
+        title: "Fetch interval",
+        description: "Refresh remote branch status in the background. Set to manual-only to avoid credential prompts except explicit Git actions.",
+        status: [("${seconds}s", p.subtle)],
+        reset: if app.prefs.is_changed(.FetchInterval) { set_hit(.Reset(.FetchInterval)) } else { .None },
+        control: [settings_button(if seconds == 0 { "Manual ▾" } else { "${seconds}s ▾" }, if open { .Active } else { .Inset }, p, set_hit(.Select(.FetchInterval)))],
+    }, width, p, mut rows)
+    end_settings_section(mut rows)
+
+    settings_section("Source Control Providers", p, mut rows)
+    let hosts: Vec<Line> = []
+    if found is .Some(f) { for tool in f.hosts { tool_rows(tool, card, p, mut hosts) } } else {
+        hosts.push(line_of(span("No source-control providers discovered yet.", p.subtle)))
+    }
+    settings_row(SettingsItem {
+        title: "Hosted integrations",
+        description: "Discover GitHub, GitLab, Azure DevOps, and Bitbucket access available to this server.",
+        status: match found {
+            .Some(f) => [
+                ("${available_tools(f.hosts)}/${f.hosts.len()} providers available", p.text),
+                ("Provider auth is checked through local CLI status commands and server env.", p.subtle),
+            ]
+            .None => [("No provider snapshot loaded.", p.text), ("Refresh to probe gh, glab, az, and Bitbucket env auth.", p.subtle)]
+        },
+        control: app.refresh_button(.RefreshHosts),
+        children: hosts,
+    }, width, p, mut rows)
+    rows
+}
 
 /// The view's rows; the router cuts or pads them to `width` by `height` cells.
 fn AppState.draw_source_control_view(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
-    [line_of(span("Source Control is not available yet.", app.palette.subtle))]
+    let rows = app.source_control_rows(width)
+    app.views.source_control.controls.show(rows, mut app.views.source_control.scroll, height, app.palette)
 }
 
 /// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
-fn AppState.key_source_control_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } { false }
+fn AppState.key_source_control_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    match app.views.source_control.controls.key(key, mut app.views.source_control.scroll) {
+        .Unused => false
+        .Used => true
+        .Press(hit) => {
+            if hit is .View(part) { app.view_click(part) }
+            true
+        }
+    }
+}
 
-fn AppState.click_source_control_view(mut app: AppState, hit: SourceControlViewHit) needs { std.sys.Clock } {}
+fn AppState.click_source_control_view(mut app: AppState, hit: SourceControlViewHit) needs { std.sys.Clock } {
+    if app.views.source_control.loading || app.remote.is_on() { return }
+    app.views.source_control.loading = true
+    app.git.probes.push(0)
+}
 
 /// Drawing must clamp the position.
 fn AppState.wheel_source_control_view(mut app: AppState, up: bool) {
