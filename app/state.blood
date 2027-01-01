@@ -16,7 +16,7 @@ pub enum FocusArea { Projects, Threads, Composer, Timeline, Diff, Terminal, View
 
 /// The active modal overlay, if any.
 @derive(Copy, Eq, Show)
-pub enum Overlay { None, CommandPalette, ModelPicker, ProjectEntry, Workspace, Effort }
+pub enum Overlay { None, CommandPalette, ModelPicker, ProjectEntry, Workspace, Effort, SettingsSelect }
 
 /// A command-palette action. `keywords` are found by a search but not shown.
 @derive(Eq, Show)
@@ -67,6 +67,8 @@ struct ActiveTurn {
     /// The config folder the turn started with, whatever the settings say by now.
     home: str,
     runtime_mode: provider.RuntimeMode,
+    /// Text held back while "Assistant output" is buffered (turn_output.blood).
+    held_text: str = "",
 }
 
 /// The full application state.
@@ -152,6 +154,8 @@ pub struct AppState {
     /// The General settings and where they are saved (preferences.blood).
     pub prefs: Preferences = Preferences {},
     prefs_store: Option<PreferencesStore> = .None,
+    /// The terminal's colors and the system's clock format (look.blood).
+    look: ScreenLook = ScreenLook {},
 }
 
 /// Create an empty app with default drafts and keybindings, backed by `registry`.
@@ -505,7 +509,7 @@ pub fn AppState.run_command(mut app: AppState, command: str) needs { std.sys.Clo
         "thread.previous" => app.step_thread(false)
         "thread.menu" => app.open_current_menu(false)
         "project.menu" => app.open_current_menu(true)
-        "archived.show" => app.open_archived()
+        "archived.show" => app.open_main_view(.Archive)
         "diff.toggle" => app.toggle_diff()
         "plan.toggle" => app.toggle_plan_panel()
         "editor.openFavorite" => app.open_workspace_in_editor()

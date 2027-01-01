@@ -95,6 +95,8 @@ pub struct Thread {
     pub archived: bool,
     pub created_at: u64,
     pub updated_at: u64,
+    /// When it was archived; 0 if it never was.
+    pub archived_at: u64 = 0,
     /// The branch the thread works on, or starts its worktree from. `.None` follows the project.
     pub branch: Option<str> = .None,
     /// The git worktree the thread works in. `.None` for the project's own folder.

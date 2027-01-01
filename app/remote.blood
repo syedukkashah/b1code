@@ -156,7 +156,7 @@ fn AppState.dispatch_remote(mut app: AppState, command: orchestration.Command) -
     }
     let now = now_ms()
     let command_id = "b1-${app.remote.client_id}-${app.remote.next_id()}"
-    let .Some(wire) = wire_command(command, command_id, now, app.remote.link.outgoing) else {
+    let .Some(wire) = wire_command(command, command_id, now, app.remote.link.outgoing, app.prefs.enableAssistantStreaming) else {
         app.status = .Some("⚠ The server cannot do that")
         return []
     }

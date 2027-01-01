@@ -163,6 +163,7 @@ fn AppState.apply_turn_event(mut app: AppState, turn_id: str, event: backend.Pro
         return
     }
     let thread_id = app.active_turns[index].thread_id.clone()
+    if event is .AssistantDelta(delta) { if app.hold_text(index, delta) { return } } else { app.release_text(index) }
     match event {
         // Not events of a turn.
         .LoginDetected { .. } | .CliDetected { .. } | .ModelsDetected { .. } | .OfTurn { .. } => ()
@@ -234,6 +235,7 @@ fn AppState.apply_turn_event(mut app: AppState, turn_id: str, event: backend.Pro
         .Completed => {
             let started = app.active_turns[index].assistant_started
             let message_id = app.active_turns[index].assistant_message_id.clone()
+            app.trace_turn(turn_id, "Success", "")
             app.forget_turn(turn_id)
             if started {
                 app.dispatch(.ThreadMessageAssistantComplete { thread_id: thread_id.clone(), message_id, turn_id: turn_id.clone() })
@@ -243,6 +245,7 @@ fn AppState.apply_turn_event(mut app: AppState, turn_id: str, event: backend.Pro
             app.start_queued(thread_id)
         }
         .Failed(message) => {
+            app.trace_turn(turn_id, "Failure", message)
             app.forget_turn(turn_id)
             app.dispatch(.ThreadTurnError { thread_id: thread_id.clone(), turn_id: turn_id.clone(), message: message.clone() })
             app.return_queued(thread_id)
@@ -312,6 +315,8 @@ fn AppState.stop_thread_turn(mut app: AppState, thread_id: str) -> bool needs { 
     // It may not have been handed over yet.
     let unsent = if app.pending_turn is .Some(turn) { turn.turn_id == turn_id } else { false }
     if unsent { app.pending_turn = .None } else { app.work.stops.push(turn_id.clone()) }
+    app.release_text(index)
+    app.trace_turn(turn_id, "Interrupted", "")
     app.forget_turn(turn_id)
     app.dispatch(.ThreadTurnInterrupt { thread_id: thread_id.clone() })
     app.return_queued(thread_id)

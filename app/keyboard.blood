@@ -147,6 +147,7 @@ pub fn handle_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
         .CommandPalette => return handle_command_palette(mut app, key)
         .ModelPicker => return handle_model_picker(mut app, key)
         .Effort => return handle_effort_menu(mut app, key)
+        .SettingsSelect => return handle_settings_select(mut app, key)
         .Workspace => return handle_workspace(mut app, key)
         .ProjectEntry => return handle_project_entry(mut app, key)
         .None => ()
@@ -307,7 +308,7 @@ fn handle_composer(mut app: AppState, key: Key) needs { std.sys.Clock } {
     }
 }
 
-fn handle_sidebar(mut app: AppState, key: Key) {
+fn handle_sidebar(mut app: AppState, key: Key) needs { std.sys.Clock } {
     if app.select_with_key(key) { return }
     match key.code {
         .Up | .Down => if app.focus == .Projects { app.step_project(key.code == .Down) } else { app.step_thread(key.code == .Down) }

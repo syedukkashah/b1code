@@ -1,27 +1,304 @@
-// The Diagnostics view. A stub: main_view.blood routes to these functions, the contents are still to come.
+// The Diagnostics view: the processes b1code started and what its trace file says. Ported from t1code
+// `ui.tsx` (Process Diagnostics, Trace Diagnostics). On a server both are the server's.
 namespace app
+
+const SHOWN_PROCESSES: u64 = 8
 
 pub struct DiagnosticsView {
     /// The first body row shown.
     pub scroll: u64 = 0,
+    controls: ViewControls = ViewControls {},
+    processes: Option<ProcessReport> = .None,
+    traces: Option<TraceReport> = .None,
+    process_error: str = "",
+    trace_error: str = "",
+    processes_loading: bool = false,
+    traces_loading: bool = false,
+    /// The process being signalled, and whether it is killed.
+    signaling: Option<(u64, bool)> = .None,
+    /// The server the results are from, `.None` for this computer.
+    source: Option<u64> = .None,
+    /// What the event loop must hand to the worker next.
+    jobs: Vec<DiagnosticsJob> = [],
 }
 
 /// What a cell of this view stands for; draw it as `hit: .View(.Diagnostics(..))`.
 @derive(Eq, Show)
-pub enum DiagnosticsViewHit { Row(u64) }
+pub enum DiagnosticsViewHit { RefreshProcesses, RefreshTraces, Interrupt(u64), Kill(u64) }
 
-/// Called each time the view opens.
-fn AppState.open_diagnostics_view(mut app: AppState) needs { std.sys.Clock } { app.views.diagnostics.scroll = 0 }
+fn AppState.diagnostics_source(app: AppState) -> Option<u64> { if app.remote.is_on() { .Some(app.remote.session) } else { .None } }
+
+/// Called each time the view opens. t1code loads both when they have not been loaded.
+fn AppState.open_diagnostics_view(mut app: AppState) needs { std.sys.Clock } {
+    let jobs = std.mem.take(mut app.views.diagnostics.jobs)
+    if app.views.diagnostics.source != app.diagnostics_source() { app.views.diagnostics = DiagnosticsView { source: app.diagnostics_source() } }
+    app.views.diagnostics.jobs = jobs
+    app.views.diagnostics.scroll = 0
+    if app.views.diagnostics.processes.is_none() { app.refresh_processes() }
+    if app.views.diagnostics.traces.is_none() { app.refresh_traces() }
+}
+
+fn AppState.refresh_processes(mut app: AppState) {
+    if app.views.diagnostics.processes_loading { return }
+    app.views.diagnostics.process_error = ""
+    if app.remote.is_on() {
+        if app.remote.link.phase != .Online { app.views.diagnostics.process_error = "Process diagnostics unavailable"; return }
+        app.call_server(CallTag { kind: .Processes }, "{\"_tag\":\"server.getProcessDiagnostics\"}")
+    } else { app.views.diagnostics.jobs.push(.Processes) }
+    app.views.diagnostics.processes_loading = true
+}
+
+fn AppState.refresh_traces(mut app: AppState) {
+    if app.views.diagnostics.traces_loading { return }
+    app.views.diagnostics.trace_error = ""
+    if app.remote.is_on() {
+        if app.remote.link.phase != .Online { app.views.diagnostics.trace_error = "Trace diagnostics unavailable"; return }
+        app.call_server(CallTag { kind: .Traces }, "{\"_tag\":\"server.getTraceDiagnostics\"}")
+    } else { app.views.diagnostics.jobs.push(.Traces) }
+    app.views.diagnostics.traces_loading = true
+}
+
+fn AppState.signal(mut app: AppState, pid: u64, kill: bool) {
+    if app.views.diagnostics.signaling.is_some() { return }
+    if app.remote.is_on() {
+        if app.remote.link.phase != .Online { return }
+        app.call_server(CallTag { kind: .Signal, id: pid }, "{\"_tag\":\"server.signalProcess\",\"pid\":$pid,\"signal\":\"${if kill { "SIGKILL" } else { "SIGINT" }}\"}")
+    } else { app.views.diagnostics.jobs.push(.Signal { pid, kill }) }
+    app.views.diagnostics.signaling = .Some((pid, kill))
+}
+
+fn AppState.take_diagnostics(mut app: AppState, report: DiagnosticsReport) {
+    match report {
+        .Processes(found) => {
+            app.views.diagnostics.processes_loading = false
+            app.views.diagnostics.process_error = if found.error is .Some(e) { plain(e.message) } else { "" }
+            app.views.diagnostics.processes = .Some(found.clone())
+        }
+        .Traces(found) => {
+            app.views.diagnostics.traces_loading = false
+            app.views.diagnostics.trace_error = if found.error is .Some(e) { plain(e.message) } else { "" }
+            app.views.diagnostics.traces = .Some(found.clone())
+        }
+        .Signaled(text) => {
+            app.views.diagnostics.signaling = .None
+            app.status = .Some(plain(text))
+            app.refresh_processes()
+        }
+    }
+}
+
+/// A server's answer to one of this view's questions; `.Err` has the reason of a failure.
+fn AppState.take_server_diagnostics(mut app: AppState, tag: CallTag, answer: Result<str, str>) {
+    let failure = if answer is .Err(reason) { plain(reason) } else { "The server's answer was not understood." }
+    let result: Option<std.json.Value> = if answer is .Ok(text) { call_result(text) } else { .None }
+    let text = if result is .Some(r) { r.encode() } else { "" }
+    match tag.kind {
+        .Processes => {
+            let report: ProcessReport = std.json.decode(text) catch {
+                _ => {
+                    app.views.diagnostics.processes_loading = false
+                    app.views.diagnostics.process_error = failure
+                    return
+                }
+            }
+            app.take_diagnostics(.Processes(report))
+        }
+        .Traces => {
+            let report: TraceReport = std.json.decode(text) catch {
+                _ => {
+                    app.views.diagnostics.traces_loading = false
+                    app.views.diagnostics.trace_error = failure
+                    return
+                }
+            }
+            app.take_diagnostics(.Traces(report))
+        }
+        _ => {
+            let name = if app.views.diagnostics.signaling is .Some((_, true)) { "SIGKILL" } else { "SIGINT" }
+            let said = if result is .Some(r) { payload_text(r, "message") } else { failure }
+            app.take_diagnostics(.Signaled(if said.is_empty() { "Sent $name to ${tag.id}" } else { said }))
+        }
+    }
+}
+
+/// Note a finished turn of this computer in the trace file. Call it before the turn is forgotten.
+fn AppState.trace_turn(mut app: AppState, turn_id: str, exit: str, cause: str) needs { std.sys.Clock } {
+    let .Some(index) = app.turn_index(turn_id) else { return }
+    let thread_id = app.active_turns[index].thread_id.clone()
+    let from: u64 = 0
+    if app.engine.model().thread(thread_id) is .Some(thread) && thread.latest_turn is .Some(turn) { from = turn.requested_at }
+    app.views.diagnostics.jobs.push(.Record(turn_span(thread_id, turn_id, from, now_ms(), exit, cause)))
+}
+
+/// Hand the questions to the worker and take its answers.
+fn AppState.sync_diagnostics(mut app: AppState, jobs: std.sync.Channel<DiagnosticsJob>, reports: std.sync.Channel<DiagnosticsReport>) {
+    // The channels are unbounded and close only after the loop ends.
+    for job in move std.mem.take(mut app.views.diagnostics.jobs) { let _ = jobs.try_send(job) }
+    while reports.try_recv() is .Ok(report) { if !app.remote.is_on() { app.take_diagnostics(report) } }
+}
+
+// --- Drawing ---
+
+/// `value` with one decimal below 10 and none from 10 on.
+fn short_number(value: f64) -> str {
+    if value >= 10.0 { return "${std.f64.round(value).to_u64()}" }
+    let tenths = std.f64.round(value * 10.0).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn memory_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let value = bytes.to_f64() / 1024.0
+    for unit in ["KiB", "MiB"] {
+        if value < 1024.0 { return "${short_number(value)} $unit" }
+        value = value / 1024.0
+    }
+    "${short_number(value)} GiB"
+}
+
+fn cpu_text(value: f64) -> str { "${short_number(if value > 0.0 { value } else { 0.0 })}%" }
+
+fn duration_text(ms: f64) -> str {
+    if ms < 0.0 { return "0ms" }
+    if ms < 1000.0 { return "${std.f64.round(ms).to_u64()}ms" }
+    let seconds = ms / 1000.0
+    if seconds < 60.0 { "${short_number(seconds)}s" } else { "${short_number(seconds / 60.0)}m" }
+}
+
+fn checked_label(iso: str, now: u64) -> str {
+    let ago = relative_time(iso_ms(iso), now)
+    if ago == "now" || ago.is_empty() { "Checked now" } else { "Checked $ago ago" }
+}
+
+/// A block of rows with the background of a card, and a blank row below.
+fn diagnostics_card(body: Vec<Line>, width: u64, p: present.Palette, mut rows: Vec<Line>) {
+    for line in body {
+        let spans: Vec<Span> = [span(" ", p.text)]
+        for s in line.spans { spans.push(s.clone()) }
+        rows.push(fit_line(Line { spans }, width, p.surface_alt))
+    }
+    rows.push(blank_line())
+}
+
+fn process_card(entry: ProcessEntry, signaling: Option<(u64, bool)>, width: u64, p: present.Palette, mut rows: Vec<Line>) {
+    let room = sub_sat(width, 2)
+    let busy = signaling.is_some()
+    let killing = signaling == Option.Some((entry.pid, true)) || signaling == Option.Some((entry.pid, false))
+    let look: ButtonLook = if busy { .InsetDisabled } else { .Inset }
+    let buttons: Vec<Span> = [
+        settings_button("INT", look, p, .View(.Diagnostics(.Interrupt(entry.pid)))), span(" ", p.text),
+        settings_button(if killing { "..." } else { "KILL" }, look, p, .View(.Diagnostics(.Kill(entry.pid)))),
+    ]
+    let taken = buttons.fold(0) { n: u64, s => n + cells(s.text) }
+    let indent = std.text.repeat("  ", std.num.min(entry.depth, 8))
+    let facts = "${indent}pid ${entry.pid} · ${plain(entry.status)} · ${memory_text(entry.rssBytes)} · ${cpu_text(entry.cpuPercent)}"
+    let head = fit_line(line_of(span(take_cells(facts, sub_sat(room, taken + 1)), p.text)), sub_sat(room, taken), p.surface_alt)
+    for b in buttons { head.spans.push(b.clone()) }
+    diagnostics_card([head, line_of(span(take_cells(one_row(entry.command), room), p.subtle))], width, p, mut rows)
+}
+
+fn AppState.diagnostics_rows(app: AppState, width: u64, now: u64) -> Vec<Line> {
+    let p = app.palette
+    let d = app.views.diagnostics
+    let rows: Vec<Line> = []
+    let room = sub_sat(width, 2)
+
+    settings_section("Process Diagnostics", p, mut rows)
+    let status: Vec<(str, ui.tokens.PackedColor)> = match d.processes {
+        .Some(r) => [
+            ("${r.processCount} processes · ${memory_text(r.totalRssBytes)} RSS · ${cpu_text(r.totalCpuPercent)} CPU", p.text),
+            ("${checked_label(r.readAt, now)} · server pid ${r.serverPid}", p.subtle),
+        ]
+        .None => [("No process snapshot loaded.", p.text), ("Refresh to query the current provider process tree.", p.subtle)]
+    }
+    if !d.process_error.is_empty() { status.push((d.process_error.clone(), p.warning)) }
+    settings_row(SettingsItem {
+        title: "Process diagnostics", description: "Inspect live child processes spawned by this server.", status,
+        control: [settings_button(if d.processes_loading { "Refreshing..." } else { "Refresh" }, if d.processes_loading { .Disabled } else { .Plain }, p, .View(.Diagnostics(.RefreshProcesses)))],
+    }, width, p, mut rows)
+    let entries: Vec<ProcessEntry> = if d.processes is .Some(r) { r.processes.clone() } else { [] }
+    for i in 0..std.num.min(entries.len(), SHOWN_PROCESSES) { process_card(entries[i], d.signaling, width, p, mut rows) }
+    if entries.is_empty() {
+        for row in wrap_cells("No live descendant processes in the latest snapshot.", room) { rows.push(line_of(span(" $row", p.subtle))) }
+    }
+    if entries.len() > SHOWN_PROCESSES { rows.push(line_of(span(" Showing $SHOWN_PROCESSES of ${entries.len()} processes.", p.subtle))) }
+    end_settings_section(mut rows)
+
+    settings_section("Trace Diagnostics", p, mut rows)
+    let trace_status: Vec<(str, ui.tokens.PackedColor)> = match d.traces {
+        .Some(r) => [
+            ("${r.recordCount} spans · ${r.failureCount} failures · ${r.slowSpanCount} slow", p.text),
+            ("${checked_label(r.readAt, now)} · ${plain(r.traceFilePath)}", p.subtle),
+        ]
+        .None => [("No trace snapshot loaded.", p.text), ("Refresh to scan local server trace files.", p.subtle)]
+    }
+    if !d.trace_error.is_empty() {
+        let partial = if d.traces is .Some(r) { r.partialFailure == Option.Some(true) } else { false }
+        trace_status.push((if partial { "Partial trace scan: ${d.trace_error}" } else { d.trace_error.clone() }, p.warning))
+    }
+    settings_row(SettingsItem {
+        title: "Trace diagnostics", description: "Summarize local server trace records and recent failures.", status: trace_status,
+        control: [settings_button(if d.traces_loading { "Refreshing..." } else { "Refresh" }, if d.traces_loading { .Disabled } else { .Plain }, p, .View(.Diagnostics(.RefreshTraces)))],
+    }, width, p, mut rows)
+    match d.traces {
+        .Some(r) => {
+            diagnostics_card([line_of(span("Parse errors ${r.parseErrorCount}  Interruptions ${r.interruptionCount}  Slow >= ${duration_text(r.slowSpanThresholdMs)}", p.subtle))], width, p, mut rows)
+            for i in 0..std.num.min(r.latestFailures.len(), 3) {
+                let f = r.latestFailures[i]
+                diagnostics_card([
+                    line_of(span(take_cells("${one_row(f.name)} · ${duration_text(f.durationMs)} · ${checked_label(f.endedAt, now)}", room), p.text)),
+                    line_of(span(take_cells(one_row(f.cause), room), p.warning)),
+                ], width, p, mut rows)
+            }
+            for i in 0..std.num.min(r.latestWarningAndErrorLogs.len(), 3) {
+                let e = r.latestWarningAndErrorLogs[i]
+                diagnostics_card([
+                    line_of(span(take_cells("${one_row(e.level)} · ${one_row(e.spanName)} · ${checked_label(e.seenAt, now)}", room), p.text)),
+                    line_of(span(take_cells(one_row(e.message), room), p.subtle)),
+                ], width, p, mut rows)
+            }
+            for i in 0..std.num.min(r.topSpansByCount.len(), 5) {
+                let s = r.topSpansByCount[i]
+                let note = "${s.count}x · avg ${duration_text(s.averageDurationMs)} · max ${duration_text(s.maxDurationMs)}"
+                let left = sub_sat(room, cells(note) + 1)
+                let line = fit_line(line_of(span(take_cells(one_row(s.name), left), p.text)), left + 1, p.surface_alt)
+                line.spans.push(span(note, p.subtle))
+                diagnostics_card([line], width, p, mut rows)
+            }
+            if r.recordCount == 0 { rows.push(line_of(span(" No local trace records in the latest snapshot.", p.subtle))) }
+        }
+        .None => rows.push(line_of(span(" No trace records loaded yet.", p.subtle)))
+    }
+    end_settings_section(mut rows)
+    rows
+}
 
 /// The view's rows; the router cuts or pads them to `width` by `height` cells.
 fn AppState.draw_diagnostics_view(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
-    [line_of(span("Diagnostics is not available yet.", app.palette.subtle))]
+    let rows = app.diagnostics_rows(width, now_ms())
+    app.views.diagnostics.controls.show(rows, mut app.views.diagnostics.scroll, height, app.palette)
 }
 
 /// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
-fn AppState.key_diagnostics_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } { false }
+fn AppState.key_diagnostics_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    match app.views.diagnostics.controls.key(key, mut app.views.diagnostics.scroll) {
+        .Unused => false
+        .Used => true
+        .Press(hit) => {
+            if hit is .View(.Diagnostics(part)) { app.click_diagnostics_view(part) }
+            true
+        }
+    }
+}
 
-fn AppState.click_diagnostics_view(mut app: AppState, hit: DiagnosticsViewHit) needs { std.sys.Clock } {}
+fn AppState.click_diagnostics_view(mut app: AppState, hit: DiagnosticsViewHit) needs { std.sys.Clock } {
+    match hit {
+        .RefreshProcesses => app.refresh_processes()
+        .RefreshTraces => app.refresh_traces()
+        .Interrupt(pid) => app.signal(pid, false)
+        .Kill(pid) => app.signal(pid, true)
+    }
+}
 
 /// Drawing must clamp the position.
 fn AppState.wheel_diagnostics_view(mut app: AppState, up: bool) {

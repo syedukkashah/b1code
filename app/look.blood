@@ -1,0 +1,109 @@
+// How the screen looks: the palette for the chosen theme and the terminal's colors, and the clock of the
+// timestamps. Ported from t1code `rendererTheme.ts`, `resolveTuiTheme` and `formatMessageTimestamp`.
+namespace app
+
+/// What a terminal is asked for "Terminal Match": its text color, its background and its 16 colors.
+const ASK_TEXT_AND_GROUND: str = "\u{1b}]10;?\u{1b}\\\u{1b}]11;?\u{1b}\\"
+
+/// What the terminal and the system said.
+pub struct ScreenLook {
+    colors: present.TerminalColors = present.TerminalColors {},
+    /// Whether the background is light; `.None` until the terminal says so.
+    light: Option<bool> = .None,
+    /// The colors were asked for since "Terminal Match" was chosen.
+    asked: bool = false,
+    /// Whether the system writes times with 24 hours.
+    hours24: bool = false,
+    /// What `app.palette` was made from.
+    made_from: PaletteSource = PaletteSource {},
+}
+
+@derive(Eq)
+struct PaletteSource {
+    mode: present.ThemeMode = .Dark,
+    theme_id: str = "default",
+    colors: present.TerminalColors = present.TerminalColors {},
+}
+
+/// Light or dark: as chosen, or as the terminal is. An unknown terminal counts as dark.
+fn AppState.theme_mode(app: AppState) -> present.ThemeMode {
+    match app.prefs.theme {
+        "light" => .Light
+        "dark" => .Dark
+        _ => if app.look.light is .Some(light) { if light { .Light } else { .Dark } } else { app.look.colors.mode() ?? .Dark }
+    }
+}
+
+/// Make the palette again if the settings or the terminal's colors changed.
+fn AppState.update_palette(mut app: AppState) {
+    let source = PaletteSource { mode: app.theme_mode(), theme_id: app.prefs.tuiThemeId.clone() }
+    let matched = source.theme_id == present.TERMINAL_MATCH_THEME_ID
+    if matched { source.colors = app.look.colors.clone() }
+    if source == app.look.made_from { return }
+    app.palette = if matched { present.Palette.terminal_match(source.colors, source.mode) } else { present.Palette.for_mode(source.mode) }
+    app.look.made_from = source
+}
+
+/// Keep a color the terminal reported. Returns false for other events.
+fn AppState.hear_color(mut app: AppState, event: terminal.Event) -> bool {
+    match event {
+        .Background { light, rgb } => {
+            app.look.light = .Some(light)
+            if rgb is .Some(value) { app.look.colors.background = .Some(value) } else {
+                // Only light or dark was reported: the terminal's other colors changed with it.
+                app.look.asked = false
+            }
+        }
+        .Foreground { rgb } => { app.look.colors.foreground = .Some(rgb) }
+        .Palette { slot, rgb } => app.look.colors.set_slot(slot, rgb)
+        _ => return false
+    }
+    true
+}
+
+/// The question for the terminal's colors, once for each time "Terminal Match" needs them.
+fn AppState.color_question(mut app: AppState) -> Option<str> {
+    if app.prefs.tuiThemeId != present.TERMINAL_MATCH_THEME_ID {
+        app.look.asked = false
+        return .None
+    }
+    if app.look.asked { return .None }
+    app.look.asked = true
+    let text = ASK_TEXT_AND_GROUND.clone()
+    for slot in 0..16 { text.push("\u{1b}]4;$slot;?\u{1b}\\") }
+    .Some(text)
+}
+
+fn AppState.ask_terminal_colors(mut app: AppState) needs { std.sys.Stdio } {
+    if app.color_question() is .Some(text) { std.sys.Stdio.write_out(text) catch { _ => () } }
+}
+
+// --- Timestamps ---
+
+/// The system's choice between 12 and 24 hours.
+pub extern service SystemClockFormat {
+    fn is_24h() -> i32 = "b1_clock_24h"
+}
+
+/// Whether timestamps have 24 hours.
+fn AppState.shows_24h(app: AppState) -> bool {
+    match app.prefs.timestampFormat {
+        "12-hour" => false
+        "24-hour" => true
+        _ => app.look.hours24
+    }
+}
+
+fn clock_text(hour: u64, minute: u64, hours24: bool) -> str {
+    let minutes = if minute < 10 { "0$minute" } else { "$minute" }
+    if hours24 { return "${if hour < 10 { "0" } else { "" }}$hour:$minutes" }
+    let shown = if hour % 12 == 0 { 12 } else { hour % 12 }
+    "$shown:$minutes ${if hour < 12 { "AM" } else { "PM" }}"
+}
+
+/// The local time of day at `ms`; nothing for 0.
+fn clock_time(ms: u64, hours24: bool) -> str needs { std.sys.Clock } {
+    if ms == 0 { return "" }
+    let local = std.time.local(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }) catch { _ => return "" }
+    clock_text(local.time.hour.to_u64(), local.time.minute.to_u64(), hours24)
+}

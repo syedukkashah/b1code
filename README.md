@@ -64,6 +64,8 @@ cd C:\path\to\your\project
   its own config folder and login.
 - **Keybindings and connections views**: edit shortcuts (saved in `keybindings.json`), open that file in
   your editor, and manage server connections.
+- **Settings, themes, archive and diagnostics** views, as in t1code. Replies appear when complete
+  unless you turn on assistant streaming in Settings, which is t1code's default too.
 - **Diff view** (`/diff` or Ctrl+D): what the thread or one turn changed, unified or split, with
   highlighted hunks.
 - **T3 Code server** (`/connect`): use a server's projects and threads, stream turns, answer approvals and
@@ -99,9 +101,9 @@ cd C:\path\to\your\project
   writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
 - **It does not yet match t1code.** Missing: source control and `git` actions, branch and worktree
-  selection, project scripts, answering an agent's questions, the plan sidebar, themes, Open in Editor
-  and Open Folder for threads. The Settings, Source Control, Scripts, Diagnostics and Archive views
-  are placeholders. This list may not be complete.
+  selection, project scripts, answering an agent's questions, the plan sidebar, Open in Editor and Open
+  Folder for threads. The Source Control and Scripts views are placeholders. This list may not be
+  complete.
 - **Diffs need a `git` repository.** b1code snapshots the tree before and after each turn into
   `snapshots/` in the data folder, including untracked files that are not ignored. Your index, branches
   and stash are left alone. A running turn shows its changes when it ends. Snapshots are never deleted.

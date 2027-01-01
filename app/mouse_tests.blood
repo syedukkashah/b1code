@@ -223,7 +223,7 @@ test "a request that waited behind another is not allowed by a repeated key" {
     }
 }
 
-test "right click archives a thread and the archived list brings it back" {
+test "right click archives a thread and the Archive view brings it back" {
     provide { std.sys.Clock.Fixed } {
         let app = two_threads()
         right_click(mut app, "Beta")
@@ -234,9 +234,8 @@ test "right click archives a thread and the archived list brings it back" {
         assert active_title(app) == "Alpha"
 
         app.run_command("archived.show")
-        right_click(mut app, "· Beta  (demo)")
         click(mut app, "Unarchive")
-        assert active_title(app) == "Beta"
+        assert app.views.current == .Archive
         assert archived_items(app).is_empty()
     }
 }

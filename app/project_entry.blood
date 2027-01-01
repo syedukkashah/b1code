@@ -69,7 +69,7 @@ fn AppState.open_project_entry(mut app: AppState, step: EntryStep, text: str) {
     app.overlay = .ProjectEntry
     app.project_entry.step = if step == .CloneUrl && app.project_entry.cloning.is_some() { .Cloning } else { step }
     app.project_entry.url = ""
-    app.set_entry_text(text)
+    app.set_entry_text(if step == .Folder && text.is_empty() { app.prefs.project_start() } else { text })
 }
 
 /// Replace the typed text, which makes earlier answers stale.

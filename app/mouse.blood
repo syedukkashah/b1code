@@ -18,7 +18,7 @@ pub enum Hit {
     /// A popup's border and inert rows: a click there does nothing.
     Popup,
     // Sidebar
-    Item(SidebarItem), ArchivedLink, MenuItem(u64), ConfirmButton(bool), ArchivedItem(u64),
+    Item(SidebarItem), MenuItem(u64), ConfirmButton(bool),
     // Composer
     Workspace(WorkspaceHit), Model, Effort, EffortRow(u64), Interaction, Runtime, Send, SlashItem(u64), Image(u64),
     // Overlays
@@ -168,7 +168,7 @@ fn handle_wheel(mut app: AppState, up: bool, hit: Hit) needs { std.sys.Clock } {
         return
     }
     match hit {
-        .Sidebar | .Item(_) | .ArchivedLink => {
+        .Sidebar | .Item(_) => {
             // Drawing clamps the position.
             app.sidebar.scroll = if up { sub_sat(app.sidebar.scroll, WHEEL_ROWS) } else { app.sidebar.scroll + WHEEL_ROWS }
         }
@@ -184,12 +184,6 @@ fn handle_wheel(mut app: AppState, up: bool, hit: Hit) needs { std.sys.Clock } {
 
 fn handle_right_click(mut app: AppState, hit: Hit, col: u64, row: u64) {
     if app.overlay != .None { return }
-    let archived = if app.sidebar.popup is .Archived { .. } { true } else { false }
-    if hit is .ArchivedItem(i) && archived {
-        let items = archived_items(app)
-        if i < items.len() { app.open_menu(items[i], .Some((col, row))) }
-        return
-    }
     app.sidebar.popup = .None
     if hit is .Item(item) { app.open_menu(app.right_clicked(item), .Some((col, row))) }
 }
@@ -227,7 +221,6 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
                 .Threads(_) => ()
             }
         }
-        .ArchivedLink => app.open_archived()
         .SidebarControl(control) => app.press_sidebar_control(control)
         .NewThreadIn(id) => app.run_sidebar_action(.Project(id.clone()), .NewThread)
         .ShowMore(id) => app.toggle_all_threads(id)
@@ -276,11 +269,7 @@ fn click_sidebar_popup(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
             let actions = menu_actions(app, item)
             if i < actions.len() { app.run_sidebar_action(item, actions[i]) }
         }
-        .ConfirmButton(yes) => if popup is .Confirm { item, .. } { app.answer_delete(item, yes) }
-        .ArchivedItem(i) => if popup is .Archived { .. } {
-            let items = archived_items(app)
-            if i < items.len() { app.open_menu(items[i], .None) }
-        }
+        .ConfirmButton(yes) => if popup is .Confirm { item, .. } { app.answer_delete(item, yes) } else if popup is .ConfirmArchive { item, .. } { app.answer_archive(item, yes) }
         .HintKey(code, _) => if popup is .Rename { thread_id, before, after } {
             app.sidebar.popup = popup.clone()
             handle_rename_key(mut app, thread_id, before, after, Key { code })
@@ -314,6 +303,8 @@ fn click_overlay(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         }
     } else if app.overlay == .Effort {
         if hit is .EffortRow(i) { app.choose_effort(i) } else { app.overlay = .None }
+    } else if app.overlay == .SettingsSelect {
+        if hit is .MenuItem(i) { app.choose_setting(i) } else { app.overlay = .None }
     }
 }
 

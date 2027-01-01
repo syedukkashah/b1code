@@ -9,7 +9,7 @@ const MAX_SERVER_QUERY_BYTES: u64 = 256
 
 /// What an answer is for.
 @derive(Copy, Eq, Show)
-enum CallKind { Files, Endpoints, Providers, ShellOpen, Shell }
+enum CallKind { Files, Endpoints, Providers, ShellOpen, Shell, Processes, Traces, Signal }
 
 @derive(Copy, Eq, Show)
 struct CallTag { kind: CallKind, id: u64 = 0 }
@@ -105,6 +105,7 @@ fn read_environment(text: str) -> Option<RemoteEnvironment> {
 
 fn AppState.take_call_answer(mut app: AppState, tag: CallTag, answer: Result<str, str>) {
     if tag.kind is .ShellOpen | .Shell { return app.take_shell_answer(tag.kind, tag.id, answer) }
+    if tag.kind is .Processes | .Traces | .Signal { return app.take_server_diagnostics(tag, answer) }
     let result: Option<std.json.Value> = if answer is .Ok(text) { call_result(text) } else { .None }
     let problem: str = if answer is .Err(reason) { reason.clone() } else { "The server's answer was not understood." }
     match tag.kind {
@@ -115,7 +116,7 @@ fn AppState.take_call_answer(mut app: AppState, tag: CallTag, answer: Result<str
             app.remote.link.endpoints_error = if result.is_some() { Option<str>.None } else { .Some(problem) }
             if result is .Some(r) { app.remote.link.endpoints = read_endpoints(r) }
         }
-        .ShellOpen | .Shell => ()
+        .ShellOpen | .Shell | .Processes | .Traces | .Signal => ()
         .Providers => if result.is_none() { app.status = .Some("⚠ ${app.remote.link.label}: $problem") }
     }
 }

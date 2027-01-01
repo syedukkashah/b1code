@@ -1,0 +1,267 @@
+namespace app
+
+fn settings_screen(mut app: AppState) -> str needs { std.sys.Clock } {
+    app.views.settings.scroll = 0
+    let rows = app.settings_rows(90)
+    std.text.join(rows.map { row => row.spans.fold("") { t: str, s => "$t${s.text}" } }, "\n")
+}
+
+fn set_press(mut app: AppState, hit: SettingsViewHit) needs { std.sys.Clock } { app.click_settings_view(hit) }
+
+test "the settings view lists t1code's general settings and About" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.open_main_view(.Settings)
+        app.views.settings.machine = "box · windows"
+        let text = settings_screen(mut app)
+        for title in [
+            "General", "Theme", "Archive confirmation", "Theme preset", "Time format", "Diff line wrapping", "Hide whitespace changes",
+            "Visible threads", "6 per project", "Assistant output", "Buffered", "Auto-open task panel", "New threads", "Add project starts in",
+            "Delete confirmation", "About", "Version", "local · box · windows",
+        ] { assert text.contains(title) }
+        let sizes: Vec<(u16, u16)> = [(1, 1), (10, 6), (40, 15), (80, 24), (120, 40), (200, 60)]
+        for size in sizes { render(mut app, size.0, size.1) }
+    }
+}
+
+test "a select changes the theme and the palette follows" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.open_main_view(.Settings)
+        render(mut app, 120, 40)
+        assert app.palette.mode == .Dark
+        set_press(mut app, .Select(.Theme))
+        assert app.overlay == .SettingsSelect
+        assert render(mut app, 120, 40).contains("System")
+        press(mut app, .Down)
+        press(mut app, .Enter)
+        assert app.overlay == .None && app.prefs.theme == "light"
+        render(mut app, 120, 40)
+        assert app.palette.mode == .Light
+        set_press(mut app, .Reset(.Theme))
+        render(mut app, 120, 40)
+        assert app.prefs.theme == "system" && app.palette.mode == .Dark
+        // System follows what the terminal reports.
+        assert app.hear_color(.Background { light: true, rgb: .Some(0xffffff) })
+        render(mut app, 120, 40)
+        assert app.palette.mode == .Light
+    }
+}
+
+test "a select is clicked open and chosen from with the mouse" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.open_main_view(.Settings)
+        click(mut app, "System ▾")
+        click(mut app, "Dark")
+        assert app.prefs.theme == "dark" && app.overlay == .None
+        click(mut app, "Dark ▾")
+        click(mut app, "Theme preset")
+        assert app.overlay == .None && app.prefs.theme == "dark"
+    }
+}
+
+test "terminal match asks once and uses the colors it gets" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        assert app.color_question().is_none()
+        app.prefs.tuiThemeId = "terminal-match"
+        let asked = app.color_question() ?? ""
+        assert asked.contains("]10;?") && asked.contains("]11;?") && asked.contains("]4;15;?")
+        assert app.color_question().is_none()
+        render(mut app, 80, 24)
+        let before = app.palette.accent
+        app.hear_color(.Background { light: false, rgb: .Some(0x282a36) })
+        app.hear_color(.Foreground { rgb: 0xf8f8f2 })
+        for slot in 0..16 { app.hear_color(.Palette { slot: slot.to_u8(), rgb: 0x10f010 }) }
+        render(mut app, 80, 24)
+        assert app.palette.accent != before
+        assert app.palette.mode == .Dark
+        app.prefs.tuiThemeId = "default"
+        render(mut app, 80, 24)
+        assert app.palette.accent == present.Palette.default_dark().accent
+    }
+}
+
+test "times follow the format" {
+    assert clock_text(0, 5, false) == "12:05 AM"
+    assert clock_text(12, 0, false) == "12:00 PM"
+    assert clock_text(23, 59, false) == "11:59 PM"
+    assert clock_text(9, 7, true) == "09:07"
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        assert !app.shows_24h()
+        app.look.hours24 = true
+        assert app.shows_24h()
+        app.prefs.timestampFormat = "12-hour"
+        assert !app.shows_24h()
+        assert clock_time(0, true) == ""
+    }
+}
+
+test "numbers, diff defaults and resets" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        assert !app.settings_changed()
+        for _ in 0..40 { set_press(mut app, .More) }
+        assert app.prefs.sidebarThreadPreviewCount == MAX_THREAD_PREVIEW
+        for _ in 0..40 { set_press(mut app, .Fewer) }
+        assert app.prefs.sidebarThreadPreviewCount == MIN_THREAD_PREVIEW
+        set_press(mut app, .Flip(.DiffWrap))
+        set_press(mut app, .Flip(.DiffWhitespace))
+        assert app.diff.wrap && !app.diff.ignore_space
+        set_press(mut app, .Reset(.DiffWhitespace))
+        assert app.diff.ignore_space && app.diff.wrap
+        assert app.settings_changed()
+        let config = backend.CliConfig.default()
+        config.custom_models = ["mine"]
+        app.configure("codex", config)
+        set_press(mut app, .RestoreAll)
+        assert app.prefs == Preferences {} && !app.diff.wrap
+        assert app.config_of("codex").custom_models.is_empty()
+        assert !app.settings_changed()
+    }
+}
+
+test "the start folder is typed, pasted and used" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        assert app.prefs.project_start() == "~/"
+        app.open_main_view(.Settings)
+        set_press(mut app, .ProjectFolder)
+        press(mut app, .Char('/'))
+        press(mut app, .Char('w'))
+        press(mut app, .Char('x'))
+        press(mut app, .Backspace)
+        handle_paste(mut app, "ork/")
+        press(mut app, .Enter)
+        assert app.prefs.addProjectBaseDirectory == "/work/"
+        app.run_command("project.add")
+        assert app.project_entry.text == "/work/"
+    }
+}
+
+test "the keyboard reaches and flips a setting" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.open_main_view(.Settings)
+        render(mut app, 120, 60)
+        for _ in 0..30 {
+            if app.views.settings.controls.selected == set_hit(.Flip(.ConfirmArchive)) { break }
+            press(mut app, .Down)
+        }
+        press(mut app, .Enter)
+        assert app.prefs.confirmThreadArchive
+    }
+}
+
+test "archiving asks only when told to" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.prefs.confirmThreadArchive = true
+        right_click(mut app, "Beta")
+        click(mut app, " Archive ")
+        assert archived_items(app).is_empty()
+        assert render(mut app, 120, 40).contains("Archived threads move out")
+        press(mut app, .Enter)
+        assert archived_items(app).is_empty() && app.sidebar.popup == .None
+        right_click(mut app, "Beta")
+        click(mut app, " Archive ")
+        press(mut app, .Char('y'))
+        assert archived_items(app).len() == 1
+    }
+}
+
+test "deleting asks unless told not to, and projects always ask" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        app.prefs.confirmThreadDelete = false
+        let thread = SidebarItem.Thread(app.engine.model().threads[1].id.clone())
+        app.request_delete(thread)
+        assert app.sidebar.popup == .None && app.engine.model().threads.len() == 1
+        app.request_delete(.Project(app.selected_project.clone() ?? ""))
+        assert app.sidebar.popup is .Confirm { .. }
+    }
+}
+
+test "the archive view restores and deletes" {
+    provide { std.sys.Clock.Fixed } {
+        let app = two_threads()
+        let ids = app.engine.model().threads.map { t => t.id.clone() }
+        for id in ids { app.archive_item(.Thread(id.clone())) }
+        app.open_main_view(.Archive)
+        let text = render(mut app, 120, 40)
+        assert text.contains("Alpha") && text.contains("Beta") && text.contains("Archived now · Created")
+        assert footer_lines(app).any({ line => line.spans.any({ s => s.text.contains("Archive (2)") }) })
+        app.click_archive_view(.Restore(.Thread(ids[0].clone())))
+        assert app.views.current == .Archive && archived_items(app).len() == 1
+        app.click_archive_view(.Delete(.Thread(ids[1].clone())))
+        press(mut app, .Char('y'))
+        assert archived_items(app).is_empty() && app.engine.model().threads.len() == 1
+        assert render(mut app, 120, 40).contains("No archived threads")
+    }
+}
+
+test "buffered text waits for the next tool call or the end" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, first, _, a, _) = two_turns()
+        app.prefs.enableAssistantStreaming = false
+        app.apply_provider_event(of_turn(a, .AssistantDelta("one ")))
+        assert said_in(app, first) == "ask a"
+        app.apply_provider_event(of_turn(a, .Activity { tone: "tool", summary: "ran" }))
+        assert said_in(app, first) == "ask a|one "
+        app.apply_provider_event(of_turn(a, .AssistantDelta("two")))
+        assert said_in(app, first) == "ask a|one "
+        app.apply_provider_event(of_turn(a, .Completed))
+        assert said_in(app, first) == "ask a|one two"
+    }
+}
+
+test "a stop and a long answer show buffered text" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, first, second, a, b) = two_turns()
+        app.prefs.enableAssistantStreaming = false
+        app.apply_provider_event(of_turn(a, .AssistantDelta("half")))
+        app.stop_thread_turn(first)
+        assert said_in(app, first) == "ask a|half"
+        app.apply_provider_event(of_turn(b, .AssistantDelta(std.text.repeat("x", MAX_HELD_TEXT + 1))))
+        assert said_in(app, second).len() > MAX_HELD_TEXT
+        app.apply_provider_event(of_turn(b, .AssistantDelta("END")))
+        assert !said_in(app, second).contains("END")
+        app.release_all_text()
+        assert said_in(app, second).contains("END")
+    }
+}
+
+test "the first steps open the plan panel once" {
+    provide { std.sys.Clock.Fixed } {
+        for on in [true, false] {
+            let (app, _, _, _, b) = two_turns()
+            app.prefs.autoOpenPlanSidebar = on
+            let steps: Vec<provider.PlanStep> = [provider.PlanStep { text: "look", status: .InProgress }]
+            app.apply_provider_event(of_turn(b, .PlanUpdated { explanation: "", steps: steps.clone() }))
+            render(mut app, 160, 40)
+            assert app.plan_panel.open == on
+            app.plan_panel.open = false
+            app.apply_provider_event(of_turn(b, .PlanUpdated { explanation: "more", steps }))
+            render(mut app, 160, 40)
+            assert !app.plan_panel.open
+        }
+    }
+}
+
+test "the terminal's answers reach the palette as bytes" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.prefs.tuiThemeId = "terminal-match"
+        let screen = tui.TestApp.new<backend.ProviderEvent>(80, 24)
+        let heard: u64 = 0
+        for event in screen.feed_bytes(std.bytes.of_str("\u{1b}]10;rgb:1c1c/1c1c/1c1c\u{1b}\\\u{1b}]11;rgb:fafa/fafa/fafa\u{1b}\\\u{1b}]4;6;rgb:0000/8080/8080\u{1b}\\")) {
+            if app.hear_color(event) { heard += 1 }
+        }
+        assert heard == 3
+        render(mut app, 80, 24)
+        assert app.palette.mode == .Light
+        assert app.palette.accent == ui.tokens.PackedColor.rgb(0, 128, 128)
+    }
+}

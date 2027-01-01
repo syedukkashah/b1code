@@ -1,0 +1,46 @@
+// "Archive confirmation" and "Delete confirmation": whether archiving and deleting threads ask first, and
+// the question before archiving. Ported from t1code `handleThreadContextAction` and `confirmDeleteThread`.
+// Removing a project always asks.
+namespace app
+
+fn AppState.request_archive(mut app: AppState, item: SidebarItem) needs { std.sys.Clock } {
+    if item is .Project(_) || !app.prefs.confirmThreadArchive { return app.archive_item(item) }
+    // The answer starts on Cancel.
+    app.sidebar.popup = .ConfirmArchive { item: item.clone(), yes: false }
+}
+
+fn AppState.request_delete(mut app: AppState, item: SidebarItem) needs { std.sys.Clock } {
+    if item is .Project(_) || app.prefs.confirmThreadDelete { return app.confirm_delete(item) }
+    app.answer_delete(item, true)
+}
+
+fn AppState.answer_archive(mut app: AppState, item: SidebarItem, yes: bool) needs { std.sys.Clock } {
+    app.sidebar.popup = .None
+    if yes { app.archive_item(item) }
+}
+
+fn handle_archive_question(mut app: AppState, item: SidebarItem, yes: bool, key: Key) needs { std.sys.Clock } {
+    match key.code {
+        .Esc | .Char('n') | .Char('N') => app.answer_archive(item, false)
+        .Char('y') | .Char('Y') => app.answer_archive(item, true)
+        .Left | .Right | .Tab | .BackTab => { app.sidebar.popup = .ConfirmArchive { item: item.clone(), yes: !yes } }
+        .Enter => app.answer_archive(item, yes)
+        _ => ()
+    }
+}
+
+fn draw_archive_question(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, item: SidebarItem, yes: bool, screen_width: u64) {
+    let palette = app.palette
+    let width = dialog_width(CONFIRM_WIDTH, screen_width)
+    let inner = sub_sat(width, 2)
+    let question = if item is .Threads(ids) { "Archive ${count_threads(ids.len())}?" } else { "Archive thread \"${item_title(app, item) ?? ""}\"?" }
+    let lines: Vec<Line> = []
+    for row in wrap_cells(question, inner) { lines.push(line_of(span(row, palette.text))) }
+    lines.push(blank_line())
+    for row in wrap_cells("Archived threads move out of the project sidebar and can be restored from Archive.", inner) {
+        lines.push(line_of(span(row, palette.muted)))
+    }
+    lines.push(blank_line())
+    lines.push(answer_row("Cancel", "Archive", yes, inner, palette, .ConfirmButton(false), .ConfirmButton(true)))
+    show_dialog(mut app, mut v, "sidebar-confirm", lines, width)
+}

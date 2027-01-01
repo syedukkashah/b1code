@@ -52,7 +52,7 @@ fn report_logins(
 /// ends the terminal drawer's shells.
 pub fn run_interactive() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
-    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.Approvals, backend.FallbackProvider, HeldKeys, Pty, PtyNews, terminal.TermWakeSys,
+    terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.Approvals, backend.FallbackProvider, HeldKeys, SystemClockFormat, OwnProcess, Pty, PtyNews, terminal.TermWakeSys,
     std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, tls.Tls,
 } {
     let settings = load_settings(input.resolve_tui_paths_from_process().home_dir)
@@ -64,6 +64,8 @@ pub fn run_interactive() -> u8 needs {
     app.attach_drafts(input.resolve_tui_paths_from_process().home_dir)
     app.attach_keybindings(input.resolve_tui_paths_from_process().home_dir)
     app.attach_preferences(input.resolve_tui_paths_from_process().home_dir)
+    app.look.hours24 = SystemClockFormat.is_24h() != 0
+    app.views.settings.machine = machine_name(env_or("COMPUTERNAME", env_or("HOSTNAME", "")))
     // Capturing the mouse takes text selection from the terminal, which then needs Shift held (Option
     // in iTerm2, Fn in Terminal.app). `B1CODE_MOUSE=0` gives it back.
     let config = tui.RunConfig { title: "b1code", mouse: env_or("B1CODE_MOUSE", "1") != "0", tick_ms: TICK_MS }
@@ -129,6 +131,15 @@ pub fn run_interactive() -> u8 needs {
     let editor_reports = std.sync.Channel.new<str>(0)
     defer std.sync.Channel.release(move editor_reports)
 
+    let diagnostics = DiagnosticsSetup {
+        data_dir: if app.store.is_some() { Option<str>.Some(input.resolve_tui_paths_from_process().home_dir) } else { .None },
+        system_root: images.system_root.clone(),
+    }
+    let diagnostics_jobs = std.sync.Channel.new<DiagnosticsJob>(0)
+    defer std.sync.Channel.release(move diagnostics_jobs)
+    let diagnostics_reports = std.sync.Channel.new<DiagnosticsReport>(0)
+    defer std.sync.Channel.release(move diagnostics_reports)
+
     let waker = wake.waker()
     let status = scope {
         let worker = fork { run_turns(turns, desk, events, snapshots, diff_reports) }
@@ -144,6 +155,7 @@ pub fn run_interactive() -> u8 needs {
         let namer = fork { run_branch_names(snapshots, branch_names, branch_reports) }
         let updater = fork { provide { http.ClientFetch(http.ClientFetchConfig.default()), NpmRegistry } { run_provider_updates(path_list, update_jobs, update_reports) } }
         let opener = fork { run_editor_jobs(path_list, editor_jobs, editor_reports) }
+        let inspector = fork { run_diagnostics(diagnostics, diagnostics_jobs, diagnostics_reports) }
         let status = tui.run(
             mut rt, mut app, config, wake, events,
             { mut app, mut v =>
@@ -158,6 +170,8 @@ pub fn run_interactive() -> u8 needs {
                 app.sync_provider_updates(update_jobs, update_reports)
                 app.drain_copies(copied)
                 app.sync_editor(editor_jobs, editor_reports)
+                app.sync_diagnostics(diagnostics_jobs, diagnostics_reports)
+                app.ask_terminal_colors()
                 if app.sync_workspace(branch_jobs, branch_names, branch_reports) {
                     app.save()
                     app.send_turn_requests(turns, desk)
@@ -213,6 +227,8 @@ pub fn run_interactive() -> u8 needs {
         std.sync.Channel.close(update_reports)
         std.sync.Channel.close(editor_jobs)
         std.sync.Channel.close(editor_reports)
+        std.sync.Channel.close(diagnostics_jobs)
+        std.sync.Channel.close(diagnostics_reports)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move logins)
         std.tasks.Task.cancel(move shells)
@@ -226,6 +242,7 @@ pub fn run_interactive() -> u8 needs {
         std.tasks.Task.cancel(move namer)
         std.tasks.Task.cancel(move updater)
         std.tasks.Task.cancel(move opener)
+        std.tasks.Task.cancel(move inspector)
         status
     }
     // Nothing refers to the copies of images that were not sent.
@@ -278,10 +295,11 @@ fn on_terminal_event(
         let (shift, ctrl, _) = held_modifiers()
         let held = click_mods(mods, shift, ctrl)
         if !handle_mouse_with(mut app, kind, button, col.to_u64(), row.to_u64(), held) { return .None }
-    } else {
+    } else if app.hear_color(event) { return .Redraw } else {
         return .None
     }
     app.send_turn_requests(turns, desk)
+    if app.should_quit { app.release_all_text() }
     if app.should_quit { .Quit } else { .Redraw }
 }
 

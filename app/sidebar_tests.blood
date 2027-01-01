@@ -21,7 +21,7 @@ test "keys open the menus and cancel is the default answer" {
     }
 }
 
-test "the palette reaches both menus and the archived list" {
+test "the palette reaches both menus and the Archive view" {
     provide { std.sys.Clock.Fixed } {
         let app = two_threads()
         app.run_command("project.menu")
@@ -34,15 +34,14 @@ test "the palette reaches both menus and the archived list" {
         assert !render_text(mut app, 120, 40).contains("Alpha")
 
         app.run_command("archived.show")
-        press(mut app, .Enter)
-        press(mut app, .Enter)
+        assert app.views.current == .Archive
+        app.click_archive_view(.Restore(.Project(app.engine.model().projects[0].id.clone())))
         assert !app.engine.model().projects[0].archived
         assert app.selected_project.is_some()
 
         app.run_command("thread.menu")
         assert app.status == Option.Some("No thread selected")
-        app.run_command("archived.show")
-        assert app.status == Option.Some("Nothing is archived")
+        assert render_text(mut app, 120, 40).contains("No archived threads")
     }
 }
 
@@ -127,7 +126,7 @@ test "popups render at tiny sizes" {
             render(mut app, size.0, size.1)
             app.confirm_delete(item)
             render(mut app, size.0, size.1)
-            app.open_archived()
+            app.sidebar.popup = .ConfirmArchive { item: item.clone(), yes: true }
             render(mut app, size.0, size.1)
         }
     }

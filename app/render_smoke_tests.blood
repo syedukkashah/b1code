@@ -46,6 +46,7 @@ test "renders tiny sizes without trapping" {
 test "renders mid stream conversation" {
     provide { std.sys.Clock.Fixed, NoProcess, MockProvider, backend.DenyApprovals } {
         let app = demo()
+        app.prefs.enableAssistantStreaming = true
         app.composer = "explain the projector"
         app.submit_composer()
         let .Some(turn) = app.take_pending() else { assert false; return }
@@ -109,6 +110,7 @@ test "renders slash menu in composer" {
 test "the end of a wrapped reply stays in view" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
+        app.prefs.enableAssistantStreaming = true
         app.composer = "go"
         app.submit_composer()
         app.apply_provider_event(.AssistantDelta("${std.text.repeat("word ", 600)}LAST"))
@@ -121,6 +123,7 @@ test "the end of a wrapped reply stays in view" {
 test "shrinking the window keeps a followed timeline at the bottom" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
+        app.prefs.enableAssistantStreaming = true
         app.composer = "go"
         app.submit_composer()
         app.apply_provider_event(.AssistantDelta("${std.text.repeat("word ", 600)}LAST"))
@@ -142,6 +145,7 @@ test "the composer shows the mode the next turn will use" {
 test "control sequences in a reply are not drawn" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
+        app.prefs.enableAssistantStreaming = true
         app.composer = "go"
         app.submit_composer()
         app.apply_provider_event(.AssistantDelta("a\u{1b}[2Jb"))

@@ -67,6 +67,7 @@ fn AppState.attach_preferences(mut app: AppState, data_dir: str) needs { std.sys
     }
     app.prefs = read.normalized()
     app.prefs_store = .Some(PreferencesStore { path, saved: app.prefs.clone() })
+    app.apply_preferences()
 }
 
 /// Write the preferences if they changed. A failed write is tried again after the next change.
@@ -80,4 +81,16 @@ fn AppState.save_preferences(mut app: AppState) needs { std.sys.Fs } {
         }
     }
     app.prefs_store = .Some(next)
+}
+
+/// What the prompt for a new project starts with.
+fn Preferences.project_start(p: Preferences) -> str {
+    let base = p.addProjectBaseDirectory.trim()
+    if base.is_empty() { "~/" } else { base.clone() }
+}
+
+/// Give the diff view its defaults. Its own keys change them until the next start.
+fn AppState.apply_preferences(mut app: AppState) {
+    app.diff.wrap = app.prefs.diffWordWrap
+    app.diff.ignore_space = app.prefs.diffIgnoreWhitespace
 }

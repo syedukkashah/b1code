@@ -286,6 +286,7 @@ fn read_thread(thread: WireThread) -> orchestration.Thread {
         latest_turn: read_turn(thread),
         session: if thread.session is .Some(session) { .Some(read_session(session, kind, instance)) } else { .None },
         archived: thread.archivedAt.is_some(),
+        archived_at: iso_ms(thread.archivedAt ?? ""),
         created_at: iso_ms(thread.createdAt),
         updated_at: iso_ms(thread.updatedAt),
     }
@@ -357,7 +358,7 @@ fn wire_command_request(id: u64, command: str) -> str {
 }
 
 /// `command` for the server, or `.None` if the server has no such command.
-fn wire_command(command: orchestration.Command, command_id: str, now: u64, images: Vec<Attachment> = []) -> Option<str> {
+fn wire_command(command: orchestration.Command, command_id: str, now: u64, images: Vec<Attachment> = [], streaming: bool = true) -> Option<str> {
     let o = WireObject {}
     o.put("commandId", command_id)
     match command {
@@ -437,7 +438,7 @@ fn wire_command(command: orchestration.Command, command_id: str, now: u64, image
                 selection.put("model", model)
                 o.raw("modelSelection", selection.done())
             }
-            o.put("assistantDeliveryMode", "streaming")
+            o.put("assistantDeliveryMode", if streaming { "streaming" } else { "buffered" })
             o.put("runtimeMode", runtime_mode.label())
             o.put("interactionMode", interaction_mode.label())
             o.put("createdAt", iso_time(now))

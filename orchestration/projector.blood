@@ -58,7 +58,10 @@ pub fn project(mut model: ReadModel, event: Event) {
             model.threads.retain { t => t.id != thread_id }
         }
         .ThreadArchived { thread_id } => {
-            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () => thread.archived = true }
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                thread.archived = true
+                thread.archived_at = at
+            }
         }
         .ThreadUnarchived { thread_id } => {
             with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () => thread.archived = false }

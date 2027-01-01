@@ -1,27 +1,111 @@
-// The Archive view. A stub: main_view.blood routes to these functions, the contents are still to come.
+// The Archive view: archived threads by project, with buttons to restore or delete them. Ported from
+// t1code `ArchivedThreadsPanel`. b1code can archive projects too; those come last, in a section of
+// their own, and their threads come back with them.
 namespace app
 
 pub struct ArchiveView {
     /// The first body row shown.
     pub scroll: u64 = 0,
+    controls: ViewControls = ViewControls {},
 }
 
 /// What a cell of this view stands for; draw it as `hit: .View(.Archive(..))`.
 @derive(Eq, Show)
-pub enum ArchiveViewHit { Row(u64) }
+pub enum ArchiveViewHit { Restore(SidebarItem), Delete(SidebarItem) }
 
 /// Called each time the view opens.
-fn AppState.open_archive_view(mut app: AppState) needs { std.sys.Clock } { app.views.archive.scroll = 0 }
+fn AppState.open_archive_view(mut app: AppState) needs { std.sys.Clock } {
+    app.views.archive = ArchiveView {}
+}
+
+fn ago_label(at: u64, now: u64) -> str {
+    let ago = relative_time(at, now)
+    if ago == "now" || ago.is_empty() { "now" } else { "$ago ago" }
+}
+
+fn archive_row(title: str, description: str, item: SidebarItem, width: u64, p: present.Palette, mut rows: Vec<Line>) {
+    settings_row(SettingsItem {
+        title: one_row(title), description: description.clone(),
+        control: [
+            settings_button("Unarchive", .Inset, p, .View(.Archive(.Restore(item.clone())))), span(" ", p.text),
+            settings_button("Delete", .Inset, p, .View(.Archive(.Delete(item.clone())))),
+        ],
+    }, width, p, mut rows)
+}
+
+/// When a thread was archived. An event log of before b1code noted it gives the last change.
+fn archive_time(thread: orchestration.Thread) -> u64 { if thread.archived_at > 0 { thread.archived_at } else { thread.updated_at } }
+
+/// The archived threads that are listed, the last archived first.
+fn archived_threads(app: AppState) -> Vec<str> {
+    let keys: Vec<(u64, str)> = []
+    for item in archived_items(app) {
+        if item is .Thread(id) && app.engine.model().thread(id) is .Some(thread) { keys.push((archive_time(thread), id.clone())) }
+    }
+    keys.sort_by { a, b => if a.0 == b.0 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } }
+    keys.map { key => key.1.clone() }
+}
+
+fn AppState.archive_rows(app: AppState, width: u64, now: u64) -> Vec<Line> {
+    let p = app.palette
+    let rows: Vec<Line> = []
+    let model = app.engine.model()
+    let threads = archived_threads(app)
+    let projects: Vec<str> = []
+    for id in threads {
+        if model.thread(id) is .Some(thread) && !projects.contains(thread.project_id) { projects.push(thread.project_id.clone()) }
+    }
+    for project_id in projects {
+        settings_section(if model.project(project_id) is .Some(project) { one_row(project.title) } else { "Unknown project" }, p, mut rows)
+        for id in threads {
+            let .Some(thread) = model.thread(id) else { continue }
+            if thread.project_id != project_id { continue }
+            let description = "Archived ${ago_label(archive_time(thread), now)} · Created ${ago_label(thread.created_at, now)}"
+            archive_row(thread.title, description, .Thread(id.clone()), width, p, mut rows)
+        }
+        end_settings_section(mut rows)
+    }
+    let titled = false
+    for project in model.projects {
+        if !project.archived { continue }
+        if !titled { settings_section("Archived projects", p, mut rows) }
+        titled = true
+        archive_row(project.title, "${count_threads(model.threads.filter({ t => t.project_id == project.id }).len())} · ${plain(project.workspace_root)}", .Project(project.id.clone()), width, p, mut rows)
+    }
+    if titled { end_settings_section(mut rows) }
+    if rows.is_empty() {
+        settings_section("Archived threads", p, mut rows)
+        settings_row(SettingsItem {
+            title: "No archived threads", description: "Archived threads will appear here.", control: [span("\u{f0256}", p.muted)],
+        }, width, p, mut rows)
+    }
+    rows
+}
 
 /// The view's rows; the router cuts or pads them to `width` by `height` cells.
 fn AppState.draw_archive_view(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
-    [line_of(span("Archive is not available yet.", app.palette.subtle))]
+    let rows = app.archive_rows(width, now_ms())
+    app.views.archive.controls.show(rows, mut app.views.archive.scroll, height, app.palette)
 }
 
 /// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
-fn AppState.key_archive_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } { false }
+fn AppState.key_archive_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    match app.views.archive.controls.key(key, mut app.views.archive.scroll) {
+        .Unused => false
+        .Used => true
+        .Press(hit) => {
+            if hit is .View(.Archive(part)) { app.click_archive_view(part) }
+            true
+        }
+    }
+}
 
-fn AppState.click_archive_view(mut app: AppState, hit: ArchiveViewHit) needs { std.sys.Clock } {}
+fn AppState.click_archive_view(mut app: AppState, hit: ArchiveViewHit) needs { std.sys.Clock } {
+    match hit {
+        .Restore(item) => app.unarchive_item(item)
+        .Delete(item) => app.confirm_delete(item)
+    }
+}
 
 /// Drawing must clamp the position.
 fn AppState.wheel_archive_view(mut app: AppState, up: bool) {

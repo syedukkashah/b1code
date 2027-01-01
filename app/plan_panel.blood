@@ -8,7 +8,8 @@ const IMPLEMENT_PREFIX: str = "PLEASE IMPLEMENT THIS PLAN:\n"
 /// Below this width the panel takes the conversation's place instead of standing next to it.
 const PLAN_MIN_COLUMNS: u64 = 60
 
-pub struct PlanPanel { pub open: bool = false, scroll: u64 = 0 }
+/// `opened_for` is the turn that last opened it by itself (turn_output.blood).
+pub struct PlanPanel { pub open: bool = false, scroll: u64 = 0, opened_for: str = "" }
 
 fn plan_prompt(markdown: str) -> str { "$IMPLEMENT_PREFIX${markdown.trim()}" }
 
@@ -151,12 +152,12 @@ fn plan_rows(thread: Option<view orchestration.Thread>, width: u64, palette: pre
 }
 
 /// The whole panel, exactly `width` by `height` cells.
-fn plan_panel_block(mut app: AppState, width: u64, height: u64, now: u64) -> Vec<Line> {
+fn plan_panel_block(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
     let palette = app.palette
     let inner = sub_sat(width, 3)
     let head: Vec<Span> = [Span { text: " PLAN ", fg: palette.info }]
     if app.active_thread() is .Some(thread) {
-        if thread.active_tasks() is .Some(tasks) { head.push(span(relative_time(tasks.updated_at, now), palette.subtle)) }
+        if thread.active_tasks() is .Some(tasks) { head.push(span(clock_time(tasks.updated_at, app.shows_24h()), palette.subtle)) }
     }
     let title = fit_line(Line { spans: head }, sub_sat(width, 4), palette.main)
     title.spans.push(Span { text: " ✕ ", fg: palette.muted, bg: palette.main, hit: .PlanPanel })
@@ -182,9 +183,9 @@ fn plan_panel_block(mut app: AppState, width: u64, height: u64, now: u64) -> Vec
 }
 
 /// A proposed plan in the timeline: as written, without rendering its markdown.
-fn plan_lines(plan: orchestration.ProposedPlan, width: u64, now: u64, palette: present.Palette, mut lines: Vec<Line>) {
+fn plan_lines(plan: orchestration.ProposedPlan, width: u64, hours24: bool, palette: present.Palette, mut lines: Vec<Line>) needs { std.sys.Clock } {
     let bg = palette.surface_plan
-    let rows: Vec<Line> = [blank_line(), line_of(span(" plan · ${relative_time(plan.created_at, now)}", palette.success)), blank_line()]
+    let rows: Vec<Line> = [blank_line(), line_of(span(" plan · ${clock_time(plan.created_at, hours24)}", palette.success)), blank_line()]
     for raw in plain(plan.markdown).split("\n") {
         for row in wrap_cells(raw, sub_sat(width, 2)) { rows.push(line_of(span(" $row", palette.text))) }
     }

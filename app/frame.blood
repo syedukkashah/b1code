@@ -33,7 +33,7 @@ fn header_lines(app: AppState, width: u64, height: u64) -> Vec<Line> {
     }
     left.push(span(present.truncate_title_for_display(view_title ?? title, room), palette.text))
     if view_title.is_some() {
-        return framed_header(left, [], width, height, palette)
+        return framed_header(left, if app.views.current == .Settings { app.restore_button() } else { [] }, width, height, palette)
     }
 
     if layout.show_header_project_badge && app.selected_project is .Some(id) && app.engine.model().project(id) is .Some(project) {

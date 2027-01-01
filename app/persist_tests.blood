@@ -68,6 +68,7 @@ test "a turn that was running restores as interrupted" {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let first = launch(temp.path(), "/work/demo")
+        first.prefs.enableAssistantStreaming = true
         send(mut first, "go")
         stream(mut first, .SessionReady { session_id: .Some("sess-1") })
         stream(mut first, .AssistantDelta("partial"))

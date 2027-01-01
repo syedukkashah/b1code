@@ -1,0 +1,49 @@
+// "Assistant output" and "Auto-open task panel". Buffered text is shown when the agent finishes a part of
+// its answer: at its next tool call, question or plan, or at the turn's end. Ported from t1code's
+// server (`ProviderRuntimeIngestion.ts`).
+namespace app
+
+/// Longer text is shown before the part is finished.
+const MAX_HELD_TEXT: u64 = 24_000
+/// The task panel does not open by itself where it would cover the conversation.
+const AUTO_OPEN_COLUMNS: u16 = 100
+
+/// Hold back `delta` of the turn at `index`, if answers are buffered. Returns whether it did.
+fn AppState.hold_text(mut app: AppState, index: u64, delta: str) -> bool needs { std.sys.Clock } {
+    if app.prefs.enableAssistantStreaming && app.active_turns[index].held_text.is_empty() { return false }
+    app.active_turns[index].held_text.push(delta)
+    if app.prefs.enableAssistantStreaming || app.active_turns[index].held_text.len() > MAX_HELD_TEXT { app.release_text(index) }
+    true
+}
+
+/// Show the text held back for the turn at `index`.
+fn AppState.release_text(mut app: AppState, index: u64) needs { std.sys.Clock } {
+    let delta = std.mem.replace(mut app.active_turns[index].held_text, "")
+    if delta.is_empty() { return }
+    let thread_id = app.active_turns[index].thread_id.clone()
+    let turn_id = app.active_turns[index].turn_id.clone()
+    let message_id = app.active_turns[index].assistant_message_id.clone()
+    app.active_turns[index].assistant_started = true
+    app.dispatch(.ThreadMessageAssistantDelta { thread_id: thread_id.clone(), message_id, turn_id, delta })
+    if app.is_selected(thread_id) { app.timeline_scroll = SCROLL_BOTTOM }
+}
+
+/// Open the plan panel when the running turn on screen gets its first steps. Closed by the user it stays
+/// closed for that turn.
+fn AppState.auto_open_tasks(mut app: AppState) {
+    if !app.prefs.autoOpenPlanSidebar { return }
+    let turn_id = {
+        let .Some(thread) = app.active_thread() else { return }
+        if !thread.is_running() { return }
+        let .Some(tasks) = thread.active_tasks() else { return }
+        tasks.turn_id.clone()
+    }
+    if app.plan_panel.opened_for == turn_id { return }
+    app.plan_panel.opened_for = turn_id
+    if app.viewport_columns >= AUTO_OPEN_COLUMNS { app.plan_panel.open = true }
+}
+
+/// Before quitting: what was held back must reach the event log.
+fn AppState.release_all_text(mut app: AppState) needs { std.sys.Clock } {
+    for index in 0..app.active_turns.len() { app.release_text(index) }
+}

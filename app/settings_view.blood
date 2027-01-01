@@ -1,27 +1,299 @@
-// The Settings view. A stub: main_view.blood routes to these functions, the contents are still to come.
+// The Settings view: t1code's General section, in its order and with its texts, and About. The settings
+// are in `app.prefs` (preferences.blood); this view and the features that use one read them there.
 namespace app
+
+/// b1code has no releases yet.
+const APP_VERSION: str = "unreleased"
 
 pub struct SettingsView {
     /// The first body row shown.
     pub scroll: u64 = 0,
+    controls: ViewControls = ViewControls {},
+    /// The start folder is being typed.
+    editing: bool = false,
+    /// The open select and its lit row.
+    select: SettingsField = .Theme,
+    select_index: u64 = 0,
+    /// This computer, for About.
+    machine: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsField {
+    Theme, ConfirmArchive, ThemePreset, TimeFormat, DiffWrap, DiffWhitespace, VisibleThreads, AssistantOutput, AutoOpenPanel,
+    NewThreads, ProjectFolder, ConfirmDelete,
 }
 
 /// What a cell of this view stands for; draw it as `hit: .View(.Settings(..))`.
 @derive(Eq, Show)
-pub enum SettingsViewHit { Row(u64) }
+pub enum SettingsViewHit {
+    /// Open a select, or close it.
+    Select(SettingsField), Flip(SettingsField), Reset(SettingsField),
+    /// One visible thread more or less.
+    More, Fewer, ProjectFolder, RestoreAll,
+}
+
+/// This computer as About names it.
+fn machine_name(host: str) -> str {
+    let system = match std.os.target() { .Windows => "windows", .MacOs => "darwin", _ => "linux" }
+    if host.is_empty() { system } else { "$host · $system" }
+}
+
+fn set_hit(hit: SettingsViewHit) -> Hit { .View(.Settings(hit.clone())) }
+
+// --- The choices ---
+
+/// The values and labels of a select.
+fn settings_choices(field: SettingsField) -> Vec<(str, str)> {
+    match field {
+        .Theme => [("system", "System"), ("light", "Light"), ("dark", "Dark")]
+        .ThemePreset => [("default", "Default"), ("terminal-match", "Terminal Match")]
+        .TimeFormat => [("locale", "System default"), ("12-hour", "12-hour"), ("24-hour", "24-hour")]
+        .NewThreads => [("local", "Local"), ("worktree", "New worktree")]
+        _ => []
+    }
+}
+
+fn settings_select_title(field: SettingsField) -> str {
+    match field {
+        .Theme => "Theme"
+        .ThemePreset => "Theme preset"
+        .TimeFormat => "Time format"
+        _ => "New threads"
+    }
+}
+
+fn Preferences.chosen(p: Preferences, field: SettingsField) -> str {
+    match field {
+        .Theme => p.theme.clone()
+        .ThemePreset => p.tuiThemeId.clone()
+        .TimeFormat => p.timestampFormat.clone()
+        .NewThreads => p.defaultThreadEnvMode.clone()
+        _ => ""
+    }
+}
+
+fn Preferences.choose(mut p: Preferences, field: SettingsField, value: str) {
+    match field {
+        .Theme => { p.theme = value.clone() }
+        .ThemePreset => { p.tuiThemeId = value.clone() }
+        .TimeFormat => { p.timestampFormat = value.clone() }
+        .NewThreads => { p.defaultThreadEnvMode = value.clone() }
+        _ => ()
+    }
+}
+
+fn Preferences.is_on(p: Preferences, field: SettingsField) -> bool {
+    match field {
+        .ConfirmArchive => p.confirmThreadArchive
+        .DiffWrap => p.diffWordWrap
+        .DiffWhitespace => p.diffIgnoreWhitespace
+        .AssistantOutput => p.enableAssistantStreaming
+        .AutoOpenPanel => p.autoOpenPlanSidebar
+        .ConfirmDelete => p.confirmThreadDelete
+        _ => false
+    }
+}
+
+fn Preferences.set_on(mut p: Preferences, field: SettingsField, on: bool) {
+    match field {
+        .ConfirmArchive => { p.confirmThreadArchive = on }
+        .DiffWrap => { p.diffWordWrap = on }
+        .DiffWhitespace => { p.diffIgnoreWhitespace = on }
+        .AssistantOutput => { p.enableAssistantStreaming = on }
+        .AutoOpenPanel => { p.autoOpenPlanSidebar = on }
+        .ConfirmDelete => { p.confirmThreadDelete = on }
+        _ => ()
+    }
+}
+
+/// Put one setting back to its default.
+fn Preferences.reset(mut p: Preferences, field: SettingsField) {
+    let defaults = Preferences {}
+    match field {
+        .Theme | .ThemePreset | .TimeFormat | .NewThreads => p.choose(field, defaults.chosen(field))
+        .VisibleThreads => { p.sidebarThreadPreviewCount = defaults.sidebarThreadPreviewCount }
+        .ProjectFolder => { p.addProjectBaseDirectory = "" }
+        _ => p.set_on(field, defaults.is_on(field))
+    }
+}
+
+fn Preferences.is_changed(p: Preferences, field: SettingsField) -> bool {
+    let without = p.clone()
+    without.reset(field)
+    without != p
+}
+
+/// Whether any setting differs from its default, also those of the Providers view.
+fn AppState.settings_changed(app: AppState) -> bool {
+    let plain_prefs = Preferences { dismissedProviderUpdateNotificationKeys: app.prefs.dismissedProviderUpdateNotificationKeys.clone() }
+    if app.prefs != plain_prefs { return true }
+    let defaults = backend.CliSettings.default()
+    for kind in backend.configurable_providers() { if app.config_of(kind.id()) != defaults.get(kind.id()) { return true } }
+    app.registry.settings.instances().any { i => i.config.has_model_preferences() || !i.config.custom_models.is_empty() }
+}
+
+/// t1code's "Restore defaults". Added provider instances and closed notices stay.
+fn AppState.restore_default_settings(mut app: AppState) needs { std.sys.Clock } {
+    app.prefs = Preferences { dismissedProviderUpdateNotificationKeys: app.prefs.dismissedProviderUpdateNotificationKeys.clone() }
+    for hit in [ProvidersViewHit.ResetInstalls, ProvidersViewHit.ResetTextModel, ProvidersViewHit.ResetPreferences, ProvidersViewHit.ResetCustom] {
+        app.click_providers_view(hit)
+    }
+    app.apply_preferences()
+}
+
+// --- Drawing ---
 
 /// Called each time the view opens.
-fn AppState.open_settings_view(mut app: AppState) needs { std.sys.Clock } { app.views.settings.scroll = 0 }
+fn AppState.open_settings_view(mut app: AppState) needs { std.sys.Clock } {
+    app.views.settings.scroll = 0
+    app.views.settings.editing = false
+    app.views.settings.controls = ViewControls {}
+}
+
+fn AppState.select_control(app: AppState, field: SettingsField) -> Vec<Span> {
+    let chosen = app.prefs.chosen(field)
+    let label = ""
+    for choice in settings_choices(field) { if choice.0 == chosen { label = choice.1.clone() } }
+    let open = app.overlay == .SettingsSelect && app.views.settings.select == field
+    [settings_button("$label ▾", if open { .Active } else { .Inset }, app.palette, set_hit(.Select(field)))]
+}
+
+fn AppState.settings_rows(app: AppState, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let prefs = app.prefs
+    let rows: Vec<Line> = []
+    settings_section("General", p, mut rows)
+    let order: Vec<(SettingsField, str, str)> = [
+        (.Theme, "Theme", "Choose how T3 Code looks across the app."),
+        (.ConfirmArchive, "Archive confirmation", "Ask before moving a thread into Archive."),
+        (.ThemePreset, "Theme preset", "Default uses the built-in palette. Terminal Match derives colors from your terminal palette."),
+        (.TimeFormat, "Time format", "System default follows your browser or OS clock preference."),
+        (.DiffWrap, "Diff line wrapping", "Set whether the diff panel wraps long lines by default."),
+        (.DiffWhitespace, "Hide whitespace changes", "Set whether the diff panel ignores whitespace-only edits by default."),
+        (.VisibleThreads, "Visible threads", "Limit how many threads are shown for each expanded project."),
+        (.AssistantOutput, "Assistant output", "Show token-by-token output while a response is in progress."),
+        (.AutoOpenPanel, "Auto-open task panel", "Open plan and task details automatically when steps appear."),
+        (.NewThreads, "New threads", "Pick the default workspace mode for newly created draft threads."),
+        (.ProjectFolder, "Add project starts in", "Leave empty to use \"~/\" when the Add Project prompt opens."),
+        (.ConfirmDelete, "Delete confirmation", "Ask before deleting a thread and its chat history."),
+    ]
+    for entry in order {
+        let field = entry.0
+        let item = SettingsItem { title: entry.1.clone(), description: entry.2.clone() }
+        if prefs.is_changed(field) { item.reset = set_hit(.Reset(field)) }
+        let on = prefs.is_on(field)
+        let status = match field {
+            .ConfirmArchive | .AutoOpenPanel | .ConfirmDelete => if on { "Enabled" } else { "Disabled" }
+            .DiffWrap => if on { "Wrapped" } else { "Unwrapped" }
+            .DiffWhitespace => if on { "Hidden" } else { "Shown" }
+            .AssistantOutput => if on { "Streaming" } else { "Buffered" }
+            .VisibleThreads => "${prefs.sidebarThreadPreviewCount} per project"
+            _ => ""
+        }
+        if !status.is_empty() { item.status = [(status, p.subtle)] }
+        match field {
+            .Theme | .ThemePreset | .TimeFormat | .NewThreads => { item.control = app.select_control(field) }
+            .VisibleThreads => {
+                let count = prefs.sidebarThreadPreviewCount
+                item.control = [
+                    settings_button("-", if count <= MIN_THREAD_PREVIEW { .Disabled } else { .Plain }, p, set_hit(.Fewer)),
+                    span(" $count ", p.text),
+                    settings_button("+", if count >= MAX_THREAD_PREVIEW { .Disabled } else { .Plain }, p, set_hit(.More)),
+                ]
+            }
+            .ProjectFolder => {
+                item.children = settings_input(prefs.addProjectBaseDirectory, "~/", app.views.settings.editing, sub_sat(width, 2), p, set_hit(.ProjectFolder))
+            }
+            _ => { item.control = toggle_pill(on, p, set_hit(.Flip(field))) }
+        }
+        settings_row(item, width, p, mut rows)
+    }
+    end_settings_section(mut rows)
+
+    settings_section("About", p, mut rows)
+    settings_row(SettingsItem {
+        title: "Version", description: "Current application version.", control: [span(APP_VERSION, p.muted)],
+    }, width, p, mut rows)
+    let environment = if !app.remote.is_on() { "local · ${app.views.settings.machine}" } else if app.remote.link.environment is .Some(e) {
+        "${e.id} · ${e.label} · ${e.platform}"
+    } else { "Environment identity is still resolving." }
+    settings_row(SettingsItem {
+        title: "Environment", description: "Current local execution environment.", status: [(environment, p.subtle)],
+    }, width, p, mut rows)
+    end_settings_section(mut rows)
+    rows
+}
 
 /// The view's rows; the router cuts or pads them to `width` by `height` cells.
 fn AppState.draw_settings_view(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
-    [line_of(span("Settings is not available yet.", app.palette.subtle))]
+    let rows = app.settings_rows(width)
+    app.views.settings.controls.show(rows, mut app.views.settings.scroll, height, app.palette)
 }
 
-/// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
-fn AppState.key_settings_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } { false }
+/// The header's button that restores the defaults, lit when there is something to restore.
+fn AppState.restore_button(app: AppState) -> Vec<Span> {
+    let changed = app.settings_changed()
+    let button = settings_button("↺", if changed { .Active } else { .Disabled }, app.palette, set_hit(.RestoreAll))
+    // The button's own margin, and the header's.
+    [Span { text: std.text.repeat(" ", TOOLBAR_CELLS - 5) }, button, Span { text: "  " }]
+}
 
-fn AppState.click_settings_view(mut app: AppState, hit: SettingsViewHit) needs { std.sys.Clock } {}
+// --- Keys, clicks and text ---
+
+/// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
+fn AppState.key_settings_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    if app.views.settings.editing {
+        match key.code {
+            .Esc | .Enter => { app.views.settings.editing = false }
+            .Tab | .BackTab | .Up | .Down => {
+                app.views.settings.editing = false
+                let next = Key { code: if key.code == .Up || key.code == .BackTab { .Up } else { .Down } }
+                let _ = app.views.settings.controls.key(next, mut app.views.settings.scroll)
+            }
+            .Backspace => { app.prefs.addProjectBaseDirectory = without_last_char(app.prefs.addProjectBaseDirectory) }
+            .Char(c) => {
+                // AltGr characters arrive with Ctrl and Alt both set.
+                if key.ctrl && !key.alt { return false }
+                push_scalar(mut app.prefs.addProjectBaseDirectory, c)
+            }
+            _ => ()
+        }
+        return true
+    }
+    match app.views.settings.controls.key(key, mut app.views.settings.scroll) {
+        .Unused => false
+        .Used => true
+        .Press(hit) => {
+            if hit is .View(.Settings(part)) { app.click_settings_view(part) }
+            true
+        }
+    }
+}
+
+fn AppState.click_settings_view(mut app: AppState, hit: SettingsViewHit) needs { std.sys.Clock } {
+    app.views.settings.editing = hit is .ProjectFolder
+    match hit {
+        .Select(field) => {
+            let chosen = app.prefs.chosen(field)
+            app.views.settings.select = field
+            app.views.settings.select_index = settings_choices(field).find_index({ c => c.0 == chosen }) ?? 0
+            app.overlay = .SettingsSelect
+        }
+        .Flip(field) => {
+            app.prefs.set_on(field, !app.prefs.is_on(field))
+            if field == .DiffWrap || field == .DiffWhitespace { app.apply_preferences() }
+        }
+        .Reset(field) => {
+            app.prefs.reset(field)
+            if field == .DiffWrap || field == .DiffWhitespace { app.apply_preferences() }
+        }
+        .More => { app.prefs.sidebarThreadPreviewCount = std.num.min(app.prefs.sidebarThreadPreviewCount + 1, MAX_THREAD_PREVIEW) }
+        .Fewer => { app.prefs.sidebarThreadPreviewCount = std.num.max(sub_sat(app.prefs.sidebarThreadPreviewCount, 1), MIN_THREAD_PREVIEW) }
+        .ProjectFolder => ()
+        .RestoreAll => app.restore_default_settings()
+    }
+}
 
 /// Drawing must clamp the position.
 fn AppState.wheel_settings_view(mut app: AppState, up: bool) {
@@ -29,4 +301,45 @@ fn AppState.wheel_settings_view(mut app: AppState, up: bool) {
 }
 
 /// Pasted text without line breaks.
-fn AppState.paste_settings_view(mut app: AppState, text: str) {}
+fn AppState.paste_settings_view(mut app: AppState, text: str) {
+    if app.views.settings.editing { app.prefs.addProjectBaseDirectory.push(text) }
+}
+
+// --- The select's menu ---
+
+fn handle_settings_select(mut app: AppState, key: Key) {
+    let count = settings_choices(app.views.settings.select).len()
+    match key.code {
+        .Up => { app.views.settings.select_index = sub_sat(app.views.settings.select_index, 1) }
+        .Down => { app.views.settings.select_index = std.num.min(app.views.settings.select_index + 1, sub_sat(count, 1)) }
+        .Enter => app.choose_setting(app.views.settings.select_index)
+        .Esc => { app.overlay = .None }
+        _ => ()
+    }
+}
+
+fn AppState.choose_setting(mut app: AppState, index: u64) {
+    let field = app.views.settings.select
+    let choices = settings_choices(field)
+    app.overlay = .None
+    if index < choices.len() { app.prefs.choose(field, choices[index].0) }
+}
+
+fn draw_settings_select(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) {
+    let palette = app.palette
+    let field = app.views.settings.select
+    let choices = settings_choices(field)
+    let chosen = app.prefs.chosen(field)
+    let title = settings_select_title(field)
+    let width = std.num.max(14, cells(title) + 2)
+    for choice in choices { width = std.num.max(width, cells(choice.1) + 6) }
+    let lines: Vec<Line> = [line_of(span(title, palette.subtle)), blank_line()]
+    for i in 0..choices.len() {
+        let on = i == app.views.settings.select_index
+        let row = choice_row(if choices[i].0 == chosen { CHECK_GLYPH } else { " " }, choices[i].1, "", on, palette, .MenuItem(i))
+        lines.push(fit_line(row, sub_sat(width, 2), if on { palette.control_active } else { palette.popup }))
+    }
+    let screen = v.width().to_u64()
+    let (x, y) = app.hits.cell(set_hit(.Select(field))) ?? (sub_sat(screen, width + 2), 3)
+    show_panel(mut app, mut v, "settings-select", panel(lines, width, palette), x, y + 1)
+}

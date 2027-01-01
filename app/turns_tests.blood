@@ -22,6 +22,7 @@ fn send_in(mut app: AppState, thread_id: str, text: str) -> str needs { std.sys.
 /// An app with the turns "a" and "b" running in two threads; the second one is selected.
 fn two_turns() -> (AppState, str, str, str, str) needs { std.sys.Clock } {
     let app = demo()
+    app.prefs.enableAssistantStreaming = true
     let project = app.selected_project.clone() ?? ""
     let first = app.create_thread(project) ?? ""
     let second = app.create_thread(project) ?? ""

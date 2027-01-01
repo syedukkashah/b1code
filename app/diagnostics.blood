@@ -1,0 +1,350 @@
+// What the Diagnostics view reads in local mode: the processes b1code started, and its trace file. Ported
+// from t1code `apps/server/src/diagnostics`. Everything here runs on a worker, never on the UI's task.
+namespace app
+
+const TRACE_FILE: str = "traces.ndjson"
+/// The trace file is kept twice: when it is this long it replaces the older one.
+const TRACE_MAX_BYTES: u64 = 2_000_000
+const SLOW_SPAN_MS: f64 = 1000.0
+const PROCESS_QUERY_NS: u64 = 15_000_000_000
+const PROCESS_QUERY_BYTES: u64 = 4_000_000
+const TRACE_TOP: u64 = 10
+const PS_ARGS: str = "pid=,ppid=,pgid=,stat=,pcpu=,rss=,etime=,command="
+
+pub shareable extern service OwnProcess {
+    fn pid() -> u32 = "b1_own_pid"
+    /// Interrupt or kill a process; Windows can only kill. Returns 0, or an error number.
+    fn signal(pid: u32, kill: i32) -> i32 = "b1_signal"
+}
+
+// --- The results, with the names of t1code's contracts, so that a server's answer decodes too ---
+
+@derive(std.Json, Eq, Show)
+struct DiagnosticsProblem { message: str = "" }
+
+@derive(std.Json, Eq, Show)
+struct ProcessEntry { pid: u64, status: str = "", cpuPercent: f64 = 0.0, rssBytes: u64 = 0, command: str = "", depth: u64 = 0 }
+
+@derive(std.Json, Eq, Show)
+struct ProcessReport {
+    serverPid: u64 = 0,
+    readAt: str = "",
+    processCount: u64 = 0,
+    totalRssBytes: u64 = 0,
+    totalCpuPercent: f64 = 0.0,
+    processes: Vec<ProcessEntry> = [],
+    error: Option<DiagnosticsProblem> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+struct TraceSummary { name: str, count: u64 = 0, averageDurationMs: f64 = 0.0, maxDurationMs: f64 = 0.0 }
+
+@derive(std.Json, Eq, Show)
+struct TraceFailure { name: str, cause: str = "", durationMs: f64 = 0.0, endedAt: str = "" }
+
+@derive(std.Json, Eq, Show)
+struct TraceLog { spanName: str, level: str = "", message: str = "", seenAt: str = "" }
+
+@derive(std.Json, Eq, Show)
+struct TraceReport {
+    traceFilePath: str = "",
+    readAt: str = "",
+    recordCount: u64 = 0,
+    parseErrorCount: u64 = 0,
+    failureCount: u64 = 0,
+    interruptionCount: u64 = 0,
+    slowSpanThresholdMs: f64 = 1000.0,
+    slowSpanCount: u64 = 0,
+    topSpansByCount: Vec<TraceSummary> = [],
+    latestFailures: Vec<TraceFailure> = [],
+    latestWarningAndErrorLogs: Vec<TraceLog> = [],
+    partialFailure: Option<bool> = .None,
+    error: Option<DiagnosticsProblem> = .None,
+}
+
+enum DiagnosticsJob { Processes, Traces, Signal { pid: u64, kill: bool }, Record(str) }
+
+enum DiagnosticsReport { Processes(ProcessReport), Traces(TraceReport), Signaled(str) }
+
+// --- Processes ---
+
+/// A process of the system. `created` is 0 where the system tells the age of a process another way.
+@derive(Eq, Show)
+struct ProcessRow { pid: u64, ppid: u64, status: str, cpu: f64, rss: u64, command: str, created: u64 = 0 }
+
+/// The rows of `ps -axo PS_ARGS`. Lines that do not have all columns are skipped.
+fn read_ps_rows(text: str) -> Vec<ProcessRow> {
+    let rows: Vec<ProcessRow> = []
+    for line in text.replace("\r", "").split("\n") {
+        let words: Vec<str> = []
+        let rest = line.trim().clone()
+        while words.len() < 7 && !rest.is_empty() {
+            let end = rest.find(" ") ?? rest.len()
+            words.push(rest[0..end].clone())
+            rest = rest[end..rest.len()].trim().clone()
+        }
+        if words.len() < 7 || rest.is_empty() { continue }
+        let pid = std.num.parse_u64(words[0]) catch { _ => continue }
+        let ppid = std.num.parse_u64(words[1]) catch { _ => continue }
+        let cpu = std.num.parse_f64(words[4]) catch { _ => continue }
+        let rss = std.num.parse_u64(words[5]) catch { _ => continue }
+        rows.push(ProcessRow { pid, ppid, status: words[3].clone(), cpu, rss: rss * 1024, command: rest })
+    }
+    rows
+}
+
+fn number_field(value: std.json.Value, key: str) -> f64 {
+    if value.get_view(key) is .Some(found) { found.as_f64() ?? 0.0 } else { 0.0 }
+}
+
+/// The rows PowerShell wrote as JSON: one object, or a list of them.
+fn read_windows_rows(text: str) -> Vec<ProcessRow> {
+    let rows: Vec<ProcessRow> = []
+    let root = std.json.Value.parse(text) catch { _ => return rows }
+    let i: u64 = 0
+    while (if root.is_array() { i < root.len() } else { i == 0 }) {
+        let entry = if root.is_array() { root.at(i) catch { _ => break } } else { root.clone() }
+        i += 1
+        let pid = number_field(entry, "ProcessId")
+        let command = payload_text(entry, "CommandLine")
+        if command.trim().is_empty() { command = payload_text(entry, "Name") }
+        if pid <= 0.0 || command.is_empty() { continue }
+        rows.push(ProcessRow {
+            pid: pid.to_u64(), ppid: number_field(entry, "ParentProcessId").to_u64(), status: "Live",
+            cpu: number_field(entry, "Cpu"), rss: number_field(entry, "WorkingSetSize").to_u64(), command,
+            created: number_field(entry, "Created").to_u64(),
+        })
+    }
+    rows
+}
+
+fn is_process_query(row: ProcessRow, own: u64) -> bool {
+    row.ppid == own && (row.command.contains("-axo $PS_ARGS") || row.command.contains("Get-CimInstance Win32_Process"))
+}
+
+/// The processes below `own`, each after its parent. Windows uses process ids again and keeps the id of a
+/// dead parent, so a process older than its parent is not its child.
+fn descendants(rows: Vec<ProcessRow>, own: u64) -> Vec<ProcessEntry> {
+    let found: Vec<ProcessEntry> = []
+    let sorted = rows.clone()
+    sorted.sort_by_key { row => row.pid }
+    let age: u64 = 0
+    for row in rows { if row.pid == own { age = row.created } }
+    // Pid, depth and age, the next one last.
+    let open: Vec<(u64, u64, u64)> = [(own, 0, age)]
+    while !open.is_empty() {
+        let parent = open.pop() catch { _ => break }
+        if parent.1 > 0 {
+            if found.any({ e => e.pid == parent.0 }) { continue }
+            for row in sorted {
+                if row.pid != parent.0 { continue }
+                found.push(ProcessEntry {
+                    pid: row.pid, status: row.status.clone(), cpuPercent: row.cpu, rssBytes: row.rss, command: row.command.clone(), depth: parent.1 - 1,
+                })
+                break
+            }
+        }
+        for i in 0..sorted.len() {
+            let row = sorted[sorted.len() - 1 - i]
+            if row.ppid != parent.0 || row.pid == parent.0 || row.pid == own || is_process_query(row, own) { continue }
+            if row.created > 0 && row.created < parent.2 { continue }
+            open.push((row.pid, parent.1 + 1, row.created))
+        }
+    }
+    found
+}
+
+fn process_report(rows: Vec<ProcessRow>, own: u64, now: u64) -> ProcessReport {
+    let report = ProcessReport { serverPid: own, readAt: iso_time(now), processes: descendants(rows, own) }
+    report.processCount = report.processes.len()
+    for entry in report.processes {
+        report.totalRssBytes += entry.rssBytes
+        report.totalCpuPercent += entry.cpuPercent
+    }
+    report
+}
+
+/// All processes of the system, or why they cannot be listed.
+fn query_processes(system_root: str) -> Result<Vec<ProcessRow>, str> needs { std.sys.Process } {
+    let windows = std.os.target() is .Windows
+    let command = std.sys.command(if windows { "$system_root\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" } else { "ps" })
+    command.args = if windows {
+        ["-NoProfile", "-NonInteractive", "-Command", std.text.join([
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $$cpu = @{};",
+            "Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction SilentlyContinue | ForEach-Object { $$cpu[[int]$$_.IDProcess] = $$_.PercentProcessorTime };",
+            "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ ProcessId = $$_.ProcessId; ParentProcessId = $$_.ParentProcessId; Name = $$_.Name;",
+            "CommandLine = $$_.CommandLine; WorkingSetSize = $$_.WorkingSetSize; Cpu = [double]$$cpu[[int]$$_.ProcessId];",
+            "Created = if ($$_.CreationDate) { [math]::Floor($$_.CreationDate.ToFileTimeUtc() / 10000) } else { 0 } } } | ConvertTo-Json -Compress",
+        ], " ")]
+    } else { ["-axo", PS_ARGS.clone()] }
+    command.timeout_ns = PROCESS_QUERY_NS
+    let output = std.sys.run_bytes(command, PROCESS_QUERY_BYTES) catch {
+        e => return .Err(if e.kind == .TimedOut { "Failed to query process diagnostics. timed out." } else { "Failed to query process diagnostics." })
+    }
+    let text = std.text.from_utf8_lossy(output.stdout.view_of())
+    if output.truncated { return .Err("There are too many processes to list.") }
+    if output.status is .Code { code: 0 } { return .Ok(if windows { read_windows_rows(text) } else { read_ps_rows(text) }) }
+    let said = plain(std.text.from_utf8_lossy(output.stderr.view_of())).trim().clone()
+    .Err(if said.is_empty() { if windows { "PowerShell process query failed." } else { "ps failed." } } else { said })
+}
+
+/// Signal a process, if it still is one b1code started.
+fn signal_process(pid: u64, kill: bool, system_root: str) -> str needs { std.sys.Process, OwnProcess } {
+    let rows = match query_processes(system_root) {
+        .Ok(rows) => rows
+        .Err(reason) => return reason
+    }
+    if !descendants(rows, OwnProcess.pid().to_u64()).any({ e => e.pid == pid }) {
+        return "Process $pid is not a live descendant of b1code."
+    }
+    let name = if kill { "SIGKILL" } else { "SIGINT" }
+    if OwnProcess.signal(pid.to_u32(), if kill { 1 } else { 0 }) == 0 { "Sent $name to $pid" } else { "Failed to signal process $pid with $name." }
+}
+
+// --- Traces ---
+
+@derive(std.Json)
+struct SpanExit { _tag: str = "", cause: str = "" }
+
+@derive(std.Json)
+struct SpanEvent { name: str = "", timeUnixNano: str = "", attributes: SpanAttributes = SpanAttributes {} }
+
+@derive(std.Json)
+struct SpanAttributes { @std.Json(rename: "effect.logLevel") level: str = "" }
+
+/// A line of the trace file, as t1code's server writes them.
+@derive(std.Json)
+struct SpanRecord {
+    name: str = "",
+    traceId: str = "",
+    spanId: str = "",
+    startTimeUnixNano: str = "",
+    endTimeUnixNano: str = "",
+    durationMs: f64 = -1.0,
+    exit: SpanExit = SpanExit {},
+    events: Vec<SpanEvent> = [],
+}
+
+/// The line for a turn that ended. It has no text of the conversation.
+fn turn_span(thread_id: str, turn_id: str, from: u64, to: u64, exit: str, cause: str) -> str {
+    let start = if from == 0 || from > to { to } else { from }
+    std.json.encode(SpanRecord {
+        name: "provider.turn", traceId: thread_id.clone(), spanId: turn_id.clone(),
+        startTimeUnixNano: "${start}000000", endTimeUnixNano: "${to}000000", durationMs: (to - start).to_f64(),
+        exit: SpanExit { _tag: exit.clone(), cause: cause.clone() },
+        events: if exit == "Failure" {
+            [SpanEvent { name: cause.clone(), timeUnixNano: "${to}000000", attributes: SpanAttributes { level: "Error" } }]
+        } else { [] },
+    })
+}
+
+/// Nanoseconds since 1970 as text, in milliseconds; 0 if it is no such number.
+fn nano_ms(text: str) -> u64 { (std.num.parse_u64(text) catch { _ => return 0 }) / 1_000_000 }
+
+/// Sum up the lines of trace files, oldest first.
+fn trace_report(path: str, text: str, now: u64) -> TraceReport {
+    let report = TraceReport { traceFilePath: path.clone(), readAt: iso_time(now) }
+    let totals: std.Map<str, (u64, f64, f64)> = std.Map.new()
+    let failures: Vec<(u64, TraceFailure)> = []
+    let logs: Vec<(u64, TraceLog)> = []
+    for line in text.replace("\r", "").split("\n") {
+        if line.trim().is_empty() { continue }
+        let span: SpanRecord = std.json.decode(line) catch { _ => { report.parseErrorCount += 1; continue } }
+        let ended = nano_ms(span.endTimeUnixNano)
+        if span.name.is_empty() || span.traceId.is_empty() || span.spanId.is_empty() || span.durationMs < 0.0 || ended == 0 {
+            report.parseErrorCount += 1
+            continue
+        }
+        report.recordCount += 1
+        if span.durationMs >= SLOW_SPAN_MS { report.slowSpanCount += 1 }
+        let (count, total, longest) = totals.get(span.name) ?? (0, 0.0, 0.0)
+        totals.insert(span.name.clone(), (count + 1, total + span.durationMs, if span.durationMs > longest { span.durationMs } else { longest }))
+        if span.exit._tag == "Interrupted" { report.interruptionCount += 1 }
+        if span.exit._tag == "Failure" {
+            report.failureCount += 1
+            let cause = if span.exit.cause.trim().is_empty() { "Failure" } else { span.exit.cause.trim().clone() }
+            failures.push((ended, TraceFailure { name: span.name.clone(), cause, durationMs: span.durationMs, endedAt: iso_time(ended) }))
+        }
+        for event in span.events {
+            let level = event.attributes.level.lower()
+            if level != "warning" && level != "warn" && level != "error" && level != "fatal" { continue }
+            let seen = nano_ms(event.timeUnixNano)
+            logs.push((seen, TraceLog { spanName: span.name.clone(), level: event.attributes.level.clone(), message: event.name.clone(), seenAt: iso_time(seen) }))
+        }
+    }
+    for name in totals.keys() {
+        let sums = totals.get(name) ?? (1, 0.0, 0.0)
+        report.topSpansByCount.push(TraceSummary { name: name.clone(), count: sums.0, averageDurationMs: sums.1 / sums.0.to_f64(), maxDurationMs: sums.2 })
+    }
+    report.topSpansByCount.sort_by { a, b => if a.count == b.count { a.name.cmp(b.name) } else { b.count.cmp(a.count) } }
+    failures.sort_by { a, b => b.0.cmp(a.0) }
+    logs.sort_by { a, b => b.0.cmp(a.0) }
+    for i in 0..std.num.min(failures.len(), TRACE_TOP) { report.latestFailures.push(failures[i].1.clone()) }
+    for i in 0..std.num.min(logs.len(), TRACE_TOP) { report.latestWarningAndErrorLogs.push(logs[i].1.clone()) }
+    report
+}
+
+fn read_trace_report(data_dir: str, now: u64) -> TraceReport needs { std.sys.Fs } {
+    let path = std.path.join_in(std.path.host_flavor(), data_dir, TRACE_FILE)
+    let text = ""
+    let (found, problem): (bool, str) = (false, "")
+    for file in ["$path.1", path.clone()] {
+        let bytes = std.sys.Fs.read(file) catch {
+            e => {
+                if e.kind != .NotFound { problem = "Failed to read $file: ${e.kind.message()}" }
+                continue
+            }
+        }
+        found = true
+        text.push("${std.text.from_utf8_lossy(bytes.view_of())}\n")
+    }
+    let report = trace_report(path, text, now)
+    if !problem.is_empty() {
+        report.partialFailure = .Some(true)
+        report.error = .Some(DiagnosticsProblem { message: problem })
+    } else if !found { report.error = .Some(DiagnosticsProblem { message: "No local trace files were found." }) }
+    report
+}
+
+fn record_span(data_dir: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join_in(std.path.host_flavor(), data_dir, TRACE_FILE)
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    let size = std.sys.Fs.size(fd) catch { _ => 0 }
+    // Two running b1codes may write at the same place; a spoiled line counts as a parse error.
+    let bytes = std.bytes.of_str("$line\n")
+    let done: u64 = 0
+    while done < bytes.len() { done += std.sys.Fs.write_at(fd, size + done, bytes[done..bytes.len()]) catch { _ => break } }
+    std.sys.Fs.close_quiet(move fd)
+    if size + done > TRACE_MAX_BYTES { std.sys.Fs.rename(path, "$path.1")? }
+}
+
+// --- The worker ---
+
+/// `data_dir` is `.None` when nothing is saved, as in the demo: then there are no traces.
+struct DiagnosticsSetup { data_dir: Option<str>, system_root: str }
+
+fn run_diagnostics(setup: DiagnosticsSetup, jobs: std.sync.Channel<DiagnosticsJob>, reports: std.sync.Channel<DiagnosticsReport>) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, OwnProcess,
+} {
+    loop {
+        let job = jobs.recv() catch { _ => return }
+        match job {
+            .Processes => {
+                let own = OwnProcess.pid().to_u64()
+                let report = match query_processes(setup.system_root) {
+                    .Ok(rows) => process_report(rows, own, now_ms())
+                    .Err(reason) => ProcessReport { serverPid: own, readAt: iso_time(now_ms()), error: .Some(DiagnosticsProblem { message: reason }) }
+                }
+                let _ = reports.try_send(.Processes(report))
+            }
+            .Traces => {
+                let report = if setup.data_dir is .Some(dir) { read_trace_report(dir, now_ms()) } else {
+                    TraceReport { readAt: iso_time(now_ms()), error: .Some(DiagnosticsProblem { message: "No local trace files were found." }) }
+                }
+                let _ = reports.try_send(.Traces(report))
+            }
+            .Signal { pid, kill } => { let _ = reports.try_send(.Signaled(signal_process(pid, kill, setup.system_root))) }
+            .Record(line) => if setup.data_dir is .Some(dir) { record_span(dir, line) catch { _ => () } }
+        }
+    }
+}

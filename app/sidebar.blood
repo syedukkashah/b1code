@@ -1,5 +1,5 @@
 // The sidebar's rows and what can be done with them: menus for threads and projects, the delete
-// confirmation and the list of archived items. Ported from t1code `sidebarContextMenu.ts`, without
+// confirmation, and which items are archived (archive_view.blood lists them). Ported from t1code `sidebarContextMenu.ts`, without
 // the entries that open an editor or a file manager. t1code cannot archive a project;
 // here a project can be archived like a thread.
 //
@@ -10,7 +10,6 @@ const MENU_WIDTH: u64 = 28
 const CONFIRM_WIDTH: u64 = 60
 const DELETE_GLYPH: str = "\u{f01b4}"
 const MENU_CHECK_GLYPH: str = "\u{f012c}"
-const ARCHIVED_WIDTH: u64 = 64
 
 /// What a menu or a confirmation is about.
 @derive(Eq, Show)
@@ -32,7 +31,7 @@ pub enum SidebarPopup {
     /// `at` is the clicked cell; opened by key the menu goes to the item's row.
     Menu { item: SidebarItem, index: u64, at: Option<(u64, u64)> },
     Confirm { item: SidebarItem, yes: bool },
-    Archived { index: u64 },
+    ConfirmArchive { item: SidebarItem, yes: bool },
     /// The title being typed, split at the cursor (thread_rename.blood).
     Rename { thread_id: str, before: str, after: str },
     /// The order of the sidebar (sidebar_view.blood).
@@ -210,15 +209,6 @@ fn AppState.open_current_menu(mut app: AppState, projects: bool) {
     }
 }
 
-fn AppState.open_archived(mut app: AppState) {
-    if archived_items(app).is_empty() {
-        app.sidebar.popup = .None
-        app.status = .Some("Nothing is archived")
-        return
-    }
-    app.sidebar.popup = .Archived { index: 0 }
-}
-
 fn AppState.run_sidebar_action(mut app: AppState, item: SidebarItem, action: SidebarAction) needs { std.sys.Clock } {
     app.sidebar.popup = .None
     match action {
@@ -241,10 +231,10 @@ fn AppState.run_sidebar_action(mut app: AppState, item: SidebarItem, action: Sid
         .ToggleExpanded => if item is .Project(id) {
             app.expanded_projects = present.resolve_project_expansion_on_row_press(app.expanded_projects, id, true)
         }
-        .Archive => app.archive_item(item)
+        .Archive => app.request_archive(item)
         .Unarchive => app.unarchive_item(item)
-        .Delete => app.confirm_delete(item)
-        .ShowArchived => app.open_archived()
+        .Delete => app.request_delete(item)
+        .ShowArchived => app.open_main_view(.Archive)
     }
 }
 
@@ -282,11 +272,8 @@ fn AppState.unarchive_item(mut app: AppState, item: SidebarItem) needs { std.sys
         .Threads(_) => return
     }
     if events.is_empty() { return }
-    match item {
-        .Project(id) => { app.selected_project = .Some(id.clone()) }
-        .Thread(id) => app.select_thread(id)
-        .Threads(_) => ()
-    }
+    // The Archive view stays open, as in t1code.
+    if item is .Project(id) { app.selected_project = .Some(id.clone()) }
     app.status = .Some("Unarchived \"$title\"")
 }
 
@@ -351,17 +338,7 @@ fn handle_sidebar_popup(mut app: AppState, key: Key) -> bool needs { std.sys.Clo
             .Enter => app.answer_delete(item, yes)
             _ => ()
         }
-        .Archived { index } => {
-            let items = archived_items(app)
-            match key.code {
-                .Esc => { app.sidebar.popup = .None }
-                .Up => { app.sidebar.popup = .Archived { index: sub_sat(index, 1) } }
-                .Down => { app.sidebar.popup = .Archived { index: std.num.min(index + 1, sub_sat(items.len(), 1)) } }
-                .Enter => if index < items.len() { app.open_menu(items[index], .None) }
-                .Delete => if index < items.len() { app.confirm_delete(items[index]) }
-                _ => ()
-            }
-        }
+        .ConfirmArchive { item, yes } => handle_archive_question(mut app, item, yes, key)
         .Rename { thread_id, before, after } => handle_rename_key(mut app, thread_id, before, after, key)
         .Sort { index } => handle_sort_menu(mut app, index, key)
     }
@@ -379,11 +356,11 @@ fn AppState.answer_delete(mut app: AppState, item: SidebarItem, yes: bool) needs
 
 /// The sidebar's own keys: M opens the menu, Delete asks to delete. For selecting several threads
 /// see `select_with_key`.
-fn handle_sidebar_item_key(mut app: AppState, key: Key) {
+fn handle_sidebar_item_key(mut app: AppState, key: Key) needs { std.sys.Clock } {
     let projects = app.focus == .Projects
     match key.code {
         .Char('m') | .Char('M') => app.open_current_menu(projects)
-        .Delete => if app.current_sidebar_item(projects) is .Some(item) { app.confirm_delete(item) }
+        .Delete => if app.current_sidebar_item(projects) is .Some(item) { app.request_delete(item) }
         _ => ()
     }
 }
@@ -395,7 +372,7 @@ fn draw_sidebar_popup(mut app: AppState, mut v: tui.View<backend.ProviderEvent>,
         .None => ()
         .Menu { item, index, at } => draw_menu(mut app, mut v, item, index, at, screen_width, screen_height)
         .Confirm { item, yes } => draw_confirm(mut app, mut v, item, yes, screen_width, screen_height)
-        .Archived { index } => draw_archived(mut app, mut v, index, screen_width, screen_height)
+        .ConfirmArchive { item, yes } => draw_archive_question(mut app, mut v, item, yes, screen_width)
         .Rename { before, after, .. } => draw_rename(mut app, mut v, before, after, screen_width, screen_height)
         .Sort { index } => draw_sort_menu(mut app, mut v, index)
     }
@@ -468,42 +445,6 @@ fn draw_confirm(
     lines.push(blank_line())
     lines.push(answer_row("Cancel", verb, yes, inner, palette, .ConfirmButton(false), .ConfirmButton(true)))
     show_dialog(mut app, mut v, "sidebar-confirm", lines, width)
-}
-
-fn draw_archived(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, index: u64, screen_width: u64, screen_height: u64) {
-    let palette = app.palette
-    let items = archived_items(app)
-    let width = dialog_width(ARCHIVED_WIDTH, screen_width)
-    let inner = sub_sat(width, 2)
-    // The padding, the title and the key hint with their gaps take six rows.
-    let room = std.num.min(items.len(), sub_sat(std.num.min(20, screen_height), 6))
-    let from = if index >= room { index + 1 - room } else { 0 }
-    let lines: Vec<Line> = [line_of(span("Archived", palette.text)), blank_line()]
-    for i in from..std.num.min(from + room, items.len()) {
-        let title = item_title(app, items[i]) ?? ""
-        let text = match items[i] {
-            .Project(_) => " $FOLDER_GLYPH $title"
-            .Thread(id) => " · $title  (${thread_project_title(app, id)})"
-            .Threads(_) => title
-        }
-        let on = i == index
-        lines.push(Line {
-            spans: [Span { text: fit_text(text, inner), fg: if on { palette.text } else { palette.muted }, bg: if on { palette.control_active } else { palette.popup } }],
-            hit: .ArchivedItem(i),
-        })
-    }
-    lines.push(blank_line())
-    lines.push(line_of(span("Enter menu · Del delete · Esc close", palette.subtle)))
-    show_dialog(mut app, mut v, "sidebar-archived", lines, width)
-}
-
-fn thread_project_title(app: AppState, thread_id: str) -> str {
-    let model = app.engine.model()
-    if model.thread(thread_id) is .Some(thread) && model.project(thread.project_id) is .Some(project) {
-        one_row(project.title)
-    } else {
-        ""
-    }
 }
 
 /// `text` cut or padded with spaces to `width` cells.
