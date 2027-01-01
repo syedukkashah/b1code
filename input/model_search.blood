@@ -1,0 +1,68 @@
+// Ranking of the model picker's search. Ported from t1code `client-core/modelPickerSearch.ts`, except
+// that accents are not folded.
+namespace input
+
+/// What a search looks at for one model.
+pub struct ModelSearchItem {
+    pub name: str,
+    pub slug: str,
+    pub driver: str,
+    pub provider_name: str,
+    pub favorite: bool = false,
+}
+
+const FAVORITE_BONUS: i64 = 24
+
+fn search_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for word in std.text.lower(text).replace("\t", " ").replace("\n", " ").split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    words
+}
+
+fn index_of(text: str, part: str) -> Option<i64> { try { .Some(text.find(part)?.to_i64()) } catch { _ => .None } }
+
+fn score_token(field: str, token: str, field_index: u64) -> Option<i64> {
+    let base = (field_index * 8).to_i64()
+    if field == token { return .Some(base) }
+    if field.starts_with(token) { return .Some(base + 2) }
+    if index_of(field, " $token") is .Some(at) { return .Some(base + 4 + at) }
+    if index_of(field, token) is .Some(at) { return .Some(base + 16 + at) }
+    .None
+}
+
+/// How well `item` matches, lower is better; `.None` when a word of `query` matches nothing.
+pub fn score_model(item: ModelSearchItem, query: str) -> Option<i64> {
+    let words = search_words(query)
+    if words.is_empty() { return .Some(0) }
+    let fields: Vec<str> = [
+        item.name.clone(), item.slug.clone(), item.driver.clone(), item.provider_name.clone(),
+        "${item.provider_name} ${item.name} ${item.slug} ${item.driver}",
+    ]
+    for i in 0..fields.len() { fields[i] = std.text.join(search_words(fields[i]), " ") }
+    let score: i64 = if item.favorite { -FAVORITE_BONUS } else { 0 }
+    for word in words {
+        let best: Option<i64> = .None
+        for i in 0..fields.len() {
+            let .Some(found) = score_token(fields[i], word, i) else { continue }
+            if best is .Some(known) && known <= found { continue }
+            best = .Some(found)
+        }
+        let .Some(found) = best else { return .None }
+        score += found
+    }
+    .Some(score)
+}
+
+/// The positions of the matching `items`, best first.
+pub fn rank_models(items: Vec<ModelSearchItem>, query: str) -> Vec<u64> {
+    let ranked: Vec<(i64, u64)> = []
+    for i in 0..items.len() {
+        let .Some(score) = score_model(items[i], query) else { continue }
+        let at = ranked.len()
+        while at > 0 && ranked[at - 1].0 > score { at -= 1 }
+        ranked.insert(at, (score, i)) catch { _ => () }
+    }
+    ranked.map { entry => entry.1 }
+}

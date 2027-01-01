@@ -1,4 +1,4 @@
-// Claude in approval-required mode: `claude -p` with stream-json in both directions. With
+// The conversation with Claude: `claude -p` with stream-json in both directions. With
 // `--permission-prompt-tool stdio` the CLI sends a `control_request` of subtype `can_use_tool`
 // for each action and waits for the matching `control_response`. This is the protocol of the
 // Claude Agent SDK (claude-agent-sdk-python, `_internal/query.py` and `_internal/permissions.py`).
@@ -10,9 +10,12 @@ namespace backend
 /// Sandboxed commands would skip a whole-tool ask rule, so that is turned off as well.
 const CLAUDE_ASK_SETTINGS: str = r#"{"permissions":{"ask":["Bash","PowerShell","Monitor","Edit","Write","NotebookEdit"]},"sandbox":{"autoAllowBashIfSandboxed":false}}"#
 
-/// The command line for one Claude turn that asks before acting. The prompt goes in over stdin.
-pub fn claude_approval_command(request: TurnRequest) -> std.sys.Command {
+/// The command line for one Claude turn. The prompt goes in over stdin. With full access the CLI
+/// still asks for what no mode allows by itself, such as the answers to a question.
+pub fn claude_command(request: TurnRequest) -> std.sys.Command {
     let command = std.sys.command(CLAUDE_BIN)
+    let full = request.runtime_mode == .FullAccess
+    let mode = if request.interaction_mode == .Plan { "plan" } else if full { "bypassPermissions" } else { "default" }
     command.args = [
         "-p",
         "--input-format",
@@ -24,12 +27,17 @@ pub fn claude_approval_command(request: TurnRequest) -> std.sys.Command {
         "--model",
         request.model.clone(),
         "--permission-mode",
-        "default",
+        mode,
         "--permission-prompt-tool",
         "stdio",
-        "--settings",
-        CLAUDE_ASK_SETTINGS.clone(),
     ]
+    if full {
+        // Plan mode keeps the access of the runtime mode: looking around then needs no approval.
+        command.args.push("--allow-dangerously-skip-permissions")
+    } else {
+        command.args.push("--settings")
+        command.args.push(CLAUDE_ASK_SETTINGS.clone())
+    }
     if request.resume_id() is .Some(session_id) {
         command.args.push("--resume")
         command.args.push(session_id.clone())
@@ -51,11 +59,9 @@ fn run_claude_approvals(
 ) -> Option<StreamResult> needs { AgentProcess, Approvals } {
     let state = ClaudeState.new()
     let events: Vec<ProviderEvent> = []
-    // Full access comes here for images only. It has nothing to ask, but a request is still answered.
-    let command = if request.runtime_mode == .FullAccess { claude_command(request) } else { claude_approval_command(request) }
-    run_conversation(configured(command, request, .ClaudeAgent), claude_opening(request)) { value =>
+    run_conversation(configured(claude_command(request), request, .ClaudeAgent), claude_opening(request)) { value =>
         match str_field(value, "type") ?? "" {
-            "control_request" => Step.Write(claude_answer(value, emit))
+            "control_request" => Step.Write(claude_answer(value, mut state, emit))
             "control_response" => {
                 // Only the handshake is a request of ours.
                 let error: Option<str> = if value.get_view("response") is .Some(r) { str_field(r, "error") } else { .None }
@@ -77,7 +83,7 @@ fn run_claude_approvals(
 }
 
 /// The reply line to a control request. Anything but a tool the user allowed is refused.
-fn claude_answer(value: std.json.Value, emit: |ProviderEvent| -> ()) -> str needs { Approvals } {
+fn claude_answer(value: std.json.Value, mut state: ClaudeState, emit: |ProviderEvent| -> ()) -> str needs { Approvals } {
     let id = str_field(value, "request_id") ?? ""
     let .Some(request) = value.get_view("request") else { return claude_error(id, "missing request") }
     let subtype = str_field(request, "subtype") ?? ""
@@ -88,13 +94,43 @@ fn claude_answer(value: std.json.Value, emit: |ProviderEvent| -> ()) -> str need
     let tool = str_field(request, "tool_name") ?? ""
     let .Some(input) = request.get_view("input") else { return claude_deny(id, "The request has no input.") }
     if tool.is_empty() || id.is_empty() { return claude_deny(id, "The request is incomplete.") }
-    if tool == "AskUserQuestion" {
-        // An approval cannot carry the answers.
-        note_refusal("a question dialog", emit)
-        return claude_deny(id, "Question dialogs are not available here. Ask in your reply instead.")
+    if tool == "AskUserQuestion" { return claude_ask(id, input, emit) }
+    if tool == "ExitPlanMode" {
+        if claude_plan(input, mut state) is .Some(plan) { emit(.PlanProposed(plan)) }
+        return claude_deny(id, "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.")
     }
-    if !ask_user(id, claude_action(tool, input), emit) { return claude_deny(id, "The user denied this action.") }
-    claude_reply(id, "{\"behavior\":\"allow\",\"updatedInput\":${input.encode()}}")
+    match ask_user(id, claude_request_kind(tool), claude_action(tool, input), emit) {
+        .Accept => claude_reply(id, "{\"behavior\":\"allow\",\"updatedInput\":${input.encode()}}")
+        .AcceptForSession => {
+            let rules = session_permissions(request)
+            claude_reply(id, "{\"behavior\":\"allow\",\"updatedInput\":${input.encode()},\"updatedPermissions\":[$rules]}")
+        }
+        .Decline => claude_deny(id, "User declined tool execution.")
+        .Cancel => claude_deny(id, "User cancelled tool execution.")
+    }
+}
+
+/// The rules Claude suggests for not asking again, as JSON list items. Only those that end with the
+/// session: the others would be saved in the user's settings.
+fn session_permissions(request: std.json.Value) -> str {
+    let kept: Vec<str> = []
+    if request.get_view("permission_suggestions") is .Some(list) {
+        if list.is_array() {
+            for i in 0..list.len() {
+                let .Some(entry) = list.at_view(i) else { continue }
+                if str_field(entry, "destination") == .Some("session") { kept.push(entry.encode()) }
+            }
+        }
+    }
+    std.text.join(kept, ",")
+}
+
+/// The plan in the input of `ExitPlanMode`, the first time: it comes with the message and the request.
+fn claude_plan(input: std.json.Value, mut state: ClaudeState) -> Option<str> {
+    let plan = (str_field(input, "plan") ?? "").trim()
+    if plan.is_empty() || plan == state.plan { return .None }
+    state.plan = plan.clone()
+    .Some(plan)
 }
 
 /// What the user is asked to allow: the whole command, the file, or the raw input of other tools.

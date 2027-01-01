@@ -15,7 +15,8 @@ test "renders default state at several sizes" {
         for size in sizes {
             let app = demo()
             let text = render(mut app, size.0, size.1)
-            assert text.contains("Ask anything to get started.")
+            // An empty thread shows nothing, as in t1code.
+            assert !text.contains("to get started")
             assert text.contains("Ask anything or @tag")
         }
         let app = demo()
@@ -55,9 +56,11 @@ test "renders mid stream conversation" {
         for i in 0..6 { app.apply_provider_event(events[i]) }
         let partial = render(mut app, 120, 40)
         assert partial.contains("explain the projector")
-        assert partial.contains("Codex  ▌")
+        // The reply stands without a heading, as in t1code.
+        assert !partial.contains("Codex  ") && app.active_turns[0].assistant_started
         assert partial.contains("■")
-        assert partial.contains("working")
+        // No toast for a turn: it would cover the prompt.
+        assert app.status == Option.Some("Codex is working… (offline demo)") && !partial.contains("is working")
 
         // And after the full turn drains.
         for i in 6..events.len() { app.apply_provider_event(events[i]) }
@@ -75,18 +78,20 @@ test "renders overlays and terminal drawer" {
         app.run_command("commandPalette.toggle")
         assert app.overlay == .CommandPalette
         let palette = render(mut app, 120, 40)
-        assert palette.contains("╭ Command Palette ─")
-        assert palette.contains("Toggle terminal drawer")
+        assert palette.contains("│ $SEARCH_GLYPH Search actions, projects, threads...")
+        assert palette.contains("Open provider and model picker")
 
         app.run_command("commandPalette.toggle")
         app.run_command("modelPicker.toggle")
         assert app.overlay == .ModelPicker
-        assert render(mut app, 120, 40).contains("❯ GPT-6 Luna")
+        assert render(mut app, 120, 40).contains("Codex")
+        press(mut app, .Enter)
+        assert render(mut app, 120, 40).contains("$PICKED_GLYPH GPT-6 Luna")
         render(mut app, 50, 18) // narrow
 
         app.overlay = .None
         app.run_command("terminal.toggle")
-        let _ = render(mut app, 50, 18)
+        let _ = render(mut app, 50, 18) // narrow
         assert render(mut app, 120, 40).contains("Terminal Starting")
     }
 }
@@ -125,11 +130,12 @@ test "shrinking the window keeps a followed timeline at the bottom" {
     }
 }
 
-test "the header shows the mode the next turn will use" {
+test "the composer shows the mode the next turn will use" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
+        assert render(mut app, 120, 30).contains("Full access")
         app.run_command("runtime.toggle")
-        assert render(mut app, 100, 30).contains("approval-required ·")
+        assert render(mut app, 120, 30).contains("Approval")
     }
 }
 
@@ -166,4 +172,53 @@ test "relative times" {
     assert relative_time(1000, 121_000) == "2m"
     assert relative_time(1000, 7_201_000) == "2h"
     assert relative_time(1000, 172_801_000) == "2d"
+}
+
+test "Esc closes the sidebar that floats over a narrow window" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        assert !render(mut app, 76, 24).contains("PROJECTS")
+        app.toggle_sidebar()
+        assert render(mut app, 76, 24).contains("PROJECTS")
+        press(mut app, .Esc)
+        assert !render(mut app, 76, 24).contains("PROJECTS")
+        assert app.focus == (if app.selected_thread.is_some() { FocusArea.Timeline } else { FocusArea.Composer })
+    }
+}
+
+test "the header buttons stand where t1code has them" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.viewport_columns = 120
+        // At 120 columns t1code's main area is 86 wide with the glyphs at 71, 74, 78 and 82.
+        let row = header_lines(app, 86, HEADER_ROWS)[1]
+        let at: u64 = 0
+        let found: Vec<u64> = []
+        for s in row.spans {
+            if s.text.contains(GIT_GLYPH) || s.text.contains(DIFF_GLYPH) || s.text.contains(PLAN_GLYPH) || s.text.contains(TERMINAL_GLYPH) {
+                found.push(at + cells(s.text) - cells(s.text.trim_start()))
+            }
+            at += cells(s.text)
+        }
+        assert found == [71, 74, 78, 82]
+    }
+}
+
+test "the palette starts at the row t1code gives it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.run_command("commandPalette.toggle")
+        // Ten entries and the frame take 26 rows: a third of what is left, and never above row 2.
+        let sizes: Vec<(u16, u16, u64)> = [(120, 32, 2), (120, 18, 2), (120, 50, 8)]
+        for size in sizes {
+            let rows = render(mut app, size.0, size.1)
+            let first: Option<u64> = .None
+            let y: u64 = 0
+            for row in rows.lines() {
+                if first.is_none() && row.contains("╭") { first = .Some(y) }
+                y += 1
+            }
+            assert first == Option.Some(size.2)
+        }
+    }
 }

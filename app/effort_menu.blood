@@ -1,0 +1,144 @@
+// The reasoning effort of the next turns: the control next to the model and its menu. Ported from
+// t1code `ui.tsx` (overlayMenu "traits"). The choice belongs to the thread; a thread without one uses
+// the provider settings.
+namespace app
+
+const ULTRATHINK: str = "ultrathink"
+
+struct ThreadEffort { thread_id: str, effort: str }
+
+fn effort_label(effort: str) -> str {
+    match effort {
+        "none" => "No reasoning"
+        "xhigh" => "Extra High"
+        _ => if effort.is_empty() { "" } else { "${std.text.upper(effort[0..1])}${effort[1..effort.len()]}" }
+    }
+}
+
+fn is_ultrathink_prompt(text: str) -> bool { (" ${std.text.lower(text)} ").contains(ULTRATHINK) }
+
+/// The efforts the draft's model takes, without the one that is part of the prompt.
+fn AppState.effort_choices(app: AppState) -> Vec<str> {
+    let efforts: Vec<str> = []
+    for m in app.draft_models() { if m.slug == app.draft_model { efforts = m.efforts.clone() } }
+    for d in backend.option_descriptors(app.draft_provider, efforts) { if d.id == "effort" { return d.choices.clone() } }
+    []
+}
+
+/// What t1code marks as the default, when the model has it.
+fn default_effort(choices: Vec<str>) -> str { if choices.contains("high") { "high" } else { "" } }
+
+/// The effort chosen for the draft's thread, if the draft's model takes it.
+fn AppState.chosen_effort(app: AppState) -> Option<str> {
+    let .Some(effort) = app.work.effort.clone() else { return .None }
+    if app.effort_choices().contains(effort) { .Some(effort) } else { .None }
+}
+
+/// The effort shown in the composer; empty when the model takes none.
+fn AppState.shown_effort(app: AppState) -> str {
+    let choices = app.effort_choices()
+    if choices.is_empty() { return "" }
+    if app.draft_provider == .ClaudeAgent && is_ultrathink_prompt(app.composer) { return ULTRATHINK }
+    if app.chosen_effort() is .Some(effort) { return effort }
+    app.registry.settings.get(app.draft_instance).option(app.draft_model, "effort") ?? default_effort(choices)
+}
+
+/// The menu's rows.
+fn AppState.effort_rows(app: AppState) -> Vec<str> {
+    let rows = app.effort_choices()
+    if app.draft_provider == .ClaudeAgent && !rows.is_empty() { rows.push(ULTRATHINK.clone()) }
+    rows
+}
+
+fn AppState.toggle_effort_menu(mut app: AppState) {
+    app.overlay = if app.overlay == .Effort { .None } else { .Effort }
+    app.picker.option = app.effort_rows().find_index({ row => row == app.shown_effort() }) ?? 0
+}
+
+fn AppState.choose_effort(mut app: AppState, index: u64) {
+    let rows = app.effort_rows()
+    if index >= rows.len() { return }
+    app.picker.option = index
+    let effort = rows[index].clone()
+    // The prompt asks for ultrathink itself, and while it does nothing else applies.
+    if app.draft_provider == .ClaudeAgent && is_ultrathink_prompt(app.composer) { return }
+    if effort == ULTRATHINK {
+        app.composer = "Ultrathink:\n${app.composer.trim()}"
+        app.caret.back = 0
+    } else {
+        app.set_effort(effort)
+    }
+    app.overlay = .None
+    app.focus = .Composer
+}
+
+fn AppState.set_effort(mut app: AppState, effort: str) {
+    app.work.effort = .Some(effort.clone())
+    if app.selected_thread.clone() is .Some(id) { app.remember_effort(id) }
+}
+
+fn AppState.remember_effort(mut app: AppState, thread_id: str) {
+    let .Some(effort) = app.work.effort.clone() else { return }
+    app.work.efforts.retain { e => e.thread_id != thread_id }
+    app.work.efforts.push(ThreadEffort { thread_id: thread_id.clone(), effort })
+}
+
+fn handle_effort_menu(mut app: AppState, key: Key) {
+    let count = app.effort_rows().len()
+    match key.code {
+        .Up => { app.picker.option = sub_sat(app.picker.option, 1) }
+        .Down => { app.picker.option = std.num.min(app.picker.option + 1, sub_sat(count, 1)) }
+        .Enter => app.choose_effort(app.picker.option)
+        .Esc => { app.overlay = .None }
+        _ => ()
+    }
+}
+
+fn draw_effort_menu(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64) {
+    let palette = app.palette
+    let choices = app.effort_choices()
+    let rows = app.effort_rows()
+    let shown = app.shown_effort()
+    let lines: Vec<Line> = [line_of(span("Reasoning", palette.subtle))]
+    if rows.is_empty() { lines = [line_of(span("No options for this model", palette.muted))] }
+    for i in 0..rows.len() {
+        let suffix = if rows[i] == default_effort(choices) { " (default)" } else { "" }
+        let icon = if rows[i] == shown { PICKED_GLYPH.clone() } else { " " }
+        let selected = i == app.picker.option
+        let bg = if selected { palette.control_active } else { palette.popup }
+        lines.push(fit_line(choice_row(icon, "${effort_label(rows[i])}$suffix", "", selected, palette, .EffortRow(i)), EFFORT_MENU_WIDTH - 2, bg))
+    }
+    let block = panel(lines, EFFORT_MENU_WIDTH, palette)
+    let (x, y) = app.menu_origin(EFFORT_MENU_WIDTH, block.len(), screen_width)
+    show_panel(mut app, mut v, "effort-menu", block, x, y)
+}
+
+fn setup_with_effort(move setup: backend.CliSetup, effort: Option<str>) -> backend.CliSetup {
+    if effort is .Some(value) {
+        setup.options.retain { o => o.id != "effort" }
+        setup.options.push(provider.ProviderOptionSelection { id: "effort", value: .Str(value.clone()) })
+    }
+    setup
+}
+
+/// Set the interaction mode of the next turns, and the thread's.
+fn AppState.set_interaction(mut app: AppState, mode: provider.InteractionMode) needs { std.sys.Clock } {
+    app.draft_interaction = mode
+    if app.selected_thread.clone() is .Some(thread_id) {
+        app.dispatch(.ThreadInteractionModeSet { thread_id, interaction_mode: mode })
+    }
+    app.status = .Some("Interaction mode: ${mode.label()}")
+}
+
+/// The draft's model as the picker names it.
+fn AppState.draft_model_name(app: AppState) -> str {
+    for m in app.draft_models() { if m.slug == app.draft_model { return plain(m.name) } }
+    plain(app.draft_model)
+}
+
+/// The models of the draft's instance, also those hidden from the picker.
+fn AppState.draft_models(app: AppState) -> Vec<provider.ProviderModel> {
+    if !app.remote.is_on() { return app.entry(app.draft_instance).models.clone() }
+    for entry in app.catalog() { if entry.instance == app.draft_instance { return entry.models.clone() } }
+    []
+}

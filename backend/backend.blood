@@ -52,10 +52,19 @@ pub enum ProviderEvent {
     SessionReady { session_id: Option<str> },
     /// A work-log activity (tool call, command, reasoning, file change).
     Activity { tone: str, summary: str },
+    /// A tool call, for the work log.
+    Tool(provider.WorkItem),
     /// A chunk of assistant output text.
     AssistantDelta(str),
     /// The provider wants permission before acting. The adapter then waits in `Approvals.wait`.
-    ApprovalRequested { id: str, summary: str },
+    /// `summary` says all of what would happen; `kind` is `command`, `file-read` or `file-change`.
+    ApprovalRequested { id: str, summary: str, kind: str },
+    /// The agent asks the user something. The adapter then waits in `Approvals.answers`.
+    QuestionsAsked { id: str, questions: Vec<provider.Question> },
+    /// The agent finished a plan in plan mode, as markdown.
+    PlanProposed(str),
+    /// The agent's task list changed.
+    PlanUpdated { explanation: str, steps: Vec<provider.PlanStep> },
     /// The turn finished successfully.
     Completed,
     /// The turn failed; the string is a human-readable reason.
@@ -66,17 +75,22 @@ pub enum ProviderEvent {
     LoginDetected { instance: str, status: LoginStatus },
     /// The models the logged-in account offers, its default first.
     ModelsDetected { instance: str, models: Vec<provider.ProviderModel> },
+    /// An event of the turn `turn_id`, one of several that may run at once.
+    OfTurn { turn_id: str, event: std.Box<ProviderEvent> },
 }
 
-/// The user's answer to an `ApprovalRequested` event.
+/// The user's answer to an `ApprovalRequested` or a `QuestionsAsked` event.
 pub service Approvals default DenyApprovals {
-    /// Block until the request `id` is answered. True allows it.
-    fn wait(id: str) -> bool
+    /// Block until the request `id` is decided.
+    fn wait(id: str) -> provider.Decision
+    /// Block until the questions of the request `id` are answered. `.None` refuses to answer.
+    fn answers(id: str) -> Option<Vec<provider.Answer>>
 }
 
 /// Refuses everything: for runs with nobody to ask.
 pub layer DenyApprovals: Approvals {
-    fn wait(id: str) -> bool { false }
+    fn wait(id: str) -> provider.Decision { .Decline }
+    fn answers(id: str) -> Option<Vec<provider.Answer>> { .None }
 }
 
 /// Runs a turn for a provider that has no installed CLI.
@@ -90,6 +104,7 @@ pub service FallbackProvider {
 pub enum ProviderAdapter {
     Codex { available: bool },
     Claude { available: bool },
+    Cursor { available: bool },
     OpenCode { available: bool },
     Fallback { kind: provider.ProviderKind },
 }
@@ -99,6 +114,7 @@ pub fn ProviderAdapter.kind(a: ProviderAdapter) -> provider.ProviderKind {
     match a {
         .Codex { .. } => .Codex
         .Claude { .. } => .ClaudeAgent
+        .Cursor { .. } => .Cursor
         .OpenCode { .. } => .OpenCode
         .Fallback { kind } => kind
     }
@@ -110,6 +126,7 @@ pub fn ProviderAdapter.available(a: ProviderAdapter) -> bool {
     match a {
         .Codex { available } => available
         .Claude { available } => available
+        .Cursor { available } => available
         .OpenCode { available } => available
         .Fallback { .. } => false
     }
@@ -123,14 +140,14 @@ pub fn ProviderAdapter.run(
     emit: |ProviderEvent| -> (),
 ) needs { AgentProcess, Approvals, FallbackProvider } {
     if image_refusal(a, request) is .Some(reason) { return emit(.Failed(reason)) }
-    // Claude takes images over stdin only, which needs the two-way conversation in either mode.
-    let two_way = request.runtime_mode == .ApprovalRequired || (a is .Claude { .. } && !request.images.is_empty())
-    if two_way && a.available() { return run_asking(a, request, emit) }
-    let resumed = request.resume_id().is_some()
     match a {
-        .Codex { .. } => run_streaming(configured(codex_command(request), request, .Codex), .Codex(CodexState.new()), resumed, emit)
-        .Claude { .. } => run_streaming(configured(claude_command(request), request, .ClaudeAgent), .Claude(ClaudeState.new()), resumed, emit)
-        .OpenCode { .. } => run_streaming(configured(opencode_command(request), request, .OpenCode), .OpenCode(OpenCodeState.new()), resumed, emit)
+        // These can ask the user something in either mode, which needs a two-way conversation.
+        .Codex { .. } | .Claude { .. } | .Cursor { .. } => run_asking(a, request, emit)
+        .OpenCode { .. } => {
+            if request.runtime_mode == .ApprovalRequired { return run_asking(a, request, emit) }
+            let resumed = request.resume_id().is_some()
+            run_streaming(configured(opencode_command(request), request, .OpenCode), .OpenCode(OpenCodeState.new()), resumed, emit)
+        }
         .Fallback { kind } => FallbackProvider.run(kind, request, emit)
     }
 }
@@ -151,18 +168,13 @@ pub fn ProviderAdapter.start(
 }
 
 /// Per-turn parser state for one provider's JSON stream.
-pub enum TurnParser { Codex(CodexState), Claude(ClaudeState), OpenCode(OpenCodeState) }
+pub enum TurnParser { Claude(ClaudeState), OpenCode(OpenCodeState) }
 
 /// Handle one JSON event, appending the resulting events to `out`. Returns whether
 /// it was terminal (turn completed/failed).
 pub fn TurnParser.handle(mut p: TurnParser, value: std.json.Value, mut out: Vec<ProviderEvent>) -> bool {
     // `match` cannot edit a payload in place: take the state out and put it back.
     match move p {
-        .Codex(state) => {
-            let terminal = codex_handle_event(value, mut out, mut state)
-            p = .Codex(state)
-            terminal
-        }
         .Claude(state) => {
             let terminal = claude_handle_event(value, mut out, mut state)
             p = .Claude(state)
@@ -294,6 +306,9 @@ pub fn AdapterRegistry.adapter(r: AdapterRegistry, instance: str) -> ProviderAda
     }
     .Fallback { kind: r.settings.kind_of(instance) }
 }
+
+/// Whether installed CLIs are used at all; the offline mock has none.
+pub fn AdapterRegistry.runs_clis(r: AdapterRegistry) -> bool { r.uses_clis }
 
 /// Whether the given provider instance is backed by a real CLI.
 pub fn AdapterRegistry.is_real(r: AdapterRegistry, instance: str) -> bool {

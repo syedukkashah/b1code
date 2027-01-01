@@ -11,6 +11,13 @@ const SETTINGS_FILE: str = "settings.json"
 /// Where settings are saved, and the settings last read from or written there.
 struct SettingsStore { path: str, saved: backend.CliSettings }
 
+/// What the event loop has to do for the provider settings.
+pub struct SettingsFile {
+    /// The CLIs and logins must be looked up again.
+    recheck: bool = false,
+    store: Option<SettingsStore> = .None,
+}
+
 struct LoadedSettings { store: SettingsStore, problem: Option<str> }
 
 /// The settings file in `data_dir`. A missing file means defaults. So does whatever part of a

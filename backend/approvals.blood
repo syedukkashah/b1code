@@ -5,13 +5,19 @@
 // Every path that is not an explicit yes from the user refuses the action.
 namespace backend
 
-/// Ask the user about one action and wait for the answer, leaving a line about it in the work log.
-fn ask_user(id: str, summary: str, emit: |ProviderEvent| -> ()) -> bool needs { Approvals } {
-    emit(.ApprovalRequested { id: id.clone(), summary: summary.clone() })
-    let allowed = Approvals.wait(id)
-    let verdict = if allowed { "Allowed once" } else { "Denied" }
-    emit(.Activity { tone: "tool", summary: one_line("$verdict: $summary", 100) })
-    allowed
+/// Ask the user about one action of `kind` and wait for the decision, with t1code's two rows about
+/// it in the work log.
+fn ask_user(id: str, kind: str, summary: str, emit: |ProviderEvent| -> ()) -> provider.Decision needs { Approvals } {
+    emit(.ApprovalRequested { id: id.clone(), summary: summary.clone(), kind: kind.clone() })
+    let title = match kind {
+        "command" => "Command approval requested"
+        "file-read" => "File-read approval requested"
+        _ => "File-change approval requested"
+    }
+    emit(.Tool(provider.WorkItem { title, detail: one_line(summary, 400), request_kind: kind.clone() }))
+    let decision = Approvals.wait(id)
+    emit(.Activity { tone: "approval", summary: if decision.allows() { "Approval resolved" } else { "Approval denied" } })
+    decision
 }
 
 /// Tell the user about a request that was refused without asking.
@@ -49,6 +55,7 @@ fn converse_with(
     match a {
         .Codex { .. } => run_codex_approvals(request, emit)
         .Claude { .. } => run_claude_approvals(request, emit)
+        .Cursor { .. } => run_cursor(request, emit)
         // `opencode run` has no way to ask, and would act without it.
         .OpenCode { .. } | .Fallback { .. } => {
             emit(.Failed("${a.kind().display_name()} cannot ask for approval here; switch to full-access"))

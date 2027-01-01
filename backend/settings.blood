@@ -21,6 +21,8 @@ pub struct CliConfig {
     pub home_dir: str,
     pub custom_models: Vec<str>,
     pub model_options: Vec<ModelOptions>,
+    /// See provider_fields.blood.
+    pub extra: ConfigExtras = ConfigExtras {},
 }
 
 pub fn CliConfig.default() -> CliConfig {
@@ -58,8 +60,8 @@ pub fn CliConfig.set_option(mut c: CliConfig, model: str, id: str, value: Option
     c.model_options = others
 }
 
-/// The providers with settings. Cursor has no CLI.
-pub fn configurable_providers() -> Vec<provider.ProviderKind> { [.Codex, .ClaudeAgent, .OpenCode] }
+/// The providers with settings, in the order they are listed.
+pub fn configurable_providers() -> Vec<provider.ProviderKind> { [.Codex, .ClaudeAgent, .Cursor, .OpenCode] }
 
 // --- What each CLI supports ---
 
@@ -69,7 +71,7 @@ pub fn default_binary(kind: provider.ProviderKind) -> str {
         .Codex => CODEX_BIN.clone()
         .ClaudeAgent => CLAUDE_BIN.clone()
         .OpenCode => OPENCODE_BIN.clone()
-        .Cursor => ""
+        .Cursor => CURSOR_BIN.clone()
     }
 }
 
@@ -81,9 +83,6 @@ pub fn home_variable(kind: provider.ProviderKind) -> Option<str> {
         .OpenCode | .Cursor => .None
     }
 }
-
-/// Whether turns of this provider pass a model, so that custom models mean something.
-pub fn takes_model(kind: provider.ProviderKind) -> bool { kind == .Codex || kind == .ClaudeAgent }
 
 /// A per-model option and its values.
 @derive(Eq, Show)
@@ -172,7 +171,9 @@ pub fn CliSettings.encode(s: CliSettings) -> str {
         }
         // A default instance without a name of its own is written as before instances existed.
         let name = if instance.name.is_empty() { "" } else { "\"name\":${json_str(instance.name)}," }
-        let config = "$name\"enabled\":${c.enabled},\"binaryPath\":${json_str(c.binary_path)},\"homePath\":${json_str(c.home_dir)},\"customModels\":[$models],\"modelOptions\":{${std.text.join(options, ",")}}}"
+        let config = "$name\"enabled\":${c.enabled},\"binaryPath\":${json_str(c.binary_path)},\"homePath\":${json_str(c.home_dir)},\"customModels\":[$models],\"modelOptions\":{${std.text.join(options, ",")}}${encode_extras(c.extra)}}"
+        // Written once it is used, so that older files stay as they are.
+        if instance.kind == .Cursor && instance == Instance.new_default(.Cursor) { continue }
         if instance.is_default() {
             providers.push("${json_str(instance.id)}:{$config")
         } else {
@@ -236,7 +237,7 @@ fn decode_config(kind: provider.ProviderKind, value: std.json.Value, mut c: CliC
             "modelOptions" => decode_options(kind, field, mut c)
             "name" => decode_name(field, mut name)
             "id" | "provider" | "removed" => added
-            _ => false
+            member => decode_extra(member, field, mut c)
         }
         if !used { intact = false }
     }
@@ -294,6 +295,8 @@ pub struct CliSetup {
     /// The whole environment as `KEY=VALUE`, or `.None` to inherit this process's.
     pub env: Option<Vec<str>>,
     pub options: Vec<provider.ProviderOptionSelection>,
+    /// Arguments from the settings, for every run of a turn.
+    pub args: Vec<str> = [],
 }
 
 /// The chosen value of an option for this run.
@@ -312,15 +315,17 @@ fn CliSetup.launch(s: CliSetup, move command: std.sys.Command) -> std.sys.Comman
 }
 
 /// `command` as the request's settings want it: program and environment, and for a one-shot
-/// command also the model options as flags. They go before all other arguments (after `exec` or
-/// `exec resume` for Codex), so they cannot end up behind the prompt or a list of files.
+/// command also the model options as flags. They go before all other arguments (after `run` for
+/// OpenCode), so they cannot end up behind the prompt or a list of files.
 fn configured(move command: std.sys.Command, request: TurnRequest, kind: provider.ProviderKind) -> std.sys.Command {
     let .Some(setup) = request.setup else { return command }
-    let at: u64 = 0
-    if kind == .Codex { at = if command.args.len() > 1 && command.args[1] == "resume" { 2 } else { 1 } }
+    let at: u64 = if kind == .OpenCode { 1 } else { 0 }
     let args: Vec<str> = []
     for i in 0..command.args.len() {
-        if i == at { push_flags(setup, kind, mut args) }
+        if i == at {
+            for arg in setup.args { args.push(arg.clone()) }
+            push_flags(setup, kind, mut args)
+        }
         args.push(command.args[i].clone())
     }
     command.args = args
@@ -356,16 +361,21 @@ fn codex_thread_options(request: TurnRequest) -> str {
     if setup.option("verbosity") is .Some(value) { ",\"config\":{\"model_verbosity\":${json_str(value)}}" } else { "" }
 }
 
-/// `env` as `KEY=VALUE` entries with `name` set to `value`. Windows ignores case in names, and
-/// lists hidden entries without one.
-fn env_with(env: Vec<(str, str)>, name: str, value: str) -> Vec<str> {
-    let windows = std.os.target() is .Windows
+fn same_variable(a: str, b: str) -> bool { if std.os.target() is .Windows { a.lower() == b.lower() } else { a == b } }
+
+/// `env` as `KEY=VALUE` entries with `changes` made, the last one of a name winning. Windows ignores
+/// case in names, and lists hidden entries without one.
+fn env_with(env: Vec<(str, str)>, changes: Vec<(str, str)>) -> Vec<str> {
     let entries: Vec<str> = []
     for entry in env {
-        let same = if windows { entry.0.lower() == name.lower() } else { entry.0 == name }
-        if !same && !entry.0.is_empty() && !entry.0.contains("=") { entries.push("${entry.0}=${entry.1}") }
+        if changes.any({ c => same_variable(c.0, entry.0) }) || entry.0.is_empty() || entry.0.contains("=") { continue }
+        entries.push("${entry.0}=${entry.1}")
     }
-    entries.push("$name=$value")
+    for i in 0..changes.len() {
+        let later = false
+        for j in i + 1..changes.len() { if same_variable(changes[i].0, changes[j].0) { later = true } }
+        if !later { entries.push("${changes[i].0}=${changes[i].1}") }
+    }
     entries
 }
 
@@ -392,7 +402,7 @@ pub fn AdapterRegistry.set_available(mut r: AdapterRegistry, instance: str, avai
         .Codex => r.adapters.push((instance.clone(), .Codex { available }))
         .ClaudeAgent => r.adapters.push((instance.clone(), .Claude { available }))
         .OpenCode => r.adapters.push((instance.clone(), .OpenCode { available }))
-        .Cursor => ()
+        .Cursor => r.adapters.push((instance.clone(), .Cursor { available }))
     }
 }
 
@@ -404,9 +414,12 @@ pub fn AdapterRegistry.setup(r: AdapterRegistry, instance: str, model: str) -> C
     for entry in c.model_options {
         if entry.model == model { options = entry.selections.clone() }
     }
-    let env: Option<Vec<str>> = .None
-    if !c.home_dir.is_empty() && home_variable(kind) is .Some(name) { env = .Some(env_with(r.env, name, c.home_dir)) }
-    CliSetup { binary: if c.binary_path.is_empty() { default_binary(kind) } else { c.binary_path.clone() }, env, options }
+    let changes = c.variables(kind)
+    let env: Option<Vec<str>> = if changes.is_empty() { .None } else { .Some(env_with(r.env, changes)) }
+    CliSetup {
+        binary: if c.binary_path.is_empty() { default_binary(kind) } else { c.binary_path.clone() },
+        env, options, args: c.extra_args(kind),
+    }
 }
 
 /// The config folder an instance's CLI uses, empty for the CLI's own default.

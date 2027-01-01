@@ -1,0 +1,104 @@
+// Draws markdown: headings, bold, inline code and links without their markers, and code blocks.
+// Ported from t1code's `MessageMarkdown`, which leaves the inline part to OpenTUI.
+namespace app
+
+/// t1code's `markup.raw.inline`.
+fn inline_code_color() -> ui.tokens.PackedColor { ui.tokens.PackedColor.rgb(0x9b, 0xd1, 0xff) }
+
+/// Where `needle` starts in `text` at or after `from`.
+fn find_from(text: str, needle: str, from: u64) -> Option<u64> {
+    if from >= text.len() { return .None }
+    let at = text[from..text.len()].find(needle) catch { _ => return .None }
+    .Some(from + at)
+}
+
+/// One line of prose as styled spans.
+fn inline_spans(line: str, color: ui.tokens.PackedColor, palette: present.Palette) -> Vec<Span> {
+    let text = line.clone()
+    let heading = false
+    let trimmed = line.trim_start()
+    let marks: u64 = 0
+    while marks < trimmed.len() && marks < 7 && trimmed.byte(marks) == 0x23 { marks += 1 }
+    if marks > 0 && marks < 7 && marks < trimmed.len() && trimmed.byte(marks) == 0x20 {
+        heading = true
+        text = trimmed[marks..trimmed.len()].trim()
+    }
+    let spans: Vec<Span> = []
+    let from: u64 = 0
+    let bold = heading
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == 0x60 {
+            if find_from(text, "`", at + 1) is .Some(close) {
+                if close > at + 1 {
+                    if at > from { spans.push(Span { text: text[from..at].clone(), fg: color, bold }) }
+                    spans.push(Span { text: text[at + 1..close].clone(), fg: inline_code_color(), bg: palette.surface_alt })
+                    at = close + 1
+                    from = at
+                    continue
+                }
+            }
+        } else if b == 0x2A && at + 1 < text.len() && text.byte(at + 1) == 0x2A {
+            // An opening marker needs its closing one; otherwise it is text, like a glob.
+            if (bold && !heading) || find_from(text, "**", at + 2).is_some() {
+                if at > from { spans.push(Span { text: text[from..at].clone(), fg: color, bold }) }
+                if !heading { bold = !bold }
+                at += 2
+                from = at
+                continue
+            }
+        }
+        at += 1
+    }
+    if from < text.len() { spans.push(Span { text: text[from..text.len()].clone(), fg: color, bold }) }
+    spans
+}
+
+/// Wrap styled text to `width` cells at spaces, like `wrap_cells`.
+fn wrap_spans(spans: Vec<Span>, width: u64) -> Vec<Line> {
+    let limit = std.num.max(width, 1)
+    // Styles by character, so that a word may change style in the middle.
+    let whole = ""
+    let ends: Vec<u64> = []
+    for s in spans {
+        whole.push(s.text)
+        ends.push(whole.len())
+    }
+    let lines: Vec<Line> = []
+    let from: u64 = 0
+    let run: u64 = 0
+    for row in wrap_cells(whole, limit) {
+        // A wrapped row drops the space it broke at.
+        while !row.is_empty() && from < whole.len() && !whole[from..whole.len()].starts_with(row) { from += 1 }
+        let row_end = std.num.min(from + row.len(), whole.len())
+        let out: Vec<Span> = []
+        while from < row_end {
+            while run < ends.len() && ends[run] <= from { run += 1 }
+            let end = std.num.min(ends[run], row_end)
+            out.push(Span { text: whole[from..end].clone(), fg: spans[run].fg, bg: spans[run].bg, bold: spans[run].bold })
+            from = end
+        }
+        lines.push(Line { spans: out })
+    }
+    lines
+}
+
+/// Markdown as rows of at most `width` cells.
+fn markdown_lines(content: str, color: ui.tokens.PackedColor, width: u64, palette: present.Palette, mut lines: Vec<Line>) {
+    for segment in present.parse_message_markdown_segments(plain(content)) {
+        match segment {
+            .Markdown { content: text } => {
+                for raw in text.lines() { lines.append_move(wrap_spans(inline_spans(raw, color, palette), width)) }
+            }
+            .Code { content: code, language } => {
+                lines.push(line_of(Span {
+                    text: " ${language.clone() ?? "code"} ",
+                    fg: palette.code_block_language,
+                    bg: palette.code_block_bg,
+                }))
+                code_lines(code, language, width, palette, mut lines)
+            }
+        }
+    }
+}

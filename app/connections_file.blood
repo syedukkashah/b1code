@@ -15,6 +15,9 @@ struct ConnectionsFile { servers: Vec<SavedServer> }
 /// Host and port, for the screen.
 fn SavedServer.label(s: SavedServer) -> str { s.url[(s.url.find("://") ?? 0) + 3..s.url.len()].clone() }
 
+/// The address of the web page the same server has.
+fn SavedServer.http_url(s: SavedServer) -> str { "http${s.url[2..s.url.len()]}" }
+
 fn SavedServer.is_secure(s: SavedServer) -> bool { s.url.starts_with("wss://") }
 
 /// Whether connecting would send the token readable to anyone on the way.

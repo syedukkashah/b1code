@@ -31,6 +31,7 @@ test "every kind of event round-trips on one line" {
         .ThreadArchived { thread_id: "t" },
         .ThreadUnarchived { thread_id: "t" },
         .ThreadMetaUpdated { thread_id: "t", title: .Some("x"), model: .None },
+        .ThreadWorkspaceSet { thread_id: "t", branch: .Some("b/c"), worktree_path: .Some("C:\\w t"), new_worktree: true },
         .ThreadRuntimeModeSet { thread_id: "t", runtime_mode: .ApprovalRequired },
         .ThreadInteractionModeSet { thread_id: "t", interaction_mode: .Default },
         .ThreadMessageSent { thread_id: "t", message_id: "m", text: "\u{1f600}\r\n\t\u{0}" },
@@ -40,6 +41,15 @@ test "every kind of event round-trips on one line" {
         .ThreadAssistantMessageDelta { thread_id: "t", message_id: "m", turn_id: "u", delta: "d" },
         .ThreadAssistantMessageCompleted { thread_id: "t", message_id: "m", turn_id: "u" },
         .ThreadActivityAppended { thread_id: "t", activity_id: "a", tone: "tool", summary: "s", turn_id: .None },
+        .ThreadActivityAppended {
+            thread_id: "t", activity_id: "a", tone: "tool", summary: "s", turn_id: .Some("u"),
+            work: .Some(provider.WorkItem { title: "File change", item_type: "file_change", files: ["a", "b"] }),
+        },
+        .ThreadPlanProposed { thread_id: "t", plan_id: "p1", turn_id: "u", markdown: "# P\n- \"x\"" },
+        .ThreadPlanImplemented { thread_id: "t", plan_id: "p1" },
+        .ThreadTasksUpdated {
+            thread_id: "t", turn_id: "u", explanation: "", steps: [provider.PlanStep { text: "s", status: .InProgress }],
+        },
         .ThreadTurnCompleted { thread_id: "t", turn_id: "u" },
         .ThreadTurnErrored { thread_id: "t", turn_id: "u", message: "e" },
     ]

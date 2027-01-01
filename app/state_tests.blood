@@ -71,8 +71,8 @@ test "the pending turn carries the request and is taken once" {
         app.composer = "again"
         app.submit_composer()
         assert app.take_pending().is_none()
-        assert app.composer == "again"
-        assert app.status == Option.Some("A turn is already running")
+        assert app.composer.is_empty()
+        assert app.status == Option.Some("Queued until this turn ends")
     }
 }
 

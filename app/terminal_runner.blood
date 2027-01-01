@@ -47,6 +47,8 @@ pub struct TerminalPane {
     /// The columns and rows the shell was told.
     told_cols: u64 = 0,
     told_rows: u64 = 0,
+    /// Set when the shell is one of the connected server (remote_terminal.blood).
+    server: Option<ServerShell> = .None,
 }
 
 pub struct TerminalTab { pub panes: Vec<TerminalPane>, pub active: u64 = 0 }
@@ -159,7 +161,7 @@ fn TerminalPane.in_program(pane: TerminalPane) -> bool { pane.status is .Running
 
 /// The folder and variables of a new shell in the selected thread, or why there can be none.
 fn AppState.shell_place(app: AppState) -> Result<(str, Vec<(str, str)>), str> {
-    if app.remote.is_on() { return .Err("The terminal works on this computer only: /disconnect first") }
+    if app.remote.is_on() && app.remote.link.phase != .Online { return .Err("Not connected: the terminal needs the server") }
     let .Some(thread) = app.active_thread() else { return .Err("Select a thread with a workspace before opening Terminal.") }
     let cwd = app.thread_cwd(thread.id)
     let root = cwd.clone()
@@ -170,7 +172,7 @@ fn AppState.shell_place(app: AppState) -> Result<(str, Vec<(str, str)>), str> {
 fn AppState.new_pane(mut app: AppState, cwd: str, env: Vec<(str, str)>) -> TerminalPane {
     let id = app.terminal.next_id
     app.terminal.next_id += 1
-    TerminalPane { id, cwd: cwd.clone(), env: env.clone(), vt: Vt.new(80, 24) }
+    TerminalPane { id, cwd: cwd.clone(), env: env.clone(), vt: Vt.new(80, 24), server: app.server_shell(id) }
 }
 
 /// Show the drawer with at least one shell and give it the keyboard. False, with a status, if it cannot.
@@ -251,6 +253,7 @@ fn AppState.close_terminal(mut app: AppState) {
     app.terminal.held_button = .None
     let pane = app.terminal.threads[t].tabs[tab].panes.remove(at) catch { _ => return }
     if pane.pty != 0 { app.terminal.ended.push(pane.pty) }
+    app.end_server_shell(pane)
     if !app.terminal.threads[t].tabs[tab].panes.is_empty() {
         app.terminal.threads[t].tabs[tab].active = sub_sat(at, 1)
         return
@@ -264,6 +267,9 @@ fn AppState.clear_terminal(mut app: AppState) {
     let .Some((t, tab, at)) = app.active_pane_at() else { return }
     app.terminal.threads[t].tabs[tab].panes[at].vt.clear_history()
     app.terminal.threads[t].tabs[tab].panes[at].scroll = 0
+    if app.terminal.threads[t].tabs[tab].panes[at].server.clone() is .Some(shell) {
+        app.clear_server_shell(app.terminal.threads[t].tabs[tab].panes[at].id, shell)
+    }
     app.terminal.notice = .Some("Terminal cleared")
 }
 
@@ -271,6 +277,11 @@ fn AppState.clear_terminal(mut app: AppState) {
 fn AppState.restart_pane(mut app: AppState, at: (u64, u64, u64), cwd: str, env: Vec<(str, str)>) {
     let pane = app.new_pane(cwd, env)
     let (t, tab, p) = at
+    // The server starts an ended shell again, and one that gets another folder or other variables.
+    if app.terminal.threads[t].tabs[tab].panes[p].server.clone() is .Some(shell) {
+        shell.asked = false
+        pane.server = .Some(shell)
+    }
     let old = app.terminal.threads[t].tabs[tab].panes.replace(p, move pane) catch { _ => return }
     if old.pty != 0 { app.terminal.ended.push(old.pty) }
     app.terminal.held_button = .None
@@ -522,8 +533,8 @@ fn TerminalPane.start(mut pane: TerminalPane, shells: Vec<Vec<str>>, inherited: 
 
 /// Pass input, size and output between a pane and its shell. Returns an error to show.
 fn TerminalPane.pump(mut pane: TerminalPane, shells: Vec<Vec<str>>, inherited: Vec<(str, str)>) -> Option<str> needs { Pty } {
-    // The size is known once the pane was drawn.
-    if pane.area.cols == 0 || pane.area.rows == 0 { return .None }
+    // The size is known once the pane was drawn. A server's shell has no pseudo-terminal here.
+    if pane.area.cols == 0 || pane.area.rows == 0 || pane.server.is_some() { return .None }
     if pane.status is .Starting {
         let problem = pane.start(shells, inherited)
         if problem.is_some() { return problem }

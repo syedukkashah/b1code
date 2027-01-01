@@ -72,11 +72,6 @@ fn AppState.open_project_entry(mut app: AppState, step: EntryStep, text: str) {
     app.set_entry_text(text)
 }
 
-/// Continue as "Add project" when the command palette's text turns out to be a path.
-fn AppState.open_typed_path(mut app: AppState) {
-    if is_path_query(app.command_palette_query) { app.open_project_entry(.Folder, app.command_palette_query.clone()) }
-}
-
 /// Replace the typed text, which makes earlier answers stale.
 fn AppState.set_entry_text(mut app: AppState, text: str) {
     let id = app.next_job_id()
@@ -241,19 +236,21 @@ fn AppState.apply_project_command(mut app: AppState, text: str) -> bool {
 /// Fold one worker report into the state.
 fn AppState.apply_project_report(mut app: AppState, report: ProjectReport) needs { std.sys.Clock } {
     let shown = app.overlay == .ProjectEntry
+    // The command palette asks for folders too.
+    let asked = shown || app.overlay == .CommandPalette
     match report {
         .Folders { id, found } => {
             // A check started after the text was typed does not make its suggestions stale.
             let current = id == app.project_entry.last_id || (app.project_entry.checking && id + 1 == app.project_entry.last_id)
-            if shown && current { app.project_entry.suggestions = found.clone() }
+            if asked && current { app.project_entry.suggestions = found.clone() }
         }
         .Opened { id, path } => {
-            if !shown || id != app.project_entry.last_id { return }
+            if !asked || id != app.project_entry.last_id { return }
             app.show_directory(path)
             app.status = .Some("Project: ${plain(path)}")
         }
         .OpenFailed { id, message } => {
-            if !shown || id != app.project_entry.last_id { return }
+            if !asked || id != app.project_entry.last_id { return }
             app.project_entry.checking = false
             app.project_entry.error = .Some(message.clone())
         }

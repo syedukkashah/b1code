@@ -1,0 +1,195 @@
+// Turns running side by side, one per thread at most. Each runs in a task scope of its own, so a
+// stop ends only that turn's provider process. What the user decides reaches a turn through the
+// desk (`DeskState`), addressed by turn id; what a turn reports comes back as `ProviderEvent.OfTurn`.
+namespace app
+
+/// How often a waiting turn looks at the desk. A cancelled wait ends at once.
+const DESK_POLL_NS: i64 = 25_000_000
+
+/// A turn that was handed over and has not left yet.
+struct DeskTurn { turn_id: str, thread_id: str }
+
+/// Where the event loop leaves stops and answers for the running turns.
+struct DeskState {
+    /// Handed over but not picked up by a task yet, oldest first.
+    waiting: Vec<PendingTurn> = [],
+    /// In the order they were handed over.
+    turns: Vec<DeskTurn> = [],
+    stopped: Vec<str> = [],
+    answers: Vec<ApprovalAnswer> = [],
+    question_answers: Vec<QuestionAnswer> = [],
+    /// Projects whose snapshot took too long.
+    slow: Vec<str> = [],
+    closed: bool = false,
+}
+
+fn desk_enter(desk: view std.sync.Mutex<DeskState>, turn: PendingTurn) {
+    desk.with { mut d =>
+        d.turns.push(DeskTurn { turn_id: turn.turn_id.clone(), thread_id: turn.thread_id.clone() })
+        d.waiting.push(turn.clone())
+    }
+}
+
+/// Pick up the oldest waiting turn.
+fn desk_pick_up(desk: view std.sync.Mutex<DeskState>) -> Option<PendingTurn> {
+    desk.with { mut d => try { .Some(d.waiting.remove(0)?) } catch { _ => .None } }
+}
+
+fn desk_leave(desk: view std.sync.Mutex<DeskState>, turn_id: str, slow: Vec<str>) {
+    desk.with { mut d =>
+        d.turns.retain { t => t.turn_id != turn_id }
+        d.stopped.retain { id => id != turn_id }
+        d.answers.retain { a => a.turn_id != turn_id }
+        d.question_answers.retain { a => a.turn_id != turn_id }
+        for root in slow { if !d.slow.contains(root) { d.slow.push(root.clone()) } }
+    }
+}
+
+/// Whether no earlier turn of the same thread is still finishing.
+fn desk_is_next(desk: view std.sync.Mutex<DeskState>, turn: PendingTurn) -> bool {
+    desk.with { mut d =>
+        match d.turns.find_index({ t => t.thread_id == turn.thread_id }) {
+            .Some(i) => d.turns[i].turn_id == turn.turn_id
+            .None => true
+        }
+    }
+}
+
+fn desk_stop(desk: view std.sync.Mutex<DeskState>, turn_id: str) {
+    desk.with { mut d => d.stopped.push(turn_id.clone()) }
+}
+
+fn desk_is_stopped(desk: view std.sync.Mutex<DeskState>, turn_id: str) -> bool {
+    desk.with { mut d => d.closed || d.stopped.contains(turn_id) }
+}
+
+fn desk_answer(desk: view std.sync.Mutex<DeskState>, answer: ApprovalAnswer) {
+    desk.with { mut d => d.answers.push(answer.clone()) }
+}
+
+/// Take the answer to one request of one turn. Request ids repeat between turns.
+fn desk_take_answer(desk: view std.sync.Mutex<DeskState>, turn_id: str, id: str) -> Option<provider.Decision> {
+    desk.with { mut d =>
+        match d.answers.find_index({ a => a.turn_id == turn_id && a.id == id }) {
+            .Some(i) => {
+                let decision = d.answers[i].decision
+                d.answers.retain { a => !(a.turn_id == turn_id && a.id == id) }
+                .Some(decision)
+            }
+            .None => .None
+        }
+    }
+}
+
+fn desk_answer_questions(desk: view std.sync.Mutex<DeskState>, answer: QuestionAnswer) {
+    desk.with { mut d => d.question_answers.push(answer.clone()) }
+}
+
+fn desk_take_question_answer(desk: view std.sync.Mutex<DeskState>, turn_id: str, id: str) -> Option<Vec<provider.Answer>> {
+    desk.with { mut d =>
+        match d.question_answers.find_index({ a => a.turn_id == turn_id && a.id == id }) {
+            .Some(i) => {
+                let answers = d.question_answers[i].answers.clone()
+                d.question_answers.retain { a => !(a.turn_id == turn_id && a.id == id) }
+                .Some(answers)
+            }
+            .None => .None
+        }
+    }
+}
+
+fn desk_close(desk: view std.sync.Mutex<DeskState>) { desk.with { mut d => { d.closed = true } } }
+
+/// Sleep until the next look at the desk. False when the task was cancelled.
+fn desk_pause() -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.Duration { ns: DESK_POLL_NS })?
+        true
+    } catch { _ => false }
+}
+
+/// Waits for the user's answer to a request of the turn `turn_id`. A stopped turn, a cancelled
+/// task and quitting all cancel the request.
+pub layer TurnApprovals(desk: view std.sync.Mutex<DeskState>, turn_id: str): backend.Approvals needs { std.tasks.Tasks } {
+    fn wait(id: str) -> provider.Decision {
+        loop {
+            if desk_is_stopped(desk, turn_id) { return .Cancel }
+            if desk_take_answer(desk, turn_id, id) is .Some(decision) { return decision }
+            if !desk_pause() { return .Cancel }
+        }
+    }
+
+    fn answers(id: str) -> Option<Vec<provider.Answer>> {
+        loop {
+            if desk_is_stopped(desk, turn_id) { return .None }
+            if desk_take_question_answer(desk, turn_id, id) is .Some(answers) { return .Some(answers) }
+            if !desk_pause() { return .None }
+        }
+    }
+}
+
+fn wait_for_stop(desk: view std.sync.Mutex<DeskState>, turn_id: str) needs { std.tasks.Tasks } {
+    loop {
+        if desk_is_stopped(desk, turn_id) || !desk_pause() { return }
+    }
+}
+
+/// Run the turn's provider process, sending on what it reports.
+fn run_adapter(
+    turn: PendingTurn,
+    desk: view std.sync.Mutex<DeskState>,
+    events: std.sync.Channel<backend.ProviderEvent>,
+) needs { backend.AgentProcess, backend.FallbackProvider, std.tasks.Tasks } {
+    provide { TurnApprovals(desk, turn.turn_id.clone()) } {
+        turn.adapter.run(turn.request) { event =>
+            // A closed channel means that the app is quitting.
+            let _ = events.send(.OfTurn { turn_id: turn.turn_id.clone(), event: std.Box.new(event.clone()) })
+        }
+    }
+}
+
+/// Run one turn from its first snapshot to its last.
+fn run_turn(
+    turn: PendingTurn,
+    desk: view std.sync.Mutex<DeskState>,
+    events: std.sync.Channel<backend.ProviderEvent>,
+    snapshots: SnapshotSetup,
+    diffs: std.sync.Channel<DiffReport>,
+) needs { backend.AgentProcess, backend.FallbackProvider, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    while !desk_is_next(desk, turn) {
+        if !desk_pause() { return desk_leave(desk, turn.turn_id, []) }
+    }
+    if desk_is_stopped(desk, turn.turn_id) { return desk_leave(desk, turn.turn_id, []) }
+    let recorder = TurnRecorder { setup: snapshots.clone(), slow: desk.with { mut d => d.slow.clone() } }
+    let before = recorder.before(turn)
+    // The first arm to end cancels the other; cancelling the first aborts the provider's process.
+    race {
+        run_adapter(turn, desk, events),
+        wait_for_stop(desk, turn.turn_id),
+    }
+    recorder.after(turn, before, diffs)
+    desk_leave(desk, turn.turn_id, recorder.slow)
+}
+
+/// Start each turn in `turns` as it arrives, next to those already running. Returns after `turns`
+/// is closed and every turn has ended.
+fn run_turns(
+    turns: std.sync.Channel<PendingTurn>,
+    desk: view std.sync.Mutex<DeskState>,
+    events: std.sync.Channel<backend.ProviderEvent>,
+    snapshots: SnapshotSetup,
+    diffs: std.sync.Channel<DiffReport>,
+) needs { backend.AgentProcess, backend.FallbackProvider, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        loop {
+            let turn = turns.recv() catch { _ => break }
+            // Entered here and not in the task: turns of one thread must keep their order.
+            desk_enter(desk, turn)
+            running.push(fork {
+                if desk_pick_up(desk) is .Some(next) { run_turn(next, desk, events, snapshots, diffs) }
+            })
+        }
+        for task in move running { std.tasks.Task.join_ok(move task) }
+    }
+}

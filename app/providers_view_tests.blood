@@ -1,0 +1,239 @@
+namespace app
+
+fn providers_app() -> AppState needs { std.sys.Clock } {
+    let app = demo()
+    app.select_provider(.Codex)
+    app.open_main_view(.Providers)
+    app
+}
+
+fn old_version(instance: str) -> backend.ProviderVersion {
+    backend.ProviderVersion {
+        instance: instance.clone(), kind: .ClaudeAgent, installed: true, version: "1.0.0", latest: "1.2.0",
+        update: .Some(backend.UpdateCommand { program: "claude", args: ["update"] }),
+    }
+}
+
+test "/settings and the palette open the view" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.composer = "/settings"
+        app.submit_composer()
+        assert app.views.current == .Providers
+        assert app.composer.is_empty()
+        settings_keys(mut app, [.Esc])
+        assert app.views.current == .Thread
+        app.run_command("commandPalette.toggle")
+        settings_text_keys(mut app, "provider set")
+        settings_keys(mut app, [.Enter])
+        assert app.views.current == .Providers
+    }
+}
+
+test "the view shows t1code's sections and controls, at any size" {
+    provide { std.sys.Clock.Fixed } {
+        let app = providers_app()
+        press_provider(mut app, .Edit(.ClaudeAgent))
+        let text = providers_text(app, 110)
+        for part in [
+            "Text generation model", "gpt-5.4-mini ▾", "Model preferences", "Star", "Custom models", "Add model", "Provider Installs",
+            "Early Access", "Refresh", "Launch arguments", "Accent color", "Environment variables", "Additional instances", "ACP Registry", "Soon",
+        ] { assert text.contains(part) }
+        for (w, h) in [(120u16, 40u16), (60, 20), (40, 9), (10, 6), (1, 1)] { render(mut app, w, h) }
+        for width in [0u64, 1, 5, 20] { providers_text(app, width) }
+    }
+}
+
+test "the arrow keys reach every control and Enter presses it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = providers_app()
+        render(mut app, 120, 24)
+        let count = app.views.providers.controls.places.len()
+        let steps: u64 = 0
+        while app.views.providers.controls.selected != on(.Toggle("claudeAgent")) && steps < count {
+            settings_keys(mut app, [.Down])
+            render(mut app, 120, 24)
+            assert app.hits.find(app.views.providers.controls.selected).is_some()
+            steps += 1
+        }
+        settings_keys(mut app, [.Enter])
+        assert !app.enabled("claudeAgent")
+    }
+}
+
+test "a disabled provider is not offered and gets no turns" {
+    provide { std.sys.Clock.Fixed } {
+        let app = providers_app()
+        press_provider(mut app, .Toggle("codex"))
+        assert app.draft_provider == .ClaudeAgent
+        assert app.catalog().len() == 1
+        assert app.settings.recheck
+        settings_keys(mut app, [.Esc])
+        app.composer = "/provider codex"
+        app.submit_composer()
+        assert app.status == .Some("Codex is disabled in /settings")
+
+        // With every provider disabled no turn starts, and the prompt is kept.
+        press_provider(mut app, .Toggle("claudeAgent"))
+        app.composer = "hello"
+        app.submit_composer()
+        assert app.pending_turn.is_none()
+        assert app.composer == "hello"
+    }
+}
+
+test "paths are typed, checked and passed to the turn" {
+    provide { std.sys.Clock.Fixed } {
+        let app = providers_app()
+        app.select_provider(.ClaudeAgent)
+        let binary = ProviderInput.Field("claudeAgent", .Binary)
+        fill(mut app, binary, "./claude")
+        assert app.views.providers.error.is_some()
+        // A refused text keeps its input, also when something else is clicked.
+        press_provider(mut app, .Toggle("claudeAgent"))
+        assert app.enabled("claudeAgent")
+        settings_keys(mut app, [.Esc])
+        press_provider(mut app, .Input(binary))
+        handle_paste(mut app, "\"${a_path("claude.exe")}\"\n")
+        settings_keys(mut app, [.Enter])
+        assert app.views.providers.editing.is_none()
+        fill(mut app, .Field("claudeAgent", .Home), a_path("home"))
+        settings_keys(mut app, [.Esc])
+        app.composer = "hello"
+        app.submit_composer()
+        let setup = pending_setup(mut app)
+        assert setup.binary == a_path("claude.exe")
+        assert setup.env == .Some(["CLAUDE_CONFIG_DIR=${a_path("home")}"])
+    }
+}
+
+test "custom models are offered, take options and can be removed" {
+    provide { std.sys.Clock.Fixed } {
+        let app = providers_app()
+        press_provider(mut app, .Menu(.CustomInstance))
+        press_provider(mut app, .Choose(1))
+        press_provider(mut app, .Menu(.PreferencesInstance))
+        press_provider(mut app, .Choose(1))
+        fill(mut app, .CustomModel, "my-model[1m]")
+        fill(mut app, .CustomModel, "my-model[1m]")
+        assert app.views.providers.error.is_some()
+        settings_keys(mut app, [.Esc])
+        for i in 0..3 { press_provider(mut app, .Option("my-model[1m]", "effort")) }
+        assert app.registry.settings.get("claudeAgent").option("my-model[1m]", "effort") == .Some("high")
+        assert providers_text(app, 100).contains("1 saved model slug(s)")
+        app.select_provider(.ClaudeAgent)
+        app.draft_model = "my-model[1m]"
+        press_provider(mut app, .RemoveCustom("claudeAgent", "my-model[1m]"))
+        assert app.registry.settings.get("claudeAgent") == backend.CliConfig.default()
+        assert app.draft_model == provider.catalog_entry(.ClaudeAgent).default_model().slug
+    }
+}
+
+test "models are starred, hidden, moved and put back" {
+    provide { std.sys.Clock.Fixed } {
+        let app = providers_app()
+        let second = app.entry("codex").models[1].slug.clone()
+        press_provider(mut app, .Move(second.clone(), true))
+        assert app.config_of("codex").ordered_models(app.entry("codex").models)[0].slug == second
+        press_provider(mut app, .Star(second.clone()))
+        press_provider(mut app, .HideModel(second.clone()))
+        assert providers_text(app, 100).contains("1 favorite · 1 hidden")
+        press_provider(mut app, .ResetPreferences)
+        assert app.config_of("codex") == backend.CliConfig.default()
+    }
+}
+
+test "an instance is added, named, and removed after a question" {
+    provide { std.sys.Clock.Fixed } {
+        let app = providers_app()
+        press_provider(mut app, .Add(.ClaudeAgent))
+        let added = app.registry.settings.instances().filter { i => i.kind == .ClaudeAgent && !i.is_default() }
+        let id = added[0].id.clone()
+        assert app.views.providers.editing == .Some((ProviderInput.Name(id.clone()), "Claude 2"))
+        settings_text_keys(mut app, "b")
+        settings_keys(mut app, [.Enter])
+        assert app.instance_name(id) == "Claude 2b"
+        // The name is taken by another instance.
+        press_provider(mut app, .Input(.Name(id.clone())))
+        app.type_provider_input("codex")
+        settings_keys(mut app, [.Enter])
+        assert app.views.providers.error.is_some()
+        settings_keys(mut app, [.Esc])
+        press_provider(mut app, .Remove(id.clone()))
+        press_provider(mut app, .Refresh)
+        press_provider(mut app, .Remove(id.clone()))
+        assert app.registry.settings.instances().len() == 5
+        press_provider(mut app, .Remove(id.clone()))
+        assert app.registry.settings.instances().len() == 4
+    }
+}
+
+test "a secret variable reaches the CLI and is never drawn" {
+    provide { std.sys.Clock.Fixed } {
+        let app = providers_app()
+        press_provider(mut app, .Edit(.Codex))
+        fill(mut app, .EnvValue("codex"), "early")
+        assert app.views.providers.error.is_some()
+        settings_keys(mut app, [.Esc])
+        fill(mut app, .EnvName("codex"), "1BAD")
+        assert app.views.providers.error.is_some()
+        settings_keys(mut app, [.Esc])
+        fill(mut app, .EnvName("codex"), "API_KEY")
+        fill(mut app, .EnvValue("codex"), "hunter2")
+        assert app.registry.setup("codex", "").env == .Some(["API_KEY=hunter2"])
+        assert app.settings.recheck
+        let text = providers_text(app, 100)
+        assert text.contains("API_KEY · sensitive")
+        assert !text.contains("hunter2")
+        press_provider(mut app, .EnvRemove("codex", "API_KEY"))
+        assert app.registry.setup("codex", "").env.is_none()
+    }
+}
+
+test "the text generation model is chosen and reset" {
+    provide { std.sys.Clock.Fixed } {
+        let app = providers_app()
+        press_provider(mut app, .Menu(.TextModel))
+        press_provider(mut app, .Choose(1))
+        assert app.text_model() == "gpt-5.4"
+        press_provider(mut app, .ResetTextModel)
+        assert app.text_model() == backend.TEXT_GENERATION_MODEL
+    }
+}
+
+test "the sidebar tells of an update, opens the view and can be dismissed" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.apply_update_report(.Checked { versions: [old_version("claudeAgent")], at: 1 })
+        let text = render(mut app, 120, 40)
+        assert text.contains("Update available: Claude")
+        assert text.contains("Dismiss")
+        click(mut app, "Settings")
+        assert app.views.current == .Providers
+        press_provider(mut app, .DismissNotice)
+        assert !render(mut app, 120, 40).contains("Update available: Claude")
+        // A newer version is told again.
+        let newer = old_version("claudeAgent")
+        newer.latest = "1.3.0"
+        app.apply_update_report(.Checked { versions: [newer], at: 2 })
+        assert app.update_notice(2).is_some()
+    }
+}
+
+test "an update is queued once and its end is shown" {
+    provide { std.sys.Clock.Fixed } {
+        let app = providers_app()
+        app.apply_update_report(.Checked { versions: [old_version("claudeAgent")], at: 1 })
+        press_provider(mut app, .Update("claudeAgent"))
+        press_provider(mut app, .Update("claudeAgent"))
+        assert app.views.providers.updates.requests == ["claudeAgent"]
+        assert providers_text(app, 110).contains("Queued")
+        app.apply_update_report(.Started { instance: "claudeAgent" })
+        assert app.update_notice(5) is .Some(notice) && notice.tone == .Loading
+        app.apply_update_report(.Finished { instance: "claudeAgent", status: .Failed, message: "Update command exited with code 1.", at: 9 })
+        // The check that follows keeps the outcome.
+        app.apply_update_report(.Checked { versions: [old_version("claudeAgent")], at: 10 })
+        assert providers_text(app, 110).contains("exited with code 1.")
+        assert app.version_of("claudeAgent") is .Some(v) && v.can_update()
+    }
+}

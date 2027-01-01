@@ -55,15 +55,15 @@ layer ScriptedProcess(script: Script): AgentProcess {
             .Noisy => {
                 on_line("")
                 on_line("not json")
-                on_line(r#"  {"type":"thread.started","thread_id":"t"}  "#)
-                on_line(r#"{"type":"turn.completed"}"#)
+                on_line(r#"  {"type":"step_start","sessionID":"t"}  "#)
+                on_line(r#"{"type":"session.idle"}"#)
                 .Exited { success: false, stderr: "ignored after a terminal event" }
             }
             .SilentOk => .Exited { success: true, stderr: "warning" }
             .SilentFail => .Exited { success: false, stderr: "first\n  last  \n\n" }
             .SilentFailBlank => .Exited { success: false, stderr: " \n" }
             .FailAfterReady => {
-                on_line(r#"{"type":"thread.started","thread_id":"t"}"#)
+                on_line(r#"{"type":"step_start","sessionID":"t"}"#)
                 .Exited { success: false, stderr: "offline" }
             }
             .NoStart => .StartFailed { reason: "program not found: codex" }
@@ -94,8 +94,9 @@ fn run_scripted(adapter: ProviderAdapter, script: Script) -> Vec<ProviderEvent> 
     events
 }
 
-fn stream_codex(script: Script) -> Vec<ProviderEvent> {
-    run_scripted(.Codex { available: true }, script)
+/// OpenCode is the CLI that only streams.
+fn stream_cli(script: Script) -> Vec<ProviderEvent> {
+    run_scripted(.OpenCode { available: true }, script)
 }
 
 // r1code: mock_registry_streams_to_completion. It read through a channel; the VM
@@ -121,15 +122,15 @@ test "production registry provides every provider" {
 }
 
 test "streaming skips blank and non-JSON lines and keeps the terminal event" {
-    assert stream_codex(.Noisy)
+    assert stream_cli(.Noisy)
         == [ProviderEvent.SessionReady { session_id: .Some("t") }, ProviderEvent.Completed]
 }
 
 test "a stream without a terminal event is finished from the exit status" {
-    assert stream_codex(.SilentOk) == [ProviderEvent.Completed]
-    assert stream_codex(.SilentFail) == [ProviderEvent.Failed("last")]
-    assert stream_codex(.SilentFailBlank) == [ProviderEvent.Failed("provider exited with an error")]
-    assert stream_codex(.NoStart)
+    assert stream_cli(.SilentOk) == [ProviderEvent.Completed]
+    assert stream_cli(.SilentFail) == [ProviderEvent.Failed("last")]
+    assert stream_cli(.SilentFailBlank) == [ProviderEvent.Failed("provider exited with an error")]
+    assert stream_cli(.NoStart)
         == [ProviderEvent.Failed("failed to start provider: program not found: codex")]
 }
 test "one_line flattens, trims and truncates by character" {
@@ -152,7 +153,7 @@ test "line buffer joins chunks, splits characters safely and drops line endings"
 fn stream_resumed(script: Script) -> Vec<ProviderEvent> {
     let events: Vec<ProviderEvent> = []
     provide { ScriptedProcess(script), ScriptedFallback, DenyApprovals } {
-        ProviderAdapter.Codex { available: true }.run(resuming(.FullAccess, "t")) { event => events.push(event.clone()) }
+        ProviderAdapter.OpenCode { available: true }.run(resuming(.FullAccess, "t")) { event => events.push(event.clone()) }
     }
     events
 }

@@ -30,7 +30,7 @@ test "a thread on a server keeps the server's instance" {
         assert thread.instance == "codex_work"
         assert app.draft_instance == "codex_work"
         assert app.catalog().map({ e => e.instance.clone() }) == ["codex", "codex_work"]
-        assert render_text(mut app, 140, 40).contains("Work · gpt-5.4")
+        assert render_text(mut app, 140, 40).contains("Work · ${app.draft_model_name()}")
         app.run_command("modelPicker.toggle")
         assert render_text(mut app, 120, 40).contains("Codex ChatGPT Plus")
         app.disconnect_server()

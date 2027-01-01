@@ -1,0 +1,38 @@
+namespace present
+
+fn dracula() -> TerminalColors {
+    let colors = TerminalColors { background: .Some(0x282a36), foreground: .Some(0xf8f8f2) }
+    colors.set_slot(6, 0x8be9fd)
+    colors.set_slot(1, 0xff5555)
+    colors
+}
+
+test "terminal match uses the terminal's colors" {
+    let p = Palette.terminal_match(dracula(), .Dark)
+    assert p.main == ui.tokens.PackedColor.default()
+    assert p.text == rgb(0xf8, 0xf8, 0xf2)
+    assert p.accent == rgb(0x8b, 0xe9, 0xfd)
+    assert p.composer_stop == rgb(0xff, 0x55, 0x55)
+    // Luminance 42.8: 160 + 42.8 * 0.3, rounded down.
+    assert p.muted == rgb(172, 172, 172)
+    assert p.selected_text == rgb(0x28, 0x2a, 0x36)
+    // Slots that were not reported use the standard color.
+    assert p.success == rgb(0, 0x80, 0)
+}
+
+test "terminal match falls back to the default palette without colors" {
+    assert Palette.terminal_match(TerminalColors {}, .Light).accent == Palette.default_light().accent
+}
+
+test "black and white backgrounds use plain grays" {
+    let black = TerminalColors { background: .Some(0), foreground: .Some(0xffffff) }
+    assert Palette.terminal_match(black, .Dark).sidebar == rgb(17, 17, 17)
+    let white = TerminalColors { background: .Some(0xffffff), foreground: .Some(0) }
+    assert Palette.terminal_match(white, .Light).sidebar == rgb(238, 238, 238)
+}
+
+test "the mode follows the background" {
+    assert dracula().mode() == .Some(.Dark)
+    assert TerminalColors { background: .Some(0xfafafa), foreground: .Some(0) }.mode() == .Some(.Light)
+    assert TerminalColors {}.mode().is_none()
+}

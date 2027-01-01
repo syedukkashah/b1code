@@ -1,0 +1,216 @@
+// The model picker: providers at the left, and once one is entered its models at the right, with a
+// search over all of them. Ported from t1code `ui.tsx` (overlayMenu "model").
+namespace app
+
+// Wider than in t1code, for the login next to each provider.
+const PICKER_WIDTH: u64 = 62
+const PICKER_PROVIDER_WIDTH: u64 = 26
+/// How many models show at once, as in t1code.
+const PICKER_ROWS: u64 = 8
+const PICKER_RESULTS: u64 = 20
+const PICKED_GLYPH: str = "\u{f012c}"
+const EFFORT_MENU_WIDTH: u64 = 32
+
+pub struct ModelPicker {
+    /// Whether the models are shown next to the providers.
+    open: bool = false,
+    query: str = "",
+    /// Where the control that opened a popup was pressed; `.None` from the keyboard.
+    anchor: Option<(u64, u64)> = .None,
+    /// The selected row of the options menu (effort_menu.blood).
+    option: u64 = 0,
+}
+
+/// A model the picker can show: its position in the catalog.
+@derive(Copy, Eq, Show)
+struct PickerModel { provider: u64, model: u64 }
+
+fn AppState.toggle_model_picker(mut app: AppState) {
+    if app.overlay == .ModelPicker {
+        app.overlay = .None
+        return
+    }
+    let catalog = app.catalog()
+    let instance = app.draft_instance.clone()
+    let slug = app.draft_model.clone()
+    app.picker = ModelPicker { anchor: app.picker.anchor }
+    app.model_picker_provider = catalog.find_index { entry => entry.instance == instance } ?? 0
+    app.model_picker_model = catalog[app.model_picker_provider].models.find_index { m => m.slug == slug } ?? 0
+    app.overlay = .ModelPicker
+}
+
+fn AppState.picker_searches(app: AppState) -> bool { !app.picker.query.trim().is_empty() }
+
+/// The models listed now: the search's results, or those of the provider.
+fn AppState.picker_models(app: AppState) -> Vec<PickerModel> {
+    let catalog = app.catalog()
+    let out: Vec<PickerModel> = []
+    if !app.picker_searches() {
+        if app.model_picker_provider < catalog.len() {
+            for m in 0..catalog[app.model_picker_provider].models.len() {
+                out.push(PickerModel { provider: app.model_picker_provider, model: m })
+            }
+        }
+        return out
+    }
+    let all: Vec<PickerModel> = []
+    let items: Vec<input.ModelSearchItem> = []
+    for p in 0..catalog.len() {
+        let entry = catalog[p]
+        let config = app.registry.settings.get(entry.instance)
+        for m in 0..entry.models.len() {
+            all.push(PickerModel { provider: p, model: m })
+            items.push(input.ModelSearchItem {
+                name: entry.models[m].name.clone(),
+                slug: entry.models[m].slug.clone(),
+                driver: entry.kind.id(),
+                provider_name: app.instance_title(entry.instance),
+                favorite: config.extra.favorite_models.contains(entry.models[m].slug),
+            })
+        }
+    }
+    for i in input.rank_models(items, app.picker.query) {
+        if out.len() == PICKER_RESULTS { break }
+        out.push(all[i])
+    }
+    out
+}
+
+pub fn AppState.picker_model_count(app: AppState) -> u64 { app.picker_models().len() }
+
+fn AppState.model_picker_jump(mut app: AppState, index: u64) {
+    if app.overlay != .ModelPicker || index >= app.picker_model_count() { return }
+    app.model_picker_model = index
+    app.picker.open = true
+    app.commit_model_picker()
+}
+
+/// Choose the highlighted model. An empty list still selects its provider.
+pub fn AppState.commit_model_picker(mut app: AppState) {
+    let catalog = app.catalog()
+    let models = app.picker_models()
+    if app.model_picker_model < models.len() {
+        let chosen = models[app.model_picker_model]
+        app.select_instance(catalog[chosen.provider].instance)
+        app.draft_model = catalog[chosen.provider].models[chosen.model].slug.clone()
+    } else if app.picker_searches() || app.model_picker_provider >= catalog.len() {
+        return
+    } else {
+        app.select_instance(catalog[app.model_picker_provider].instance)
+    }
+    app.overlay = .None
+    app.focus = .Composer
+    app.status = .Some("${app.instance_name(app.draft_instance)} · ${app.draft_model}")
+}
+
+/// Show another provider's models, with the draft's model highlighted if it is there.
+fn AppState.focus_picker_provider(mut app: AppState, index: u64, open: bool) {
+    let catalog = app.catalog()
+    if index >= catalog.len() { return }
+    app.model_picker_provider = index
+    app.picker.open = open
+    app.picker.query = ""
+    let current = catalog[index].instance == app.draft_instance
+    app.model_picker_model = if current { catalog[index].models.find_index({ m => m.slug == app.draft_model }) ?? 0 } else { 0 }
+}
+
+fn handle_model_picker(mut app: AppState, key: Key) {
+    let listing = app.picker.open || app.picker_searches()
+    let count = app.catalog().len()
+    match key.code {
+        .Esc => { app.overlay = .None }
+        .Left | .Right => {
+            if app.picker_searches() || count == 0 { return }
+            let step = if key.code == .Left { count - 1 } else { 1 }
+            app.focus_picker_provider((app.model_picker_provider + step) % count, true)
+        }
+        .Up => if listing {
+            app.model_picker_model = sub_sat(app.model_picker_model, 1)
+        } else {
+            app.focus_picker_provider(sub_sat(app.model_picker_provider, 1), false)
+        }
+        .Down => if listing {
+            app.model_picker_model = std.num.min(app.model_picker_model + 1, sub_sat(app.picker_model_count(), 1))
+        } else {
+            app.focus_picker_provider(std.num.min(app.model_picker_provider + 1, sub_sat(count, 1)), false)
+        }
+        .Enter => if listing { app.commit_model_picker() } else { app.picker.open = true }
+        .Backspace | .Delete => {
+            app.picker.query = without_last_char(app.picker.query)
+            app.model_picker_model = 0
+        }
+        .Char('u') if key.ctrl => {
+            app.picker.query = ""
+            app.model_picker_model = 0
+        }
+        .Char(c) => {
+            if key.ctrl || key.alt || key.super_key { return }
+            push_scalar(mut app.picker.query, c)
+            app.picker.open = true
+            app.model_picker_model = 0
+        }
+        _ => ()
+    }
+}
+
+/// Where a composer popup of `height` rows goes: above the control that was pressed, else near the
+/// top right.
+fn AppState.menu_origin(app: AppState, width: u64, height: u64, screen_width: u64) -> (u64, u64) {
+    match app.picker.anchor {
+        .Some(at) => (std.num.max(sub_sat(at.0, 2), 1), std.num.max(sub_sat(at.1, height), 1))
+        .None => (sub_sat(screen_width, width + 2), 4)
+    }
+}
+
+fn draw_model_picker(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64) {
+    let palette = app.palette
+    let catalog = app.catalog()
+    let lines: Vec<Line> = []
+    for i in 0..catalog.len() {
+        let entry = catalog[i]
+        let current = i == app.model_picker_provider
+        let row = choice_row("", app.instance_title(entry.instance), "", current, palette, .PickerProvider(i))
+        // The icon keeps the provider's color.
+        let bg = if current { palette.control_active } else { palette.popup }
+        row.spans[0].text = " ${plain(app.instance_login(entry.instance))}"
+        let spans: Vec<Span> = [Span { text: " ${provider_icon(entry.kind)}", fg: provider_color(entry.kind, palette), bg }]
+        for s in row.spans { spans.push(s.clone()) }
+        row.spans = spans
+        lines.push(fit_line(row, PICKER_PROVIDER_WIDTH - 2, bg))
+    }
+    if app.picker.open {
+        let models = app.picker_models()
+        let searching = app.picker_searches()
+        let right: Vec<Line> = [
+            line_of(if searching { span(" Search: ${plain(app.picker.query)}", palette.text) } else { span(" Type to search", palette.subtle) }),
+            blank_line(),
+        ]
+        if searching && models.is_empty() { right.push(line_of(span(" No matching models.", palette.muted))) }
+        // Scroll so that the highlighted model stays in view.
+        let first = sub_sat(app.model_picker_model + 1, PICKER_ROWS)
+        for i in first..std.num.min(first + PICKER_ROWS, models.len()) {
+            let entry = catalog[models[i].provider]
+            let model = entry.models[models[i].model]
+            let current = entry.instance == app.draft_instance && model.slug == app.draft_model
+            let icon = if current { PICKED_GLYPH.clone() } else if searching { provider_icon(entry.kind) } else { " " }
+            let label = if searching { "${model.name} · ${app.instance_title(entry.instance)}" } else { model.name.clone() }
+            let selected = i == app.model_picker_model
+            let bg = if selected { palette.control_active } else { palette.popup }
+            right.push(fit_line(choice_row(icon, plain(label), "", selected, palette, .PickerModel(i)), PICKER_WIDTH - PICKER_PROVIDER_WIDTH - 2, bg))
+        }
+        let both: Vec<Line> = []
+        for i in 0..std.num.max(lines.len(), right.len()) {
+            let row = fit_line(if i < lines.len() { lines[i].clone() } else { blank_line() }, PICKER_PROVIDER_WIDTH - 2, palette.popup)
+            // `fit_line` has given every span the hit of its row.
+            let spans: Vec<Span> = row.spans.clone()
+            spans.push(span("│ ", palette.border))
+            if i < right.len() { for s in right[i].spans { spans.push(s.clone()) } }
+            both.push(Line { spans })
+        }
+        lines = both
+    }
+    let width = if app.picker.open { PICKER_WIDTH } else { PICKER_PROVIDER_WIDTH + 2 }
+    let block = panel(lines, std.num.min(width, screen_width), palette)
+    let (x, y) = app.menu_origin(width, block.len(), screen_width)
+    show_panel(mut app, mut v, "model-picker", block, x, y)
+}

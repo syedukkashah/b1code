@@ -1,0 +1,87 @@
+// A project's scripts: shell commands the user saved to run in the terminal drawer.
+// Ported from t1code `packages/shared/src/projectScripts.ts` and `updateProjectScriptsForSave` (ui.tsx).
+namespace orchestration
+
+const MAX_SCRIPT_ID_LENGTH: u64 = 24
+const SCRIPT_COMMAND_PREFIX: str = "script."
+const SCRIPT_COMMAND_SUFFIX: str = ".run"
+
+/// `icon` is one of t1code's ids: play, test, lint, configure, build, debug. It stays text, so a
+/// project with an icon that is new here can still be read.
+@derive(Eq, Show, std.Json)
+pub struct ProjectScript {
+    pub id: str,
+    pub name: str,
+    pub command: str,
+    pub icon: str = "play",
+    /// The setup script: it also runs when b1code creates a worktree. At most one script of a project.
+    pub run_on_worktree_create: bool = false,
+}
+
+/// The command that runs a script, for keybindings and the command palette.
+pub fn script_command(script_id: str) -> str { "$SCRIPT_COMMAND_PREFIX$script_id$SCRIPT_COMMAND_SUFFIX" }
+
+/// The script a command such as `script.test.run` names.
+pub fn script_id_from_command(command: str) -> Option<str> {
+    let shortest = SCRIPT_COMMAND_PREFIX.len() + SCRIPT_COMMAND_SUFFIX.len()
+    if command.len() <= shortest || !command.starts_with(SCRIPT_COMMAND_PREFIX) || !command.ends_with(SCRIPT_COMMAND_SUFFIX) {
+        return .None
+    }
+    .Some(command[SCRIPT_COMMAND_PREFIX.len()..command.len() - SCRIPT_COMMAND_SUFFIX.len()].clone())
+}
+
+/// `name` in lowercase with every run of other characters than a-z and 0-9 as one dash.
+fn normalized_script_id(name: str) -> str {
+    let id = ""
+    for b in std.bytes.of_str(name.lower()) {
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { id.push_byte(b) } else if !id.is_empty() && !id.ends_with("-") { id.push("-") }
+    }
+    let end = std.num.min(id.len(), MAX_SCRIPT_ID_LENGTH)
+    while end > 0 && id[0..end].ends_with("-") { end -= 1 }
+    if end == 0 { "script" } else { id[0..end].clone() }
+}
+
+/// An id for a new script that none of `scripts` has.
+pub fn next_script_id(name: str, scripts: Vec<ProjectScript>) -> str {
+    let base = normalized_script_id(name)
+    let id = base.clone()
+    let suffix: u64 = 2
+    // Ends: every round tries another id, and there are finitely many scripts.
+    while scripts.find_index({ s => s.id == id }).is_some() {
+        let tail = "-$suffix"
+        id = "${base[0..std.num.min(base.len(), MAX_SCRIPT_ID_LENGTH - tail.len())]}$tail"
+        suffix += 1
+    }
+    id
+}
+
+/// The script shown as the default: the first that is not the setup script, or else the first.
+pub fn primary_script(scripts: Vec<ProjectScript>) -> Option<ProjectScript> {
+    for script in scripts { if !script.run_on_worktree_create { return .Some(script.clone()) } }
+    if scripts.is_empty() { .None } else { .Some(scripts[0].clone()) }
+}
+
+/// The script to run in a new worktree.
+pub fn setup_script(scripts: Vec<ProjectScript>) -> Option<ProjectScript> {
+    for script in scripts { if script.run_on_worktree_create { return .Some(script.clone()) } }
+    .None
+}
+
+/// `scripts` with `saved` in place of the script with its id, or added at the end. A setup script
+/// takes that role from the others.
+pub fn scripts_with(scripts: Vec<ProjectScript>, saved: ProjectScript) -> Vec<ProjectScript> {
+    let next: Vec<ProjectScript> = []
+    let replaced = false
+    for script in scripts {
+        if script.id == saved.id {
+            next.push(saved.clone())
+            replaced = true
+            continue
+        }
+        let kept = script.clone()
+        if saved.run_on_worktree_create { kept.run_on_worktree_create = false }
+        next.push(kept)
+    }
+    if !replaced { next.push(saved.clone()) }
+    next
+}

@@ -1,0 +1,63 @@
+namespace orchestration
+
+fn script(id: str, setup: bool) -> ProjectScript {
+    ProjectScript { id: id.clone(), name: id.clone(), command: "run $id", run_on_worktree_create: setup }
+}
+
+fn ids(scripts: Vec<ProjectScript>) -> str { std.text.join(scripts.map { s => s.id.clone() }, " ") }
+
+test "script ids are short, plain and unique" {
+    assert next_script_id("  Run  Tests! ", []) == "run-tests"
+    assert next_script_id("ü!", []) == "script"
+    assert next_script_id("Test", [script("test", false), script("test-2", false)]) == "test-3"
+    let long = next_script_id("abcdefghijklmnopqrstuvwxyz", [])
+    assert long == "abcdefghijklmnopqrstuvwx"
+    assert next_script_id("abcdefghijklmnopqrstuvwxyz", [script(long, false)]) == "abcdefghijklmnopqrstuv-2"
+    // Cutting must not leave a dash at the end.
+    assert next_script_id("abcdefghijklmnopqrstuvw xyz", []) == "abcdefghijklmnopqrstuvw"
+}
+
+test "script commands name their script" {
+    assert script_command("run-tests") == "script.run-tests.run"
+    assert script_id_from_command("script.run-tests.run") == Option.Some("run-tests")
+    assert script_id_from_command("script..run").is_none()
+    assert script_id_from_command("script.run").is_none()
+    assert script_id_from_command("thread.next").is_none()
+}
+
+test "the default script is not the setup script" {
+    assert primary_script([]).is_none()
+    assert primary_script([script("setup", true), script("test", false)]) == Option.Some(script("test", false))
+    assert primary_script([script("setup", true)]) == Option.Some(script("setup", true))
+    assert setup_script([script("test", false)]).is_none()
+    assert setup_script([script("test", false), script("setup", true)]) == Option.Some(script("setup", true))
+}
+
+test "only one script is the setup script" {
+    let scripts: Vec<ProjectScript> = [script("a", true), script("b", false)]
+    let added = scripts_with(scripts, script("c", true))
+    assert ids(added) == "a b c"
+    assert setup_script(added) == Option.Some(script("c", true))
+    let edited = scripts_with(scripts, script("b", true))
+    assert ids(edited) == "a b"
+    assert setup_script(edited) == Option.Some(script("b", true))
+    // Saving another kind of script leaves the setup script alone.
+    assert setup_script(scripts_with(scripts, script("c", false))) == Option.Some(script("a", true))
+}
+
+test "scripts are saved with the project and read back" {
+    let engine = Engine.new()
+    engine.dispatch(.ProjectCreate { project_id: "p", title: "P", workspace_root: "/p" }, 1)?
+    let saved: Vec<ProjectScript> = [script("test", false)]
+    let events = engine.dispatch(.ProjectMetaUpdate { project_id: "p", title: .None, workspace_root: .None, scripts: .Some(saved.clone()) }, 2)?
+    assert engine.model().projects[0].scripts == saved
+    let read = decode_event(encode_event(events[0]), events[0].sequence)
+    assert read == Option.Some(events[0].clone())
+
+    // Another change keeps them, and a line from before there were scripts still reads.
+    engine.dispatch(.ProjectMetaUpdate { project_id: "p", title: .Some("Q"), workspace_root: .None }, 3)?
+    assert engine.model().projects[0].scripts == saved
+    let old = r#"{"v":1,"at":1,"event":{"ProjectMetaUpdated":{"project_id":"p","title":"R","workspace_root":null}}}"#
+    let .Some(event) = decode_event(old, 4) else { assert false; return }
+    assert event.payload == EventPayload.ProjectMetaUpdated { project_id: "p", title: .Some("R"), workspace_root: .None }
+}

@@ -1,0 +1,67 @@
+// The work log: one row per tool call between the messages.
+// Ported from t1code's `ui.tsx` (workEntryDisplayText, workEntryAccent) and `sessionLogic.ts`.
+namespace app
+
+/// What a row is about. Rows from before tool calls were kept have only a summary.
+fn activity_item(activity: orchestration.Activity) -> provider.WorkItem {
+    if activity.work is .Some(work) { work.clone() } else { provider.WorkItem { title: activity.summary.clone() } }
+}
+
+/// `tool completed` as `Tool`.
+fn work_heading(title: str) -> str {
+    let text = title.trim()
+    for word in [" completed", " complete"] {
+        let lowered = text.lower()
+        if lowered.len() == text.len() && lowered.ends_with(word) { text = text[0..text.len() - word.len()].trim() }
+    }
+    if text.is_empty() || text.byte(0) >= 128 { return text }
+    "${text[0..1].upper()}${text[1..text.len()]}"
+}
+
+fn work_preview(item: provider.WorkItem) -> str {
+    if !item.command.is_empty() { return item.command.clone() }
+    if !item.detail.is_empty() { return item.detail.clone() }
+    if item.files.is_empty() { return "" }
+    if item.files.len() == 1 { item.files[0].clone() } else { "${item.files[0]} +${item.files.len() - 1} more" }
+}
+
+fn work_accent(item: provider.WorkItem, tone: str, palette: present.Palette) -> ui.tokens.PackedColor {
+    if tone == "error" { palette.work_entry_error_accent }
+    else if item.request_kind == "command" || !item.command.is_empty() { palette.text }
+    else if item.request_kind == "file-change" || !item.files.is_empty() { palette.info }
+    else if item.request_kind == "file-read" || item.item_type == "image_view" { palette.muted }
+    else { palette.subtle }
+}
+
+fn some_text(text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text.clone()) } }
+
+fn activity_line(activity: orchestration.Activity, width: u64, palette: present.Palette) -> Line {
+    let item = activity_item(activity)
+    let icon = present.resolve_work_entry_icon(present.WorkLogEntry {
+        tool_title: .Some(item.title.clone()),
+        label: activity.summary.clone(),
+        request_kind: some_text(item.request_kind),
+        item_type: some_text(item.item_type),
+        command: some_text(item.command),
+        changed_files: item.files.clone(),
+        tone: .Some(activity.tone.clone()),
+    })
+    let preview = work_preview(item)
+    let heading = work_heading(item.title)
+    let text = plain(if preview.is_empty() { heading } else { "$heading - $preview" }).replace("\r", "").replace("\n", " ").replace("\t", " ")
+    // t1code's row is at most 88% wide with a cell of padding and a centered icon column of three.
+    let room = sub_sat(width * 88 / 100, 5)
+    if cells(text) > room { text = "${take_cells(text, sub_sat(room, 1))}…" }
+    Line { spans: [
+        Span { text: "  $icon  ", fg: work_accent(item, activity.tone, palette), bg: palette.surface },
+        Span { text, fg: palette.muted, bg: palette.surface },
+        Span { text: " ", bg: palette.surface },
+    ] }
+}
+
+/// Whether the row is shown: as in t1code, only those of the latest turn are.
+fn shows_activity(thread: orchestration.Thread, activity: orchestration.Activity) -> bool {
+    let .Some(turn) = thread.latest_turn else { return true }
+    let .Some(id) = activity.turn_id else { return true }
+    id == turn.turn_id
+}

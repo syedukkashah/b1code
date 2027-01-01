@@ -81,24 +81,25 @@ fn draw_rename(
     mut app: AppState, mut v: tui.View<backend.ProviderEvent>, before: str, after: str, screen_width: u64, screen_height: u64,
 ) {
     let palette = app.palette
-    let width = std.num.min(RENAME_WIDTH, screen_width)
-    // Border, a space on each side and the cursor.
-    let room = sub_sat(width, 5)
+    let width = dialog_width(RENAME_WIDTH, screen_width)
+    // A space on each side and the cursor.
+    let room = sub_sat(width, 3)
     // The end of the text before the cursor always shows.
     let shown = before.clone()
     while cells(shown) > room { shown = without_first_char(shown) }
-    let lines: Vec<Line> = [
-        Line { spans: [
-            span(" $shown", palette.text),
-            span(CARET, palette.cursor),
-            span(take_cells(after, sub_sat(room, cells(shown))), palette.text),
-        ] },
-        blank_line(),
-        hint_line([("Enter rename", .Enter), ("Esc cancel", .Esc)], palette.subtle),
+    let scrim = dim_color(palette.main)
+    let hint: Vec<Span> = [
+        Span { text: "Press Enter to save", fg: palette.subtle, hit: .HintKey(.Enter, "Press Enter to save") },
+        span(" or ", palette.subtle),
+        Span { text: "Escape to cancel.", fg: palette.subtle, hit: .HintKey(.Esc, "Escape to cancel.") },
     ]
-    let height = std.num.min(lines.len() + 2, screen_height)
-    let popup = boxed(.Some(span(" Rename thread ", palette.accent)), lines, width, height, palette.accent, palette.popup)
-    let (x, y) = popup_origin(width, height, screen_width, screen_height)
-    app.hits.add_popup(popup, x, y)
-    draw_popup(mut v, "sidebar-rename", popup, x, y, width)
+    let lines: Vec<Line> = [fit_line(line_of(span("Rename thread", palette.text)), width, scrim), fit_line(blank_line(), width, scrim)]
+    lines.append_move(input_rows([
+        span(shown, palette.text),
+        span(CARET, palette.cursor),
+        span(take_cells(after, sub_sat(room, cells(shown))), palette.text),
+    ], width, palette))
+    lines.push(fit_line(blank_line(), width, scrim))
+    lines.push(fit_line(Line { spans: hint }, width, scrim))
+    show_centered(mut app, mut v, "sidebar-rename", lines, width)
 }

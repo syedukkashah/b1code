@@ -8,10 +8,24 @@ fn settings_text_keys(mut app: AppState, text: str) needs { std.sys.Clock } {
     for c: u32 in text.chars() { handle_key(mut app, Key { code: .Char(c) }) }
 }
 
-/// Go to a row of the open panel.
-fn go_to(mut app: AppState, row: SettingsRow) {
-    app.settings.row = app.settings_rows().find_index({ r => r == row }) ?? 99
-    assert app.settings.row != 99
+/// Click a control of the open Providers view, wherever it is.
+fn press_provider(mut app: AppState, hit: ProvidersViewHit) needs { std.sys.Clock } { app.click_providers_view(hit) }
+
+/// Type into one of the view's inputs, and leave it with Enter.
+fn fill(mut app: AppState, target: ProviderInput, text: str) needs { std.sys.Clock } {
+    press_provider(mut app, .Input(target.clone()))
+    settings_text_keys(mut app, text)
+    settings_keys(mut app, [.Enter])
+}
+
+/// All rows of the view.
+fn providers_text(app: AppState, width: u64) -> str needs { std.sys.Clock } {
+    let text = ""
+    for line in app.providers_rows(width) {
+        for s in line.spans { text.push(s.text) }
+        text.push("\n")
+    }
+    text
 }
 
 fn a_path(name: str) -> str { if std.os.target() is .Windows { "D:\\tools\\$name" } else { "/tools/$name" } }
@@ -43,125 +57,6 @@ fn settings_copies(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.Io
     found
 }
 
-test "/settings and the palette open the panel" {
-    provide { std.sys.Clock.Fixed } {
-        let app = demo()
-        settings_text_keys(mut app, "/sett")
-        settings_keys(mut app, [.Enter])
-        assert app.overlay == .Settings
-        assert app.composer.is_empty()
-        settings_keys(mut app, [.Esc])
-        assert app.overlay == .None
-        app.composer = "/settings"
-        app.submit_composer()
-        assert app.overlay == .Settings
-        settings_keys(mut app, [.Esc])
-        app.run_command("commandPalette.toggle")
-        settings_text_keys(mut app, "provider set")
-        settings_keys(mut app, [.Enter])
-        assert app.overlay == .Settings
-    }
-}
-
-test "a disabled provider is not offered and gets no turns" {
-    provide { std.sys.Clock.Fixed } {
-        let app = demo()
-        app.select_provider(.Codex)
-        app.open_settings()
-        settings_keys(mut app, [.Enter])
-        assert !app.enabled("codex")
-        assert app.draft_provider == .ClaudeAgent
-        assert app.catalog().len() == 1
-        assert app.settings.recheck
-        settings_keys(mut app, [.Esc])
-        app.composer = "/provider codex"
-        app.submit_composer()
-        assert app.draft_provider == .ClaudeAgent
-        assert app.status == .Some("Codex is disabled in /settings")
-
-        // With every provider disabled no turn starts, and the prompt is kept.
-        app.open_settings()
-        settings_keys(mut app, [.Enter, .Tab, .Enter, .Esc])
-        app.composer = "hello"
-        app.submit_composer()
-        assert app.pending_turn.is_none()
-        assert app.composer == "hello"
-    }
-}
-
-test "paths are typed, checked and passed to the turn" {
-    provide { std.sys.Clock.Fixed } {
-        let app = demo()
-        app.select_provider(.ClaudeAgent)
-        app.open_settings()
-        go_to(mut app, .Binary)
-        settings_keys(mut app, [.Enter])
-        settings_text_keys(mut app, "./claude")
-        settings_keys(mut app, [.Enter])
-        assert app.settings.error.is_some()
-        assert app.settings.editing == .Some("./claude")
-        settings_keys(mut app, [.Esc, .Enter])
-        handle_paste(mut app, "\"${a_path("claude.exe")}\"\n")
-        settings_keys(mut app, [.Enter])
-        assert app.settings.editing.is_none()
-        go_to(mut app, .Home)
-        settings_keys(mut app, [.Enter])
-        settings_text_keys(mut app, a_path("home"))
-        settings_keys(mut app, [.Enter, .Esc])
-
-        app.composer = "hello"
-        app.submit_composer()
-        let setup = pending_setup(mut app)
-        assert setup.binary == a_path("claude.exe")
-        assert setup.env == .Some(["CLAUDE_CONFIG_DIR=${a_path("home")}"])
-
-        app.open_settings()
-        go_to(mut app, .Binary)
-        settings_keys(mut app, [.Delete])
-        assert app.registry.settings.get("claudeAgent").binary_path.is_empty()
-    }
-}
-
-test "custom models are offered, take options and can be removed" {
-    provide { std.sys.Clock.Fixed } {
-        let app = demo()
-        app.select_provider(.ClaudeAgent)
-        app.open_settings()
-        go_to(mut app, .AddModel)
-        settings_keys(mut app, [.Enter])
-        settings_text_keys(mut app, "my-model[1m]")
-        settings_keys(mut app, [.Enter])
-        // The same id again is refused.
-        settings_keys(mut app, [.Enter])
-        settings_text_keys(mut app, "my-model[1m]")
-        settings_keys(mut app, [.Enter])
-        assert app.settings.error.is_some()
-        settings_keys(mut app, [.Esc])
-        let models = app.entry("claudeAgent").models
-        assert models[models.len() - 1].slug == "my-model[1m]"
-
-        // The model row steps back from the first model to the last one.
-        go_to(mut app, .Model)
-        settings_keys(mut app, [.Left])
-        assert app.settings_model().slug == "my-model[1m]"
-        go_to(mut app, .Option(0))
-        settings_keys(mut app, [.Right, .Right, .Right])
-        assert render(mut app, 120, 40).contains("high")
-        app.draft_model = "my-model[1m]"
-        settings_keys(mut app, [.Esc])
-        app.composer = "hello"
-        app.submit_composer()
-        let setup = pending_setup(mut app)
-        assert setup.options == [provider.ProviderOptionSelection { id: "effort", value: .Str("high") }]
-
-        app.open_settings()
-        go_to(mut app, .Custom(0))
-        settings_keys(mut app, [.Delete])
-        assert app.registry.settings.get("claudeAgent") == backend.CliConfig.default()
-        assert app.draft_model == provider.catalog_entry(.ClaudeAgent).default_model().slug
-    }
-}
-
 test "custom codex models survive the account's model list" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
@@ -175,9 +70,7 @@ test "custom codex models survive the account's model list" {
         })
         assert app.draft_model == "mine"
         assert app.entry("codex").models.map({ m => m.slug.clone() }) == ["gpt-x", "mine"]
-        app.open_settings()
-        assert app.settings_model().slug == "mine"
-        assert app.settings_options()[0].choices == ["low", "ultra"]
+        assert app.model_options("codex", app.entry("codex").models[1])[0].choices == ["low", "ultra"]
     }
 }
 
@@ -194,29 +87,6 @@ test "a new detection replaces the old one" {
     }
 }
 
-test "the panel draws at any size" {
-    provide { std.sys.Clock.Fixed } {
-        let app = demo()
-        app.open_settings()
-        let text = render(mut app, 120, 40)
-        for part in ["Provider Settings", "Enabled", "CLI path", "Config folder", "Add model", "Reasoning effort", "Verbosity"] {
-            assert text.contains(part)
-        }
-        let sizes: Vec<(u16, u16)> = [(1, 1), (5, 3), (10, 6), (40, 9), (60, 20)]
-        for size in sizes { render(mut app, size.0, size.1) }
-        // A long path shows its end, and a short panel scrolls to the selected row.
-        go_to(mut app, .Home)
-        settings_keys(mut app, [.Enter])
-        settings_text_keys(mut app, "${std.text.repeat("x", 200)}END")
-        assert render(mut app, 80, 24).contains("END▏")
-        settings_keys(mut app, [.Esc])
-        settings_keys(mut app, [.Down, .Down, .Down, .Down, .Down, .Down, .Down, .Down])
-        assert render(mut app, 80, 10).contains("❯")
-        settings_keys(mut app, [.Tab, .Tab])
-        assert !render(mut app, 80, 24).contains("Add model")
-    }
-}
-
 test "settings are saved and read back" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
@@ -225,9 +95,8 @@ test "settings are saved and read back" {
         assert app.status.is_none()
         app.save_settings()
         assert std.sys.Fs.list(dir.path())?.is_empty()
-        app.open_settings()
-        go_to(mut app, .Option(1))
-        settings_keys(mut app, [.Right])
+        app.open_main_view(.Providers)
+        press_provider(mut app, .Option(app.entry("codex").models[0].slug.clone(), "summary"))
         app.save_settings()
         assert app.status.is_none()
         let again = restarted(dir.path())
@@ -248,11 +117,10 @@ test "a damaged file is copied before it is replaced" {
         assert app.registry.settings == backend.CliSettings.default()
         app.save_settings()
         assert std.sys.Fs.read_text(path)? == "{ my settings"
-        app.open_settings()
-        settings_keys(mut app, [.Enter])
+        press_provider(mut app, .Toggle("codex"))
         app.save_settings()
         assert settings_copies(dir.path())? == ["{ my settings"]
-        assert !restarted(dir.path()).enabled(app.settings_instance())
+        assert !restarted(dir.path()).enabled("codex")
     }
 }
 

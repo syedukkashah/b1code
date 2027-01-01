@@ -1,0 +1,75 @@
+namespace backend
+
+const CODEX_QUESTION: str = r#"{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"th-1","turnId":"t","itemId":"i","isBlocking":true,"questions":[{"id":"db","header":"Database","question":"Which one?","isOther":true,"isSecret":false,"options":[{"label":"SQLite","description":"small"}]}]}}"#
+const CLAUDE_QUESTION: str = r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which one?","header":"DB","options":[{"label":"yes","description":"d"}],"multiSelect":false}]}}}"#
+
+fn questions_in(events: Vec<ProviderEvent>) -> u64 {
+    let n: u64 = 0
+    for event in events { if event is .QuestionsAsked { .. } { n = n + 1 } }
+    n
+}
+
+test "codex gets the answers by question id" {
+    let ran = run_codex(sample_request(.FullAccess), [CODEX_QUESTION.clone()], true)
+    assert questions_in(ran.events) == 1
+    assert ran.events[1] == ProviderEvent.QuestionsAsked { id: "9", questions: [provider.Question {
+        id: "db", header: "Database", text: "Which one?", options: [provider.QuestionOption { label: "SQLite", description: "small" }],
+    }] }
+    assert ran.sent[2] == "{\"id\":9,\"result\":{\"answers\":{\"db\":{\"answers\":[\"yes\"]}}}}\n"
+}
+
+test "a question nobody answers gets no answer" {
+    let codex = run_codex(sample_request(.FullAccess), [CODEX_QUESTION.clone()], false)
+    assert codex.sent[2] == "{\"id\":9,\"result\":{\"answers\":{}}}\n"
+    let claude = claude_turn([CLAUDE_QUESTION.clone(), CLAUDE_DONE.clone()], false)
+    assert claude.sent[1].contains("\"behavior\":\"deny\"")
+}
+
+test "claude gets the answers by question text, in either runtime mode" {
+    let modes: Vec<provider.RuntimeMode> = [.FullAccess, .ApprovalRequired]
+    for mode in modes {
+        let ran = run_asked(.Claude { available: true }, sample_request(mode), [CLAUDE_QUESTION.clone(), CLAUDE_DONE.clone()], true, true)
+        assert questions_in(ran.events) == 1
+        std.json.Value.parse(ran.sent[1])?
+        assert ran.sent[1].contains(r#""behavior":"allow""#)
+        assert ran.sent[1].contains(r#""answers":{"Which one?":"yes"}"#)
+        assert ran.sent[1].contains(r#""questions":[{"#)
+    }
+}
+
+test "questions that cannot be told apart are refused" {
+    let twice = r#"{"questions":[{"question":"a","options":[]},{"question":"a","options":[]}]}"#
+    assert read_questions(std.json.Value.parse(twice)?, "question").is_none()
+    assert read_questions(std.json.Value.parse(r#"{"questions":[]}"#)?, "question").is_none()
+    assert read_questions(std.json.Value.parse(r#"{"questions":[{"question":"a"}]}"#)?, "question").is_some()
+}
+
+test "a claude plan is reported once and the turn is told to stop" {
+    let plan = r##"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u","name":"ExitPlanMode","input":{"plan":"# Do it"}}]}}"##
+    let request = r##"{"type":"control_request","request_id":"p1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"# Do it"}}}"##
+    let ran = claude_turn([plan, request, CLAUDE_DONE.clone()], true)
+    assert ran.events == [ProviderEvent.PlanProposed("# Do it"), ProviderEvent.AssistantDelta("ok"), ProviderEvent.Completed]
+    assert ran.sent[1].contains("captured your proposed plan") && ran.sent[1].contains("\"behavior\":\"deny\"")
+    let asked_for = sample_request(.FullAccess)
+    asked_for.interaction_mode = .Plan
+    let args = claude_command(asked_for).args
+    let at = args.find_index({ a => a == "--permission-mode" }) ?? 0
+    assert args[at + 1] == "plan"
+}
+
+test "the session decision is sent only where codex offers it" {
+    let offers = std.json.Value.parse(r#"{"request":{"availableDecisions":["accept","acceptForSession","decline"]}}"#)?
+    let once = std.json.Value.parse(r#"{"request":{"availableDecisions":["accept","decline"]}}"#)?
+    assert codex_decision(.AcceptForSession, offers.get_view("request")) == "acceptForSession"
+    assert codex_decision(.AcceptForSession, once.get_view("request")) == "accept"
+    assert codex_decision(.AcceptForSession, .None) == "acceptForSession"
+    assert codex_decision(.Cancel, once.get_view("request")) == "cancel"
+    assert codex_decision(.Decline, .None) == "decline"
+}
+
+test "claude's rules for the session are kept and its permanent ones are not" {
+    let request = std.json.Value.parse(r#"{"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"},{"type":"addRules","destination":"localSettings"}]}"#)?
+    let kept = session_permissions(request)
+    assert kept.contains("acceptEdits") && !kept.contains("localSettings")
+    assert session_permissions(std.json.Value.parse("{}")?) == ""
+}

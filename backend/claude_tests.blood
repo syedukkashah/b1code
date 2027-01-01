@@ -28,13 +28,13 @@ test "prefers partial deltas over assistant block" {
     assert deltas_of(events) == ["He", "llo"]
 }
 
-test "maps tool use to activity and errors to failed" {
+test "maps tool use to a work item and errors to failed" {
     let events = run_claude([
         r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{}}]}}"#,
         r#"{"type":"result","subtype":"error","is_error":true,"result":"boom"}"#,
     ])
     assert events == [
-        ProviderEvent.Activity { tone: "tool", summary: "Bash" },
+        ProviderEvent.Tool(provider.WorkItem { title: "Command run", item_type: "command_execution", detail: "Bash: {}" }),
         ProviderEvent.Failed("boom"),
     ]
 }
@@ -49,11 +49,13 @@ test "claude command line follows the runtime mode" {
     assert full.program == "claude"
     assert full.cwd == "C:\\work dir"
     assert full.args == [
-        "-p", "say \"hi\"", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-        "--model", "the-model", "--permission-mode", "bypassPermissions",
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        "--model", "the-model", "--permission-mode", "bypassPermissions", "--permission-prompt-tool", "stdio",
+        "--allow-dangerously-skip-permissions",
     ]
     let limited = claude_command(sample_request(.ApprovalRequired))
-    assert limited.args[9] == "default"
+    assert limited.args[10] == "default"
+    assert !limited.args.contains("--allow-dangerously-skip-permissions") && limited.args.contains("--settings")
 }
 
 test "claude resumes a session with the same flags" {

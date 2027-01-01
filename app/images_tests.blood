@@ -53,7 +53,8 @@ test "attached images go out with the prompt and leave the composer" {
         assert turn.request.images == [backend.TurnImage { path: "/images/a.png", media_type: "image/png", data: "AAEC" }]
         assert app.images.list.is_empty()
         let screen = render_text(mut app, 120, 40)
-        assert screen.contains("▣ a.png") && !screen.contains("×")
+        assert screen.contains("▣ a.png")
+        assert !screen.contains("×")
     }
 }
 

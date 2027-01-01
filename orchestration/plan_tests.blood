@@ -1,0 +1,36 @@
+namespace orchestration
+
+fn apply(mut model: ReadModel, payload: EventPayload, at: u64) {
+    let (aggregate_kind, aggregate_id) = payload.aggregate()
+    project(mut model, Event { sequence: at, event_id: "e$at", aggregate_kind, aggregate_id, occurred_at: at, payload: payload.clone() })
+}
+
+test "plans, tasks and tool rows reach the thread" {
+    let model = ReadModel {}
+    apply(mut model, .ThreadCreated {
+        thread_id: "t", project_id: "p", title: "x", provider: .Codex, model: "m", runtime_mode: .FullAccess, interaction_mode: .Plan,
+    }, 1)
+    apply(mut model, .ThreadPlanProposed { thread_id: "t", plan_id: "plan-1", turn_id: "turn-1", markdown: "# A" }, 2)
+    apply(mut model, .ThreadPlanProposed { thread_id: "t", plan_id: "plan-2", turn_id: "turn-2", markdown: "# B" }, 3)
+    apply(mut model, .ThreadPlanImplemented { thread_id: "t", plan_id: "plan-1" }, 4)
+    apply(mut model, .ThreadActivityAppended {
+        thread_id: "t", activity_id: "a", tone: "tool", summary: "Ran command", turn_id: .Some("turn-2"),
+        work: .Some(provider.WorkItem { title: "Ran command", command: "ls" }),
+    }, 5)
+    apply(mut model, .ThreadTasksUpdated {
+        thread_id: "t", turn_id: "turn-2", explanation: "", steps: [provider.PlanStep { text: "s", status: .InProgress }],
+    }, 6)
+    let thread = model.threads[0].clone()
+    assert thread.plans.len() == 2 && thread.plans[0].implemented && !thread.plans[1].implemented
+    assert thread.latest_plan() == .Some(1)
+    assert thread.activities[0].work is .Some(_)
+    assert thread.active_tasks().is_none()
+    let turn = LatestTurn { turn_id: "turn-1", state: .Completed, requested_at: 1, completed_at: .None, assistant_message_id: .None }
+    thread.latest_turn = .Some(turn.clone())
+    assert thread.latest_plan() == .Some(0)
+    // The task list is of another turn.
+    assert thread.active_tasks().is_none()
+    turn.turn_id = "turn-2"
+    thread.latest_turn = .Some(turn)
+    assert thread.active_tasks() is .Some(_)
+}

@@ -46,12 +46,13 @@ pub fn decide<I: IdSource>(
                 workspace_root: workspace_root.clone(),
             }]
         }
-        .ProjectMetaUpdate { project_id, title, workspace_root } => {
+        .ProjectMetaUpdate { project_id, title, workspace_root, scripts } => {
             require_project(model, project_id)?
             [EventPayload.ProjectMetaUpdated {
                 project_id: project_id.clone(),
                 title: title.clone(),
                 workspace_root: workspace_root.clone(),
+                scripts: scripts.clone(),
             }]
         }
         .ProjectDelete { project_id } => {
@@ -103,6 +104,16 @@ pub fn decide<I: IdSource>(
                 thread_id: thread_id.clone(),
                 title: title.clone(),
                 model: model_slug.clone(),
+            }]
+        }
+        .ThreadWorkspaceSet { thread_id, branch, worktree_path, new_worktree } => {
+            // The branch may be renamed during a turn, but the turn's folder must stay.
+            if require_thread(model, thread_id)?.worktree_path != worktree_path { require_idle_thread(model, thread_id)? }
+            [EventPayload.ThreadWorkspaceSet {
+                thread_id: thread_id.clone(),
+                branch: branch.clone(),
+                worktree_path: worktree_path.clone(),
+                new_worktree: new_worktree,
             }]
         }
         .ThreadRuntimeModeSet { thread_id, runtime_mode } => {
@@ -190,7 +201,7 @@ pub fn decide<I: IdSource>(
                 turn_id: turn_id.clone(),
             }]
         }
-        .ThreadActivityAppend { thread_id, activity_id, tone, summary, turn_id } => {
+        .ThreadActivityAppend { thread_id, activity_id, tone, summary, turn_id, work } => {
             require_thread(model, thread_id)?
             [EventPayload.ThreadActivityAppended {
                 thread_id: thread_id.clone(),
@@ -198,6 +209,29 @@ pub fn decide<I: IdSource>(
                 tone: tone.clone(),
                 summary: summary.clone(),
                 turn_id: turn_id.clone(),
+                work: work.clone(),
+            }]
+        }
+        .ThreadPlanPropose { thread_id, plan_id, turn_id, markdown } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadPlanProposed {
+                thread_id: thread_id.clone(),
+                plan_id: plan_id.clone(),
+                turn_id: turn_id.clone(),
+                markdown: markdown.clone(),
+            }]
+        }
+        .ThreadPlanImplement { thread_id, plan_id } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadPlanImplemented { thread_id: thread_id.clone(), plan_id: plan_id.clone() }]
+        }
+        .ThreadTasksUpdate { thread_id, turn_id, explanation, steps } => {
+            require_thread(model, thread_id)?
+            [EventPayload.ThreadTasksUpdated {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+                explanation: explanation.clone(),
+                steps: steps.clone(),
             }]
         }
         .ThreadTurnComplete { thread_id, turn_id } => {

@@ -7,7 +7,7 @@ test "keys open the menus and cancel is the default answer" {
         press(mut app, .Char('m'))
         let text = render_text(mut app, 120, 40)
         assert text.contains("Open thread")
-        assert text.contains("Delete…")
+        assert text.contains("$DELETE_GLYPH Delete")
         for _ in 0..6 { press(mut app, .Down) }
         press(mut app, .Enter)
         assert app.sidebar.popup is .Confirm { .. }

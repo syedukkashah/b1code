@@ -1,0 +1,83 @@
+// What the General settings hold: `preferences.json` in the data directory. Ported from t1code
+// `AppSettingsSchema` (client-core/appSettings.ts), `prefs.ts` and the general part of `ServerSettings`,
+// with the same names, values and defaults. The features read `app.prefs`; the Settings view writes it.
+namespace app
+
+const PREFERENCES_FILE: str = "preferences.json"
+const MIN_THREAD_PREVIEW: u64 = 1
+const MAX_THREAD_PREVIEW: u64 = 15
+
+@derive(std.Json, Eq, Show)
+pub struct Preferences {
+    /// `system`, `light` or `dark`.
+    pub theme: str = "system",
+    /// `default` or `terminal-match`.
+    pub tuiThemeId: str = "default",
+    /// `locale`, `12-hour` or `24-hour`.
+    pub timestampFormat: str = "locale",
+    pub confirmThreadArchive: bool = false,
+    pub confirmThreadDelete: bool = true,
+    pub diffWordWrap: bool = false,
+    pub diffIgnoreWhitespace: bool = true,
+    /// `manual`, `updated_at` (the last user message) or `created_at`; threads have no `manual`.
+    pub sidebarProjectSortOrder: str = "manual",
+    pub sidebarThreadSortOrder: str = "updated_at",
+    pub sidebarThreadPreviewCount: u64 = 6,
+    pub enableAssistantStreaming: bool = false,
+    pub autoOpenPlanSidebar: bool = true,
+    /// `local` or `worktree`.
+    pub defaultThreadEnvMode: str = "local",
+    pub addProjectBaseDirectory: str = "",
+    /// The update notices the user closed (provider_updates.blood).
+    pub dismissedProviderUpdateNotificationKeys: Vec<str> = [],
+}
+
+pub struct PreferencesStore { path: str, saved: Preferences }
+
+/// Whether a new thread gets a worktree of its own.
+pub fn Preferences.new_worktree(p: Preferences) -> bool { p.defaultThreadEnvMode == "worktree" }
+
+fn one_of(value: str, allowed: Vec<str>) -> str {
+    if allowed.contains(value) { value.clone() } else { allowed[0].clone() }
+}
+
+/// `p` with its default in place of every value that is not allowed.
+fn Preferences.normalized(p: Preferences) -> Preferences {
+    let next = p.clone()
+    next.theme = one_of(p.theme, ["system", "light", "dark"])
+    next.tuiThemeId = one_of(p.tuiThemeId, ["default", "terminal-match"])
+    next.timestampFormat = one_of(p.timestampFormat, ["locale", "12-hour", "24-hour"])
+    next.defaultThreadEnvMode = one_of(p.defaultThreadEnvMode, ["local", "worktree"])
+    next.sidebarProjectSortOrder = one_of(p.sidebarProjectSortOrder, ["manual", "updated_at", "created_at"])
+    next.sidebarThreadSortOrder = one_of(p.sidebarThreadSortOrder, ["updated_at", "created_at"])
+    next.sidebarThreadPreviewCount = std.num.clamp(p.sidebarThreadPreviewCount, MIN_THREAD_PREVIEW, MAX_THREAD_PREVIEW)
+    next
+}
+
+/// Load the preferences of `data_dir` and save later changes there. A file that cannot be read means
+/// defaults, and is replaced only when a setting changes.
+fn AppState.attach_preferences(mut app: AppState, data_dir: str) needs { std.sys.Fs } {
+    let path = std.path.join(data_dir, PREFERENCES_FILE)
+    let text = settings_text(path) catch { _ => "{}" }
+    let read: Preferences = std.json.decode(text) catch {
+        _ => {
+            app.status = .Some("⚠ Settings use defaults: $path is not valid")
+            Preferences {}
+        }
+    }
+    app.prefs = read.normalized()
+    app.prefs_store = .Some(PreferencesStore { path, saved: app.prefs.clone() })
+}
+
+/// Write the preferences if they changed. A failed write is tried again after the next change.
+fn AppState.save_preferences(mut app: AppState) needs { std.sys.Fs } {
+    let .Some(store) = std.mem.take(mut app.prefs_store) else { return }
+    let next = store
+    if app.prefs != next.saved {
+        next.saved = app.prefs.clone()
+        std.sys.Fs.write_atomic(next.path, std.bytes.of_str("${std.json.encode(app.prefs)}\n")) catch {
+            e => { app.status = .Some("⚠ Could not save the settings ($e)") }
+        }
+    }
+    app.prefs_store = .Some(next)
+}

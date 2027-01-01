@@ -1,0 +1,127 @@
+// t1code's popup look: a plain block with a cell of padding, rows that light up, and the scrim behind
+// a dialog. Ported from t1code `ui.tsx` (PopupRow, SelectionCopyToast, the dialogs' boxes).
+namespace app
+
+const COPY_GLYPH: str = "\u{f018f}"
+/// How long a message stays on screen.
+const TOAST_MS: u64 = 6000
+/// t1code's `#00000099`.
+const SCRIM_ALPHA: u8 = 153
+
+/// A block of `width` cells around `body`, with one cell of padding on every side.
+fn panel(body: Vec<Line>, width: u64, palette: present.Palette) -> Vec<Line> {
+    let block: Vec<Line> = [fit_line(blank_line(), width, palette.popup)]
+    for line in body {
+        let spans: Vec<Span> = [Span { text: " " }]
+        for s in fit_line(line, sub_sat(width, 2), palette.popup).spans { spans.push(s.clone()) }
+        block.push(fit_line(Line { spans }, width, palette.popup))
+    }
+    block.push(fit_line(blank_line(), width, palette.popup))
+    block
+}
+
+/// The width of a dialog: t1code's `maxWidth: "80%"`.
+fn dialog_width(wanted: u64, screen_width: u64) -> u64 { std.num.min(wanted, std.num.max(screen_width * 80 / 100, std.num.min(screen_width, 20))) }
+
+/// A dialog's body in a plain block, in the middle of the screen.
+fn show_dialog(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, key: str, body: Vec<Line>, width: u64) {
+    show_centered(mut app, mut v, key, panel(body, width, app.palette), width)
+}
+
+fn show_centered(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, key: str, lines: Vec<Line>, width: u64) {
+    let height = v.height().to_u64()
+    let block = fit_block(lines, width, std.num.min(lines.len(), height), app.palette.popup)
+    let (x, y) = popup_origin(width, block.len(), v.width().to_u64(), height)
+    show_panel(mut app, mut v, key, block, x, y)
+}
+
+/// A question with its two answers at the right. The lit one is what Enter picks.
+fn answer_row(no: str, yes: str, picked: bool, width: u64, palette: present.Palette, no_hit: Hit, yes_hit: Hit) -> Line {
+    let used = cells(no) + cells(yes) + 6
+    Line { spans: [
+        Span { text: std.text.repeat(" ", sub_sat(width, used)) },
+        answer_span(no, !picked, palette, no_hit), Span { text: " " },
+        answer_span(yes, picked, palette, yes_hit), Span { text: " " },
+    ] }
+}
+
+fn answer_span(label: str, on: bool, palette: present.Palette, hit: Hit) -> Span {
+    settings_button(label, if on { .Active } else { .Plain }, palette, hit)
+}
+
+/// The three rows of a dialog's input, over the scrim.
+fn input_rows(move field: Vec<Span>, width: u64, palette: present.Palette) -> Vec<Line> {
+    let spans: Vec<Span> = [Span { text: " " }]
+    for s in field { spans.push(s.clone()) }
+    [fit_line(blank_line(), width, palette.input), fit_line(Line { spans }, width, palette.input), fit_line(blank_line(), width, palette.input)]
+}
+
+/// One choice of a menu: an icon, a label and a dim note at the right.
+fn choice_row(icon: str, label: str, note: str, selected: bool, palette: present.Palette, move hit: Hit) -> Line {
+    let color = if selected { palette.text } else { palette.muted }
+    let row = Line { spans: [Span { text: " $icon $label", fg: color }], hit }
+    if !note.is_empty() { row.spans.push(span(" $note", palette.subtle)) }
+    if selected { for i in 0..row.spans.len() { row.spans[i].bg = palette.control_active } }
+    row
+}
+
+/// Draw a finished popup with its top left cell at `x`, `y`, moved to stay on screen.
+fn show_panel(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, key: str, lines: Vec<Line>, x: u64, y: u64) {
+    if lines.is_empty() { return }
+    let width: u64 = 0
+    for s in lines[0].spans { width += cells(s.text) }
+    let left = std.num.min(x, sub_sat(v.width().to_u64(), width))
+    let top = std.num.min(y, sub_sat(v.height().to_u64(), lines.len()))
+    app.hits.add_popup(lines, left, top)
+    draw_popup(mut v, key, lines, left, top, width)
+}
+
+/// The message of the last action, at the top right of the main area.
+fn draw_toast(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, main_x: u64, main_width: u64, now: u64) {
+    let .Some(message) = app.status.clone() else {
+        app.toast = Toast {}
+        return
+    }
+    if app.toast.text != message { app.toast = Toast { text: message.clone(), since: now } }
+    if app.toast.quiet { return }
+    if sub_sat(now, app.toast.since) > TOAST_MS {
+        app.status = .None
+        return
+    }
+    let palette = app.palette
+    // An error can be long: it wraps, but never covers the pane.
+    let room = std.num.min(sub_sat(main_width, 8), 60)
+    if room < 4 { return }
+    let rows = wrap_cells(plain(message).replace("\n", " "), room - 2)
+    let widest: u64 = 0
+    for row in rows { widest = std.num.max(widest, cells(row)) }
+    let lines: Vec<Line> = []
+    for i in 0..std.num.min(rows.len(), 4) {
+        lines.push(line_of(span("${if i == 0 { COPY_GLYPH } else { " " }} ${rows[i]}", palette.text)))
+    }
+    let width = widest + 4
+    draw_popup(mut v, "toast", panel(lines, width, palette), main_x + main_width - width - 2, HEADER_ROWS + 1, width)
+}
+
+pub struct Toast { text: str = "", since: u64 = 0, quiet: bool = false }
+
+/// Set a status that is not drawn: a toast for every turn would cover the prompt just sent.
+fn AppState.set_quiet_status(mut app: AppState, text: str) {
+    app.toast = Toast { text: text.clone(), quiet: true }
+    app.status = .Some(text.clone())
+}
+
+/// `lines` as seen through the scrim behind a dialog, black at 60%.
+fn dimmed(lines: Vec<Line>) -> Vec<Line> {
+    let block: Vec<Line> = []
+    for line in lines {
+        let spans: Vec<Span> = []
+        for s in line.spans { spans.push(Span { text: s.text.clone(), fg: dim_color(s.fg), bg: dim_color(s.bg), bold: s.bold }) }
+        block.push(Line { spans })
+    }
+    block
+}
+
+fn dim_color(color: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
+    if color.is_default() { color } else { color.tint(ui.tokens.PackedColor.rgb(0, 0, 0), SCRIM_ALPHA) }
+}

@@ -18,6 +18,8 @@ layer StatusProcess(account: Account): AgentProcess {
             let _ = answered("me@example.com")
             return .Exited { success: false, stderr: "me@example.com" }
         }
+        // OpenCode is asked for its models only.
+        if command.args == ["models"] { return .Exited { success: true, stderr: "" } }
         if command.program == "claude" {
             assert command.args == ["auth", "status"]
             for line in ["{", if account is .LoggedOut { r#""loggedIn": false"# } else { r#""loggedIn": true,"# }] {

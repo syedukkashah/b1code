@@ -1,0 +1,124 @@
+// Draws the branch and mode controls in the composer's bottom border, their menus, and the question
+// about unused worktrees. Ported from t1code `apps/tui/src/ui.tsx`.
+namespace app
+
+const BRANCH_LABEL_CELLS: u64 = 20
+const BRANCH_MENU_ROWS: u64 = 10
+const BRANCH_NAME_CELLS: u64 = 24
+
+/// The bottom row of the composer's box with the controls in it; `.None` for a plain border.
+fn workspace_border(app: AppState, width: u64, border: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) -> Option<Line> {
+    if !app.has_workspace_controls() { return .None }
+    let palette = app.palette
+    let worktree = app.shows_worktree()
+    let mode = "  ${if worktree { WORKTREE_ICON } else { LOCAL_ICON }} ${if worktree { "New worktree" } else { "Local" }}  "
+    let label = present.truncate_title(app.branch_label(), BRANCH_LABEL_CELLS)
+    // Two corners with a dash each.
+    let room = sub_sat(width, 4)
+    if room < cells(mode) + 8 { return .None }
+    let branch = take_cells("  $BRANCH_ICON $label  ", room - cells(mode) - 1)
+    let open = app.overlay == .Workspace
+    Option.Some(fit_line(Line {
+        spans: [
+            span("╰─", border),
+            Span { text: mode.clone(), fg: if open && app.workspace.menu == .Env { palette.text } else { palette.muted }, hit: .Workspace(.Env) },
+            span(std.text.repeat("─", room - cells(mode) - cells(branch)), border),
+            Span {
+                text: branch,
+                fg: if app.workspace.list.branches.is_empty() { palette.subtle } else if open && app.workspace.menu == .Branch { palette.text } else { palette.muted },
+                hit: .Workspace(.Branch),
+            },
+            span("─╯", border),
+        ],
+    }, width, bg))
+}
+
+/// One row of a menu, after t1code's `PopupRow`.
+fn workspace_row(icon: str, label: str, trailing: str, width: u64, active: bool, palette: present.Palette, index: u64) -> Line {
+    let bg = if active { palette.control_active } else { palette.popup }
+    let color = if active { palette.text } else { palette.muted }
+    let text = " $icon ${plain(label)}"
+    let gap = sub_sat(width, cells(text) + cells(trailing) + 3)
+    Line {
+        spans: [
+            span(" ", color),
+            Span { text: "$text${std.text.repeat(" ", gap)}", fg: color, bg },
+            Span { text: "$trailing ", fg: palette.subtle, bg },
+            span(" ", color),
+        ],
+        hit: .Workspace(.Item(index)),
+    }
+}
+
+fn branch_note(branch: Branch, root: str) -> str {
+    if branch.current { return "current" }
+    if branch.worktree is .Some(path) { if !same_folder(path, root) { return "worktree" } }
+    if branch.remote { "remote" } else if branch.is_default { "default" } else { "" }
+}
+
+fn draw_workspace(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, main_x: u64, screen_width: u64, screen_height: u64) {
+    if app.workspace.menu == .Remove { return draw_removal(mut app, mut v, screen_width, screen_height) }
+    let palette = app.palette
+    let rows: Vec<Line> = [blank_line()]
+    let width: u64 = 20
+    let x = main_x + 4
+    if app.workspace.menu == .Env {
+        let worktree = app.shows_worktree()
+        rows.push(workspace_row(if worktree { LOCAL_ICON } else { CHECK_ICON }, "Local", "", width, app.workspace.index == 0, palette, 0))
+        rows.push(workspace_row(if worktree { CHECK_ICON } else { WORKTREE_ICON }, "New worktree", "", width, app.workspace.index == 1, palette, 1))
+    } else {
+        let branches = app.workspace.list.branches.clone()
+        let root = if app.workspace_project() is .Some(project) { project.1.clone() } else { "" }
+        let shown = app.shown_branch()
+        width = 42
+        for branch in branches {
+            width = std.num.max(width, cells(present.truncate_title(plain(branch.name), 28)) + cells(branch_note(branch, root)) + 10)
+        }
+        x = std.num.max(x, sub_sat(screen_width, width + 4))
+        let visible = std.num.min(std.num.min(branches.len(), BRANCH_MENU_ROWS), std.num.max(sub_sat(screen_height, 4), 1))
+        let first = sub_sat(app.workspace.index + 1, visible)
+        for i in first..std.num.min(first + visible, branches.len()) {
+            let branch = branches[i]
+            let icon = if shown == Option.Some(branch.name.clone()) { CHECK_ICON } else if branch.remote { BRANCH_ICON } else { LOCAL_BRANCH_ICON }
+            rows.push(workspace_row(
+                icon, present.truncate_title(plain(branch.name), BRANCH_NAME_CELLS), branch_note(branch, root), width, i == app.workspace.index, palette, i,
+            ))
+        }
+    }
+    rows.push(blank_line())
+    width = std.num.min(width, sub_sat(screen_width, x))
+    if width == 0 { return }
+    let height = std.num.min(rows.len(), screen_height)
+    let popup = fit_block(rows, width, height, palette.popup)
+    let y = std.num.min(std.num.max(sub_sat(screen_height, height + 2), 1), screen_height - height)
+    app.hits.add_popup(popup, x, y)
+    draw_popup(mut v, "workspace-menu", popup, x, y, width)
+}
+
+/// t1code web's question after the last thread of a worktree was deleted.
+fn draw_removal(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
+    let palette = app.palette
+    let removals = app.workspace.removals.clone()
+    let width = dialog_width(CONFIRM_WIDTH, screen_width)
+    let inner = sub_sat(width, 2)
+    let lines: Vec<Line> = []
+    let one = removals.len() == 1
+    for row in wrap_cells(if one { "No other thread uses this worktree:" } else { "No other thread uses these worktrees:" }, inner) {
+        lines.push(line_of(span(row, palette.text)))
+    }
+    lines.push(blank_line())
+    for i in 0..removals.len() {
+        if i == 5 {
+            lines.push(line_of(span("and ${removals.len() - 5} more", palette.muted)))
+            break
+        }
+        lines.push(line_of(span("${tail_cells(plain(removals[i].path), inner)}", palette.muted)))
+    }
+    lines.push(blank_line())
+    let detail = "Ignored files in it are deleted too. The branch is kept, and git refuses when there are uncommitted changes."
+    for row in wrap_cells(if one { "Delete the worktree too?" } else { "Delete the worktrees too?" }, inner) { lines.push(line_of(span(row, palette.text))) }
+    for row in wrap_cells(detail, inner) { lines.push(line_of(span(row, palette.muted))) }
+    lines.push(blank_line())
+    lines.push(answer_row("Keep", "Delete", app.workspace.yes, inner, palette, .Workspace(.Answer(false)), .Workspace(.Answer(true))))
+    show_dialog(mut app, mut v, "workspace-removal", lines, width)
+}

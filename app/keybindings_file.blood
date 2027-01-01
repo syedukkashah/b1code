@@ -1,0 +1,64 @@
+// `keybindings.json` in the data directory: filled in with the defaults at startup, and read again
+// whenever it changes. After t1code `apps/server/src/keybindings.ts`, where a watcher does this.
+namespace app
+
+/// How often the file is compared with what was last read.
+const KEYBINDINGS_CHECK_MS: u64 = 1000
+
+pub struct KeybindingsSource {
+    /// Where the bindings are; `.None` in tests and demos.
+    path: Option<str> = .None,
+    text: str = "",
+    checked_at: u64 = 0,
+    /// What is wrong with the file, if anything.
+    issues: Vec<str> = [],
+}
+
+fn AppState.apply_keybindings_text(mut app: AppState, text: str) {
+    let file = input.decode_keybindings(text)
+    app.views.keybindings.source.text = text.clone()
+    app.views.keybindings.source.issues = file.issues.clone()
+    app.keybindings = input.merge_with_default_keybindings(file.rules)
+}
+
+/// Use the bindings in `data_dir`, writing the file first if it is missing or lacks new defaults. A
+/// file with problems is never written, so nothing the user typed is lost.
+fn AppState.attach_keybindings(mut app: AppState, data_dir: str) needs { std.sys.Clock, std.sys.Fs } {
+    let path = std.path.join(data_dir, input.KEYBINDINGS_FILE)
+    app.views.keybindings.source.path = .Some(path.clone())
+    app.views.keybindings.source.checked_at = now_ms()
+    try {
+        let text = if std.sys.Fs.exists(path)? { settings_text(path)? } else { "[]" }
+        let file = input.decode_keybindings(text)
+        if file.issues.is_empty() && input.backfilled_keybindings(file.rules) is .Some(rules) {
+            text = input.encode_keybindings(rules)
+            std.sys.Fs.make_dir_all(data_dir)?
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        }
+        app.apply_keybindings_text(text)
+        app.report_keybinding_issues()
+    } catch { e => app.status = .Some("⚠ Keybindings use defaults: cannot use $path ($e)") }
+}
+
+fn AppState.report_keybinding_issues(mut app: AppState) {
+    let issues = app.views.keybindings.source.issues
+    if !issues.is_empty() { app.status = .Some("⚠ ${input.KEYBINDINGS_FILE}: ${plain(issues[0])}") }
+}
+
+/// Take over a change of the file. Called for every frame, so it looks at the disk only now and then.
+fn AppState.reload_keybindings(mut app: AppState) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(path) = app.views.keybindings.source.path.clone() else { return }
+    let now = now_ms()
+    if now < app.views.keybindings.source.checked_at + KEYBINDINGS_CHECK_MS { return }
+    app.views.keybindings.source.checked_at = now
+    let text = ""
+    try {
+        text = if std.sys.Fs.exists(path)? { settings_text(path)? } else { "[]" }
+    } catch { _ => return }
+    if text == app.views.keybindings.source.text { return }
+    app.apply_keybindings_text(text)
+    app.report_keybinding_issues()
+}
+
+/// Open the file in the user's editor.
+fn AppState.open_keybindings_file(mut app: AppState, path: str) { app.open_in_editor(path, false) }

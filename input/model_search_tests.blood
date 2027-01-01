@@ -1,0 +1,23 @@
+namespace input
+
+fn search_items() -> Vec<ModelSearchItem> {
+    [
+        ModelSearchItem { name: "GPT-5.5", slug: "gpt-5.5", driver: "codex", provider_name: "Codex" },
+        ModelSearchItem { name: "Claude Opus 5.6", slug: "claude-opus-5-6", driver: "claudeAgent", provider_name: "Claude" },
+        ModelSearchItem { name: "Claude Sonnet 5.6", slug: "claude-sonnet-5-6", driver: "claudeAgent", provider_name: "Claude" },
+    ]
+}
+
+test "every word must match, in any field and any case" {
+    assert rank_models(search_items(), "OPUS") == [1]
+    assert rank_models(search_items(), " claude   sonnet ") == [2]
+    assert rank_models(search_items(), "codex opus").is_empty()
+    assert rank_models(search_items(), "") == [0, 1, 2]
+}
+
+test "a favorite comes first among equal matches" {
+    let items = search_items()
+    assert rank_models(items, "claude") == [1, 2]
+    items[2].favorite = true
+    assert rank_models(items, "claude") == [2, 1]
+}

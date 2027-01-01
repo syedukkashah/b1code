@@ -30,9 +30,8 @@ test "the panel adds a server without ever showing its token" {
         let app = demo()
         app.composer = "/connect"
         app.submit_composer()
-        assert app.overlay == .Connections
-        handle_key(mut app, Key { code: .Down })
-        handle_key(mut app, Key { code: .Enter })
+        assert app.views.current == .Connections
+        app.click_connections_view(.Add)
         type_into(mut app, "127.0.0.1:3773/?token=hunter2")
         assert !frame(mut app).contains("hunter2")
         assert frame(mut app).contains("token=•••••••")
@@ -51,14 +50,13 @@ test "a token for another computer over ws needs a yes" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
         app.remote.servers = [SavedServer { url: "ws://10.0.0.5:3773", token: "hunter2" }]
-        app.open_connections()
-        handle_key(mut app, Key { code: .Down })
-        handle_key(mut app, Key { code: .Enter })
-        assert frame(mut app).contains("not encrypted")
+        app.open_main_view(.Connections)
+        app.click_connections_view(.Server(0))
+        assert frame(mut app).contains("Press y to send the token anyway")
         handle_key(mut app, Key { code: .Enter })
         assert !app.remote.is_on()
         assert app.remote.jobs.is_empty()
-        handle_key(mut app, Key { code: .Enter })
+        app.click_connections_view(.Server(0))
         handle_key(mut app, Key { code: .Char('y') })
         assert app.remote.is_on()
     }

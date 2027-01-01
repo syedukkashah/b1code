@@ -1,0 +1,69 @@
+// What an agent shows and asks during a turn: tool calls, plans and questions. The backends make
+// these from the CLI's output, the event log keeps them and the app draws them.
+// Ported from t1code's `packages/contracts` (runtime events) and `client-core/sessionLogic.ts`.
+namespace provider
+
+/// What the user decided about an action, by t1code's names.
+@derive(Copy, Eq, Show)
+pub enum Decision { Accept, AcceptForSession, Decline, Cancel }
+
+pub fn Decision.allows(d: Decision) -> bool { d == .Accept || d == .AcceptForSession }
+
+/// The name used by the Codex protocol and by t1code's server.
+pub fn Decision.id(d: Decision) -> str {
+    match d {
+        .Accept => "accept"
+        .AcceptForSession => "acceptForSession"
+        .Decline => "decline"
+        .Cancel => "cancel"
+    }
+}
+
+/// The argument of `/approve`.
+pub fn Decision.from_word(value: str) -> Option<Decision> {
+    match value.trim().lower() {
+        "accept" | "approve" | "once" => .Some(.Accept)
+        "acceptforsession" | "accept-for-session" | "always" => .Some(.AcceptForSession)
+        "decline" | "deny" | "reject" => .Some(.Decline)
+        "cancel" | "abort" => .Some(.Cancel)
+        _ => .None
+    }
+}
+
+/// One tool call of a turn. Empty strings mean the provider did not say.
+@derive(Eq, Show, std.Json)
+pub struct WorkItem {
+    /// `Ran command`, `File change`: the row's heading.
+    pub title: str,
+    /// `command_execution`, `file_change`, `mcp_tool_call`, `dynamic_tool_call`,
+    /// `collab_agent_tool_call`, `web_search` or `image_view`.
+    @std.Json(omit_empty) pub item_type: str = "",
+    @std.Json(omit_empty) pub command: str = "",
+    @std.Json(omit_empty) pub detail: str = "",
+    @std.Json(omit_empty) pub files: Vec<str> = [],
+    /// `command`, `file-read` or `file-change`, for a row about an approval.
+    @std.Json(omit_empty) pub request_kind: str = "",
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StepStatus { Pending, InProgress, Completed }
+
+/// One step of the agent's task list.
+@derive(Eq, Show, std.Json)
+pub struct PlanStep { pub text: str, pub status: StepStatus }
+
+@derive(Eq, Show)
+pub struct QuestionOption { pub label: str, pub description: str }
+
+/// A question of the agent. Answers go back under `id`.
+@derive(Eq, Show)
+pub struct Question {
+    pub id: str,
+    pub header: str,
+    pub text: str,
+    pub options: Vec<QuestionOption>,
+}
+
+/// The answer to the question `id`.
+@derive(Eq, Show)
+pub struct Answer { pub id: str, pub text: str }

@@ -11,49 +11,23 @@ pub fn claude_adapter() -> ProviderAdapter needs { AgentProcess } {
     .Claude { available: AgentProcess.detect(CLAUDE_BIN) }
 }
 
-/// The command line for one Claude turn.
-pub fn claude_command(request: TurnRequest) -> std.sys.Command {
-    let command = std.sys.command(CLAUDE_BIN)
-    let permission_mode = match request.runtime_mode {
-        .FullAccess => "bypassPermissions"
-        .ApprovalRequired => "default"
-    }
-    command.args = [
-        "-p",
-        request.prompt.clone(),
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        "--model",
-        request.model.clone(),
-        "--permission-mode",
-        permission_mode,
-    ]
-    if !request.images.is_empty() {
-        // The prompt goes in over stdin with its images (images.blood).
-        command.args[1] = "--input-format"
-        command.args.insert(2, "stream-json") catch { _ => () }
-    }
-    if request.resume_id() is .Some(id) {
-        command.args.push("--resume")
-        command.args.push(id.clone())
-    }
-    command.cwd = request.cwd.clone()
-    command
-}
+/// Per-turn parser state for the Claude stream. `plan` is the last plan that was reported.
+pub struct ClaudeState { priv streamed_text: bool, priv text_emitted: bool, priv plan: str }
 
-/// Per-turn parser state for the Claude stream.
-pub struct ClaudeState { priv streamed_text: bool, priv text_emitted: bool }
-
-pub fn ClaudeState.new() -> ClaudeState { ClaudeState { streamed_text: false, text_emitted: false } }
+pub fn ClaudeState.new() -> ClaudeState { ClaudeState { streamed_text: false, text_emitted: false, plan: "" } }
 
 /// Handle one Claude NDJSON event. Returns whether it was a terminal event.
 fn claude_handle_event(value: std.json.Value, mut out: Vec<ProviderEvent>, mut state: ClaudeState) -> bool {
     match str_field(value, "type") ?? "" {
         "system" => {
-            if (str_field(value, "subtype") ?? "") == "init" {
-                out.push(.SessionReady { session_id: str_field(value, "session_id") })
+            match str_field(value, "subtype") ?? "" {
+                "init" => out.push(.SessionReady { session_id: str_field(value, "session_id") })
+                // How a sub-agent is doing.
+                "task_progress" => {
+                    let detail = str_field(value, "summary") ?? str_field(value, "description") ?? ""
+                    out.push(.Tool(provider.WorkItem { title: "Reasoning update", detail: one_line(detail, 180) }))
+                }
+                _ => ()
             }
             false
         }
@@ -118,12 +92,17 @@ fn claude_handle_block(block: std.json.Value, mut out: Vec<ProviderEvent>, mut s
                 state.text_emitted = true
             }
         }
-        "tool_use" => out.push(.Activity { tone: "tool", summary: one_line(str_field(block, "name") ?? "tool", 100) })
-        "thinking" => {
-            if str_field(block, "thinking") is .Some(text) {
-                out.push(.Activity { tone: "thinking", summary: one_line(text, 100) })
+        "tool_use" => {
+            let tool = str_field(block, "name") ?? "tool"
+            let .Some(input) = block.get_view("input") else { return }
+            if tool == "ExitPlanMode" {
+                if claude_plan(input, mut state) is .Some(plan) { out.push(.PlanProposed(plan)) }
+            } else if tool != "AskUserQuestion" {
+                // A question has rows of its own.
+                out.push(.Tool(claude_work_item(tool, input)))
             }
         }
+        // Thinking is not shown, as in t1code.
         _ => {}
     }
 }

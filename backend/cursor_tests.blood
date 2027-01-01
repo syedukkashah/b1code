@@ -1,0 +1,80 @@
+namespace backend
+
+const CURSOR_SETUP: str = r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"s-1","configOptions":[{"id":"model","category":"model","type":"select","currentValue":"default","options":[{"value":"default","name":"Auto"},{"group":"g","name":"G","options":[{"value":"gpt-5","name":"GPT-5"}]}]}],"modes":{"currentModeId":"agent","availableModes":[{"id":"agent","name":"Agent"},{"id":"plan","name":"Plan"},{"id":"ask","name":"Ask"}]}}}"#
+
+fn cursor_request(mode: provider.RuntimeMode) -> TurnRequest {
+    let request = sample_request(mode)
+    request.model = "gpt-5[fast=true]"
+    request
+}
+
+fn cursor_handshake() -> Vec<str> { [r#"{"id":1,"result":{}}"#, r#"{"id":2,"result":{}}"#, CURSOR_SETUP.clone()] }
+
+test "a Cursor turn logs in, sets the model and streams text, tools and plans" {
+    let lines = cursor_handshake()
+    for line in [
+        r#"{"id":4,"result":{}}"#,
+        r#"{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hi"}}}}"#,
+        r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"t","title":"`ls`","kind":"execute","status":"pending"}}}"#,
+        r#"{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}}}"#,
+        r#"{"method":"cursor/update_todos","params":{"toolCallId":"x","merge":false,"todos":[{"content":"one","status":"in_progress"}]}}"#,
+        r#"{"id":5,"result":{"stopReason":"end_turn"}}"#,
+    ] { lines.push(line.clone()) }
+    let ran = run_asked(.Cursor { available: true }, cursor_request(.FullAccess), lines, false, true)
+    assert ran.events == [
+        ProviderEvent.SessionReady { session_id: .Some("s-1") },
+        .AssistantDelta("Hi"),
+        .Tool(provider.WorkItem { title: "Ran command", item_type: "command_execution", command: "ls" }),
+        .PlanUpdated { explanation: "", steps: [provider.PlanStep { text: "one", status: .InProgress }] },
+        .Completed,
+    ]
+    for line in ran.sent { std.json.Value.parse(line.trim())? }
+    assert ran.sent[1].contains("authenticate")
+    assert ran.sent[2].contains("session/new")
+    assert ran.sent[3].contains(r#""configId":"model","value":"gpt-5""#)
+    assert ran.sent[4].contains("session/prompt")
+}
+
+test "planning and asking choose the session's mode" {
+    let setup = std.json.Value.parse(CURSOR_SETUP)?
+    let .Some(session) = setup.get_view("result") else { return assert false }
+    let request = cursor_request(.FullAccess)
+    assert cursor_mode(session, request).is_none()
+    request.interaction_mode = .Plan
+    assert cursor_mode(session, request) == Option.Some("plan")
+    assert cursor_mode(session, cursor_request(.ApprovalRequired)) == Option.Some("ask")
+}
+
+test "Cursor permissions follow the runtime mode and the user" {
+    let ask = r#"{"id":9,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"t","kind":"execute","title":"`rm x`"},"options":[{"optionId":"a1","kind":"allow_once"},{"optionId":"a2","kind":"allow_always"},{"optionId":"r1","kind":"reject_once"}]}}"#
+    for (mode, allow, option) in [
+        (provider.RuntimeMode.FullAccess, false, "a2"), (.ApprovalRequired, true, "a1"), (.ApprovalRequired, false, "r1"),
+    ] {
+        let lines = cursor_handshake()
+        lines.push(ask.clone())
+        let ran = run_asked(.Cursor { available: true }, cursor_request(mode), lines, allow, true)
+        assert ran.sent.any({ line => line.contains("\"optionId\":\"$option\"") })
+        let asked = ran.events.any({ e => e is .ApprovalRequested { .. } })
+        assert asked == (mode == .ApprovalRequired)
+    }
+}
+
+test "a Cursor session that is gone is replaced" {
+    let request = cursor_request(.FullAccess)
+    request.resume = .Some("old")
+    let ran = run_asked(.Cursor { available: true }, request, [
+        r#"{"id":1,"result":{}}"#, r#"{"id":2,"result":{}}"#, r#"{"id":3,"error":{"message":"gone"}}"#, r#"{"id":4,"result":{"sessionId":"new"}}"#,
+    ], false, true)
+    assert ran.sent[2].contains("session/load")
+    assert ran.sent[3].contains("session/new")
+    assert ran.events.contains(ProviderEvent.SessionReady { session_id: .Some("new") })
+}
+
+test "Cursor's models and login are read" {
+    let setup = std.json.Value.parse(CURSOR_SETUP)?
+    let .Some(session) = setup.get_view("result") else { return assert false }
+    assert parse_cursor_models(session).map({ m => m.slug.clone() }) == ["default", "gpt-5"]
+    assert parse_cursor_about(r#"{"userEmail":"a@b.c","subscriptionTier":"Pro"}"#) == .LoggedIn { plan: .Some("Pro") }
+    assert parse_cursor_about(r#"{"userEmail":null}"#) == .LoggedOut
+    assert parse_cursor_about("unknown command") == .Installed
+}

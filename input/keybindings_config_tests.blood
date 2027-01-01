@@ -1,0 +1,45 @@
+namespace input
+
+test "the defaults survive a round trip through the file" {
+    let file = decode_keybindings(encode_keybindings(default_keybindings()))
+    assert file.issues.is_empty()
+    assert file.rules == default_keybindings()
+    assert backfilled_keybindings(file.rules).is_none()
+}
+
+test "a malformed file is reported" {
+    assert decode_keybindings("{}").malformed
+    assert decode_keybindings("[").malformed
+    assert !decode_keybindings("[]").malformed
+}
+
+test "bad entries are skipped and reported" {
+    let file = decode_keybindings("[{\"key\":\"mod+x\",\"command\":\"diff.toggle\"},{\"key\":\"mod+y\",\"command\":\"nope\"},{\"key\":\"a+b\",\"command\":\"diff.toggle\"},5]")
+    assert file.rules.len() == 1
+    assert file.issues.len() == 3
+    assert file.issues[0].contains("nope")
+}
+
+test "script commands are accepted" {
+    assert script_id_from_command("script.run-tests.run") == Option.Some("run-tests")
+    assert script_id_from_command("script.Bad.run").is_none()
+    assert script_id_from_command("script.run").is_none()
+    assert is_keybinding_command("script.dev.run")
+}
+
+test "a bound command loses its defaults and others keep theirs" {
+    let custom: Vec<KeybindingRule> = [KeybindingRule { key: "mod+y", command: "chat.new", when: .None }]
+    let merged = merge_with_default_keybindings(custom)
+    let chat = merged.filter { r => r.command == "chat.new" }
+    assert chat.len() == 1
+    assert chat[0].shortcut.key == "y"
+    assert merged.any({ r => r.command == "diff.toggle" })
+}
+
+test "backfilling skips a default whose shortcut is taken" {
+    let custom: Vec<KeybindingRule> = [KeybindingRule { key: "mod+j", command: "diff.toggle", when: .None }]
+    let next = backfilled_keybindings(custom) ?? []
+    assert next[0] == custom[0]
+    assert !next.any({ r => r.command == "terminal.toggle" })
+    assert next.any({ r => r.command == "thread.next" })
+}

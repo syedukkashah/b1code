@@ -107,7 +107,7 @@ pub fn catalog_entry(kind: ProviderKind) -> ProviderCatalogEntry {
             model("claude-fable-5-2", "Claude Fable 5.2"),
             model("claude-haiku-5-5", "Claude Haiku 5.5"),
         ]
-        .Cursor => [model("cursor-fast", "Cursor Fast"), model("cursor-max", "Cursor Max")]
+        .Cursor => [model("default", "Auto")]
         .OpenCode => [model("opencode-default", "OpenCode Default")]
     }
     ProviderCatalogEntry { kind, models, instance: kind.id() }

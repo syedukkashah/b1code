@@ -1,0 +1,126 @@
+// Turns the CLIs' tool calls into work log rows with t1code's titles and item types.
+// Ported from t1code: `ClaudeAdapter.ts` (classifyToolItemType, titleForTool, summarizeToolRequest),
+// `CodexAdapter.ts` (itemTitle, itemDetail) and `client-core/sessionLogic.ts` (shell unwrapping).
+namespace backend
+
+fn has_any(text: str, words: Vec<str>) -> bool { words.any { word => text.contains(word) } }
+
+/// The item type of a Claude tool, from its name.
+fn claude_item_type(tool: str) -> str {
+    let name = tool.lower()
+    if name.contains("agent") || name == "task" { "collab_agent_tool_call" }
+    else if has_any(name, ["bash", "command", "shell", "terminal"]) { "command_execution" }
+    else if has_any(name, ["edit", "write", "file", "patch", "replace", "create", "delete"]) { "file_change" }
+    else if name.contains("mcp") { "mcp_tool_call" }
+    else if name.contains("websearch") || name.contains("web search") { "web_search" }
+    else if name.contains("image") { "image_view" }
+    else { "dynamic_tool_call" }
+}
+
+fn claude_item_title(item_type: str) -> str {
+    match item_type {
+        "command_execution" => "Command run"
+        "file_change" => "File change"
+        "mcp_tool_call" => "MCP tool call"
+        "collab_agent_tool_call" => "Subagent task"
+        "web_search" => "Web search"
+        "image_view" => "Image view"
+        _ => "Tool call"
+    }
+}
+
+/// The kind of approval a Claude tool needs: `command`, `file-read` or `file-change`.
+fn claude_request_kind(tool: str) -> str {
+    let name = tool.lower()
+    if name == "read" || has_any(name, ["read file", "view", "grep", "glob", "search"]) { return "file-read" }
+    if claude_item_type(tool) == "file_change" { "file-change" } else { "command" }
+}
+
+/// The log row of a Claude tool call.
+fn claude_work_item(tool: str, input: std.json.Value) -> provider.WorkItem {
+    let item_type = claude_item_type(tool)
+    let command: Option<str> = str_field(input, "command")
+    if command.is_none() { command = str_field(input, "cmd") }
+    let shown = if command is .Some(text) { text.trim() } else { input.encode() }
+    provider.WorkItem {
+        title: claude_item_title(item_type),
+        item_type,
+        command: if command is .Some(text) { unwrap_shell(text) } else { "" },
+        detail: one_line("$tool: $shown", 400),
+    }
+}
+
+/// The log row of a finished Codex app-server item, `.None` for items that are no tool calls.
+fn codex_work_item(item: std.json.Value) -> Option<provider.WorkItem> {
+    match str_field(item, "type") ?? "" {
+        "commandExecution" => {
+            let command = str_field(item, "command") ?? ""
+            .Some(provider.WorkItem { title: "Ran command", item_type: "command_execution", command: unwrap_shell(command), detail: command })
+        }
+        "fileChange" => .Some(provider.WorkItem { title: "File change", item_type: "file_change", files: changed_paths(item) })
+        "mcpToolCall" => .Some(provider.WorkItem { title: "MCP tool call", item_type: "mcp_tool_call" })
+        "dynamicToolCall" => .Some(provider.WorkItem { title: "Tool call", item_type: "dynamic_tool_call" })
+        // t1code has no title for these and shows `Tool`.
+        "collabAgentToolCall" => .Some(provider.WorkItem { title: "Tool", item_type: "collab_agent_tool_call", detail: one_line(str_field(item, "prompt") ?? "", 400) })
+        "webSearch" => .Some(provider.WorkItem { title: "Web search", item_type: "web_search" })
+        "imageView" => .Some(provider.WorkItem { title: "Image view", item_type: "image_view", detail: str_field(item, "path") ?? "" })
+        "imageGeneration" => .Some(provider.WorkItem { title: "Image view", item_type: "image_view" })
+        _ => .None
+    }
+}
+
+/// The `path` of each entry in `changes`, once each.
+fn changed_paths(item: std.json.Value) -> Vec<str> {
+    let paths: Vec<str> = []
+    let .Some(changes) = item.get_view("changes") else { return paths }
+    if !changes.is_array() { return paths }
+    for i in 0..changes.len() {
+        let .Some(change) = changes.at_view(i) else { continue }
+        if str_field(change, "path") is .Some(path) {
+            if !path.is_empty() && !paths.contains(path) { paths.push(path) }
+        }
+    }
+    paths
+}
+
+fn without_quotes(text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.len() < 2 { return trimmed }
+    let first = trimmed.byte(0)
+    if (first != 0x22 && first != 0x27) || trimmed.byte(trimmed.len() - 1) != first { return trimmed }
+    let inner = trimmed[1..trimmed.len() - 1].trim()
+    if inner.is_empty() { trimmed } else { inner }
+}
+
+/// The command inside `bash -lc "..."`, `pwsh -Command ...` or `cmd /c ...`; any other as it is.
+/// For log rows only: an approval always shows the whole command.
+fn unwrap_shell(command: str) -> str {
+    let text = command.trim()
+    if text.is_empty() { return text }
+    let first = text.byte(0)
+    let split: u64 = if first == 0x22 || first == 0x27 {
+        let quote = if first == 0x22 { "\"" } else { "'" }
+        let close = text[1..text.len()].find(quote) catch { _ => return text }
+        close + 2
+    } else {
+        text.find(" ") catch { _ => text.len() }
+    }
+    let program = without_quotes(text[0..split]).replace("\\", "/").lower()
+    let parts = program.split("/")
+    let flags: Vec<str> = match parts[parts.len() - 1] {
+        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" => ["-command "]
+        "cmd" | "cmd.exe" => ["/c "]
+        "bash" | "sh" | "zsh" => ["-lc ", "-c "]
+        _ => return text
+    }
+    let rest = text[split..text.len()].clone()
+    // ASCII lowering keeps byte positions, so `at` holds in `rest` too.
+    let lowered = rest.lower()
+    if lowered.len() != rest.len() { return text }
+    for flag in flags {
+        let at = lowered.find(" $flag") catch { _ => continue }
+        let inner = without_quotes(rest[at + 1 + flag.len()..rest.len()])
+        if !inner.is_empty() { return inner }
+    }
+    text
+}

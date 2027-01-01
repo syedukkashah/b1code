@@ -1,0 +1,152 @@
+namespace app
+
+test "the picker opens on providers, enters one and chooses a model" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.run_command("modelPicker.toggle")
+        let text = render_text(mut app, 120, 40)
+        assert text.contains("Claude") && !text.contains("Type to search")
+        press(mut app, .Down)
+        assert app.model_picker_provider == 1 && !app.picker.open
+        press(mut app, .Enter)
+        assert render_text(mut app, 120, 40).contains("Type to search")
+        press(mut app, .Down)
+        press(mut app, .Enter)
+        assert app.overlay == .None
+        assert app.draft_provider == .ClaudeAgent
+        assert app.draft_model == provider.catalog_entry(.ClaudeAgent).models[1].slug
+    }
+}
+
+test "left and right go around the providers" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.run_command("modelPicker.toggle")
+        press(mut app, .Left)
+        assert app.model_picker_provider == app.catalog().len() - 1
+        press(mut app, .Right)
+        assert app.model_picker_provider == 0 && app.picker.open
+    }
+}
+
+test "typing searches every provider's models" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.run_command("modelPicker.toggle")
+        type_text(mut app, "sonnet")
+        assert render_text(mut app, 120, 40).contains("Search: sonnet")
+        press(mut app, .Enter)
+        assert app.draft_provider == .ClaudeAgent && app.draft_model.contains("sonnet")
+
+        app.run_command("modelPicker.toggle")
+        assert app.picker.query.is_empty()
+        type_text(mut app, "nothing like it")
+        assert render_text(mut app, 120, 40).contains("No matching models.")
+        let before = app.draft_model.clone()
+        press(mut app, .Enter)
+        assert app.overlay == .ModelPicker && app.draft_model == before
+        press_ctrl(mut app, 'u')
+        assert app.picker.query.is_empty()
+    }
+}
+
+test "the effort is chosen per thread and reaches the turn" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, first, second, _, b) = two_turns()
+        app.select_instance("claudeAgent")
+        app.apply_provider_event(of_turn(b, .Completed))
+        assert app.shown_effort() == "high"
+        app.toggle_effort_menu()
+        assert render_text(mut app, 120, 40).contains("High (default)")
+        press(mut app, .Up)
+        press(mut app, .Enter)
+        assert app.overlay == .None && app.shown_effort() == "medium"
+
+        app.composer = "go"
+        app.submit_composer()
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        let .Some(setup) = turn.request.setup else { assert false; return }
+        assert setup.options == [provider.ProviderOptionSelection { id: "effort", value: .Str("medium") }]
+
+        app.selected_thread = .Some(first)
+        app.sync_thread()
+        app.set_effort("max")
+        app.selected_thread = .Some(second)
+        app.sync_thread()
+        assert app.shown_effort() == "medium"
+    }
+}
+
+test "ultrathink goes into the prompt" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.select_instance("claudeAgent")
+        app.composer = "why"
+        app.choose_effort(app.effort_rows().len() - 1)
+        assert app.composer == "Ultrathink:\nwhy"
+        assert app.shown_effort() == ULTRATHINK
+        app.choose_effort(0)
+        assert app.work.effort.is_none()
+    }
+}
+
+test "the mode control switches between chat and plan, and the next turn has it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        click(mut app, "Chat")
+        assert app.draft_interaction == .Plan
+        app.composer = "go"
+        app.submit_composer()
+        let .Some(turn) = app.take_pending() else { assert false; return }
+        assert turn.request.interaction_mode == .Plan
+        click(mut app, "Plan")
+        assert app.draft_interaction == .Default
+    }
+}
+
+test "slash commands act or say how they are used" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        for (text, status) in [
+            ("/help", "/help /project"), ("/thread", "Use /thread new [title]"), ("/provider x", "Use /provider codex or"),
+            ("/runtime x", "Use /runtime full-access or"), ("/interaction", "Use /interaction chat or"), ("/project x", "Use /project add"),
+        ] {
+            app.composer = text.clone()
+            app.submit_composer()
+            assert (app.status ?? "").starts_with(status)
+            assert app.composer.is_empty() && app.take_pending().is_none()
+        }
+        app.composer = "/interaction plan"
+        app.submit_composer()
+        assert app.draft_interaction == .Plan
+        app.composer = "/provider claude"
+        app.submit_composer()
+        assert app.draft_provider == .ClaudeAgent
+        app.composer = "/thread new My title"
+        app.submit_composer()
+        let .Some(thread) = app.active_thread() else { assert false; return }
+        assert thread.title == "My title" && thread.messages.is_empty()
+    }
+}
+
+test "favorites lead the picker and hidden models are left out" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        let all = app.catalog()[0].models.map { m => m.slug.clone() }
+        let config = app.registry.settings.get("codex")
+        config.toggle_favorite(all[1])
+        config.toggle_hidden(all[0])
+        app.registry.settings.set("codex", config)
+        let shown = app.catalog()[0].models.map { m => m.slug.clone() }
+        assert shown[0] == all[1] && !shown.contains(all[0])
+        assert shown.len() == all.len() - 1
+    }
+}
+
+test "enter with nothing to send stops the running turn" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, _, _, _, b) = two_turns()
+        press(mut app, .Enter)
+        assert app.work.stops == [b]
+    }
+}

@@ -1,27 +1,148 @@
-// The Keybindings view. A stub: main_view.blood routes to these functions, the contents are still to come.
+// The Keybindings view: where `keybindings.json` is, and a reference of the keys. Ported from the
+// `keybindings` branch of t1code's main view (`ui.tsx`) and `KEYBINDING_GUIDE_SECTIONS`.
 namespace app
 
 pub struct KeybindingsView {
     /// The first body row shown.
     pub scroll: u64 = 0,
+    source: KeybindingsSource = KeybindingsSource {},
 }
 
 /// What a cell of this view stands for; draw it as `hit: .View(.Keybindings(..))`.
 @derive(Eq, Show)
-pub enum KeybindingsViewHit { Row(u64) }
+pub enum KeybindingsViewHit { OpenFile }
+
+struct KeyGuide { shortcut: str, action: str, note: str = "" }
+
+struct KeyGuideSection { title: str, items: Vec<KeyGuide> }
+
+fn key_guide() -> Vec<KeyGuideSection> {
+    [
+        KeyGuideSection { title: "Global", items: [
+            KeyGuide { shortcut: "Ctrl+C", action: "Open the quit prompt; press Ctrl+C again to confirm exit" },
+            KeyGuide { shortcut: "Esc", action: "Close the active dialog, overlay, or image preview" },
+            KeyGuide { shortcut: "Ctrl+C / Enter", action: "Confirm quit from the exit prompt" },
+        ] },
+        KeyGuideSection { title: "Projects and Threads", items: [
+            KeyGuide { shortcut: "Ctrl+P", action: "Open the add-project prompt" },
+            KeyGuide { shortcut: "Ctrl+N", action: "Create a new thread in the active project" },
+            KeyGuide { shortcut: "Ctrl+B", action: "Toggle the sidebar when space is tight" },
+            KeyGuide { shortcut: "↑ / ↓", action: "Move through projects or threads" },
+            KeyGuide { shortcut: "← / →", action: "Collapse or expand projects, or move focus between panes" },
+            KeyGuide { shortcut: "Enter", action: "Open the focused project or thread action" },
+            KeyGuide { shortcut: "Shift+↑ / Shift+↓", action: "Extend thread selection" },
+            KeyGuide {
+                shortcut: "Delete / Backspace", action: "Delete the focused thread selection",
+                note: "Only works while the thread list is focused.",
+            },
+        ] },
+        KeyGuideSection { title: "Composer", items: [
+            KeyGuide { shortcut: "Enter", action: "Send the current message" },
+            KeyGuide { shortcut: "Shift+Enter", action: "Insert a newline" },
+            KeyGuide { shortcut: "Ctrl+C", action: "Clear the current draft" },
+            KeyGuide { shortcut: "Delete twice", action: "Remove the last attached image from an empty draft" },
+        ] },
+        KeyGuideSection { title: "Timeline and Diff", items: [
+            KeyGuide { shortcut: "↑ / ↓ / PageUp / PageDown / Home / End / j / k", action: "Scroll the timeline" },
+            KeyGuide { shortcut: "Ctrl+D", action: "Toggle the full diff view" },
+            KeyGuide {
+                shortcut: "v", action: "Toggle unified and split diff view",
+                note: "Only while the diff view is focused.",
+            },
+        ] },
+        KeyGuideSection { title: "Images", items: [
+            KeyGuide { shortcut: "Click image chip", action: "Open the image preview overlay" },
+            KeyGuide { shortcut: "Esc or click outside", action: "Close the image preview overlay" },
+        ] },
+    ]
+}
 
 /// Called each time the view opens.
 fn AppState.open_keybindings_view(mut app: AppState) needs { std.sys.Clock } { app.views.keybindings.scroll = 0 }
 
+/// `rows` from `scroll` on, which is first moved back to the last full page.
+fn scrolled(rows: Vec<Line>, mut scroll: u64, height: u64) -> Vec<Line> {
+    scroll = std.num.min(scroll, sub_sat(rows.len(), height))
+    let shown: Vec<Line> = []
+    for i in scroll..std.num.min(rows.len(), scroll + height) { shown.push(rows[i].clone()) }
+    shown
+}
+
+fn keybindings_rows(app: AppState, width: u64) -> Vec<Line> {
+    let palette = app.palette
+    let source = app.views.keybindings.source
+    let rows: Vec<Line> = []
+    let card: Vec<Line> = [blank_line()]
+    for (text, color) in [
+        ("Reference for the keyboard and mouse controls available in the TUI today.", palette.text),
+        ("This page is intentionally limited to TUI behavior.", palette.subtle),
+    ] {
+        for row in wrap_cells(text, sub_sat(width, 2)) { card.push(line_of(span(" $row", color))) }
+    }
+    card.push(blank_line())
+    for line in card { rows.push(fit_line(line, width, palette.surface_alt)) }
+    rows.push(blank_line())
+    rows.push(blank_line())
+
+    settings_section("Keybindings", palette, mut rows)
+    let status: Vec<(str, ui.tokens.PackedColor)> = [(source.path.clone() ?? "Resolving keybindings path...", palette.text)]
+    for issue in source.issues { status.push((issue.clone(), palette.warning)) }
+    if source.issues.is_empty() { status.push(("Opens in your preferred editor.", palette.subtle)) }
+    let look: ButtonLook = if source.path.is_some() { .Plain } else { .Disabled }
+    settings_row(SettingsItem {
+        title: "Keybindings file",
+        description: "Open the persisted keybindings.json file to edit advanced bindings directly.",
+        status,
+        control: [settings_button("Open file", look, palette, .View(.Keybindings(.OpenFile)))],
+    }, width, palette, mut rows)
+    end_settings_section(mut rows)
+    for section in key_guide() {
+        settings_section(section.title, palette, mut rows)
+        for item in section.items {
+            settings_row(SettingsItem {
+                title: item.action.clone(), description: item.note.clone(),
+                control: [span(item.shortcut, palette.muted)],
+            }, width, palette, mut rows)
+        }
+        end_settings_section(mut rows)
+    }
+    rows
+}
+
 /// The view's rows; the router cuts or pads them to `width` by `height` cells.
 fn AppState.draw_keybindings_view(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
-    [line_of(span("Keybindings is not available yet.", app.palette.subtle))]
+    let rows = keybindings_rows(app, width)
+    scrolled(rows, mut app.views.keybindings.scroll, height)
+}
+
+/// Move a scroll position with the keys t1code's scroll box takes.
+fn scroll_key(key: Key, mut scroll: u64) -> bool {
+    match key.code {
+        .Up | .Char('k') => { scroll = sub_sat(scroll, 1) }
+        .Down | .Char('j') => { scroll += 1 }
+        .PageUp => { scroll = sub_sat(scroll, 10) }
+        .PageDown => { scroll += 10 }
+        .Home => { scroll = 0 }
+        // Drawing clamps it. Not the largest number, as a wheel step may follow before the next draw.
+        .End => { scroll = 1_000_000 }
+        _ => return false
+    }
+    true
 }
 
 /// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
-fn AppState.key_keybindings_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } { false }
+fn AppState.key_keybindings_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    if key.ctrl || key.alt { return false }
+    if key.code == .Enter {
+        app.click_keybindings_view(.OpenFile)
+        return true
+    }
+    scroll_key(key, mut app.views.keybindings.scroll)
+}
 
-fn AppState.click_keybindings_view(mut app: AppState, hit: KeybindingsViewHit) needs { std.sys.Clock } {}
+fn AppState.click_keybindings_view(mut app: AppState, hit: KeybindingsViewHit) needs { std.sys.Clock } {
+    if app.views.keybindings.source.path.clone() is .Some(path) { app.open_keybindings_file(path) }
+}
 
 /// Drawing must clamp the position.
 fn AppState.wheel_keybindings_view(mut app: AppState, up: bool) {

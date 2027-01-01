@@ -1,0 +1,269 @@
+// Versions of the provider CLIs: how to update each one, whether an update is out, and the notice about
+// it. Ported from t1code `providerMaintenance.ts` and `providerUpdateNotifications.ts`. Nothing here
+// runs anything; that is app/provider_updates.blood.
+namespace backend
+
+/// How to bring one CLI up to date.
+@derive(Eq, Show)
+pub struct UpdateCommand { pub program: str, pub args: Vec<str> }
+
+@derive(Copy, Eq, Show)
+pub enum UpdateStatus { Idle, Queued, Running, Succeeded, Failed, Unchanged }
+
+/// What is known about the program of one instance.
+@derive(Eq, Show)
+pub struct ProviderVersion {
+    pub instance: str,
+    pub kind: provider.ProviderKind,
+    pub enabled: bool = true,
+    pub installed: bool = false,
+    /// Empty when unknown.
+    pub version: str = "",
+    pub latest: str = "",
+    /// `.None` when only the user can update it.
+    pub update: Option<UpdateCommand> = .None,
+    pub status: UpdateStatus = .Idle,
+    pub message: str = "",
+    pub finished_at: u64 = 0,
+}
+
+/// The npm package whose latest version counts; Cursor has none.
+pub fn npm_package(kind: provider.ProviderKind) -> Option<str> {
+    match kind {
+        .Codex => .Some("@openai/codex")
+        .ClaudeAgent => .Some("@anthropic-ai/claude-code")
+        .OpenCode => .Some("opencode-ai")
+        .Cursor => .None
+    }
+}
+
+fn homebrew_formula(kind: provider.ProviderKind) -> str {
+    match kind {
+        .Codex => "codex"
+        .ClaudeAgent => "claude-code"
+        .OpenCode => "anomalyco/tap/opencode"
+        .Cursor => ""
+    }
+}
+
+fn is_native_path(kind: provider.ProviderKind, path: str) -> bool {
+    match kind {
+        .ClaudeAgent => path.ends_with("/.local/bin/claude") || path.ends_with("/.local/bin/claude.exe") || path.contains("/.local/share/claude/")
+        .OpenCode => path.ends_with("/.opencode/bin/opencode") || path.ends_with("/.opencode/bin/opencode.exe")
+        .Codex | .Cursor => false
+    }
+}
+
+fn contains_any(path: str, parts: Vec<str>) -> bool { parts.any({ part => path.contains(part) }) }
+
+/// How to update the CLI started as `binary` and found at `paths` (the file, and what it links to).
+pub fn update_command(kind: provider.ProviderKind, binary: str, paths: Vec<str>) -> Option<UpdateCommand> {
+    let .Some(package) = npm_package(kind) else { return .Some(UpdateCommand { program: "agent", args: ["update"] }) }
+    let npm = Option.Some(UpdateCommand { program: "npm", args: ["install", "-g", "$package@latest"] })
+    let found = paths.map { p => p.replace("\\", "/").lower() }
+    if found.any({ p => is_native_path(kind, p) }) {
+        return if kind == .ClaudeAgent {
+            .Some(UpdateCommand { program: "claude", args: ["update"] })
+        } else {
+            .Some(UpdateCommand { program: "opencode", args: ["upgrade"] })
+        }
+    }
+    if found.any({ p => p.contains("/.vite-plus/bin/") }) { return .Some(UpdateCommand { program: "vp", args: ["i", "-g", package.clone()] }) }
+    if found.any({ p => p.contains("/.bun/bin/") }) { return .Some(UpdateCommand { program: "bun", args: ["i", "-g", "$package@latest"] }) }
+    if found.any({ p => contains_any(p, ["/.local/share/pnpm/", "/library/pnpm/", "/local/share/pnpm/", "/appdata/local/pnpm/", "/pnpm/global/"]) }) {
+        return .Some(UpdateCommand { program: "pnpm", args: ["add", "-g", "$package@latest"] })
+    }
+    if found.any({ p => contains_any(p, ["/node_modules/.bin/", "/lib/node_modules/", "/npm/node_modules/"]) }) { return npm }
+    let brewed = found.any({ p => contains_any(p, ["/usr/local/cellar/", "/homebrew/cellar/", "/usr/local/caskroom/", "/homebrew/caskroom/"])
+        || p.starts_with("/opt/homebrew/bin/") || p.starts_with("/usr/local/bin/") })
+    if brewed { return .Some(UpdateCommand { program: "brew", args: ["upgrade", homebrew_formula(kind)] }) }
+    if binary.contains("/") || binary.contains("\\") { .None } else { npm }
+}
+
+/// The version in the output of `--version`, such as `codex-cli 0.180.0`; empty if there is none.
+pub fn version_in(text: str) -> str {
+    for word in text.replace("\n", " ").replace("\r", " ").split(" ") {
+        let v = if word.starts_with("v") { word[1..word.len()].clone() } else { word.clone() }
+        if is_version(v) { return v }
+    }
+    ""
+}
+
+pub fn is_version(text: str) -> bool {
+    if text.len() > 64 || !text.contains(".") { return false }
+    let first = true
+    for c: u32 in text.chars() {
+        let digit = c >= '0' && c <= '9'
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !digit && (first || !(letter || c == '.' || c == '-' || c == '+')) { return false }
+        first = false
+    }
+    !first
+}
+
+fn number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 18 { return .None }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b.to_u64() - 48)
+    }
+    .Some(n)
+}
+
+fn part(parts: Vec<str>, i: u64) -> str { if i < parts.len() { parts[i].clone() } else { "" } }
+
+/// Whether version `a` comes before `b`, by the rules of semantic versioning.
+pub fn is_older(a: str, b: str) -> bool {
+    let left = a.split("+")[0].split("-")
+    let right = b.split("+")[0].split("-")
+    let (x, y) = (left[0].split("."), right[0].split("."))
+    for i in 0..3 {
+        let (m, n) = (number(part(x, i)) ?? 0, number(part(y, i)) ?? 0)
+        if m != n { return m < n }
+    }
+    let (pre_a, pre_b) = (left.slice(1, left.len()), right.slice(1, right.len()))
+    // A release comes after its previews.
+    if pre_a.is_empty() || pre_b.is_empty() { return !pre_a.is_empty() && pre_b.is_empty() }
+    let (p, q) = (std.text.join(pre_a, "-").split("."), std.text.join(pre_b, "-").split("."))
+    for i in 0..std.num.max(p.len(), q.len()) {
+        if i >= p.len() { return true }
+        if i >= q.len() { return false }
+        if p[i] == q[i] { continue }
+        return match (number(p[i]), number(q[i])) {
+            (.Some(m), .Some(n)) => m < n
+            (.Some(_), .None) => true
+            (.None, .Some(_)) => false
+            (.None, .None) => p[i] < q[i]
+        }
+    }
+    false
+}
+
+pub fn ProviderVersion.behind(v: ProviderVersion) -> bool {
+    !v.version.is_empty() && !v.latest.is_empty() && is_older(v.version, v.latest)
+}
+
+pub fn ProviderVersion.updating(v: ProviderVersion) -> bool { v.status == .Queued || v.status == .Running }
+
+pub fn ProviderVersion.can_update(v: ProviderVersion) -> bool { v.update.is_some() && v.behind() && !v.updating() }
+
+/// The version line of the settings.
+pub fn ProviderVersion.describe(v: ProviderVersion) -> str {
+    if v.status != .Idle { return v.message.clone() }
+    if v.behind() { return "Update available ${v.version} -> ${v.latest}" }
+    if !v.version.is_empty() { return if v.latest.is_empty() { "Version ${v.version}" } else { "Current ${v.version}" } }
+    if v.installed { "Installed" } else { "Not installed" }
+}
+
+// --- The notice ---
+
+@derive(Copy, Eq, Show)
+pub enum NoticeTone { Loading, Warning, Error, Success }
+
+@derive(Eq, Show)
+pub struct UpdateNotice {
+    /// Names what the notice is about, to remember that it was dismissed.
+    pub key: str,
+    pub tone: NoticeTone,
+    pub title: str,
+    pub description: str,
+    pub dismissible: bool,
+}
+
+/// How long the notice about a finished update stays.
+pub const UPDATED_NOTICE_MS: u64 = 3000
+
+fn short_name(kind: provider.ProviderKind) -> str {
+    match kind {
+        .Codex => "Codex"
+        .ClaudeAgent => "Claude"
+        .Cursor => "Cursor"
+        .OpenCode => "OpenCode"
+    }
+}
+
+fn name_list(list: Vec<ProviderVersion>) -> str {
+    let names = list.map { v => short_name(v.kind) }
+    if names.len() <= 2 { return std.text.join(names, " and ") }
+    "${std.text.join(names.slice(0, names.len() - 1), ", ")}, and ${names[names.len() - 1]}"
+}
+
+/// One entry per provider: its default instance if it is there, else the last one.
+fn one_per_provider(list: Vec<ProviderVersion>) -> Vec<ProviderVersion> {
+    let out: Vec<ProviderVersion> = []
+    for v in list {
+        if out.find_index({ o => o.kind == v.kind }) is .Some(i) {
+            if out[i].instance != out[i].kind.id() { out[i] = v.clone() }
+        } else { out.push(v.clone()) }
+    }
+    out
+}
+
+fn notice_key(name: str, list: Vec<ProviderVersion>) -> str {
+    let parts = list.map { v => "${v.kind.id()}:${v.finished_at}:${v.message}" }
+    std.slice.sort(mut parts)
+    "$name:${std.text.join(parts, "|")}"
+}
+
+fn notice(key: str, tone: NoticeTone, title: str, description: str, dismissible: bool) -> UpdateNotice {
+    UpdateNotice { key: key.clone(), tone, title: title.clone(), description: description.clone(), dismissible }
+}
+
+/// What to tell the user about updates, unless they dismissed it. `now` is in milliseconds.
+pub fn update_notice(versions: Vec<ProviderVersion>, dismissed: Vec<str>, now: u64) -> Option<UpdateNotice> {
+    let all = one_per_provider(versions)
+    let active = all.filter { v => v.updating() }
+    if !active.is_empty() {
+        let one = active.len() == 1
+        return .Some(notice(
+            notice_key("loading", active), .Loading,
+            if one { "Updating ${short_name(active[0].kind)}" } else { "Updating ${active.len()} providers" },
+            "${name_list(active)} ${if one { "update in progress." } else { "updates are in progress." }}", false,
+        ))
+    }
+    let best: Option<(u64, UpdateNotice)> = .None
+    for status in [UpdateStatus.Failed, .Unchanged, .Succeeded] {
+        let list = all.filter { v => v.status == status && (status != .Succeeded || now < v.finished_at + UPDATED_NOTICE_MS) }
+        if list.is_empty() { continue }
+        let first = list[0].clone()
+        let (one, name) = (list.len() == 1, short_name(first.kind))
+        let shown = match status {
+            .Failed => notice(
+                notice_key("failed", list), .Error,
+                if !one { "${list.len()} provider updates failed" } else if first.latest.is_empty() { "$name update failed" } else { "$name v${first.latest} update failed" },
+                if one && !first.message.is_empty() { first.message } else { "${name_list(list)} failed to update. Check provider settings for details." },
+                true,
+            )
+            .Unchanged => notice(
+                notice_key("unchanged", list), .Warning,
+                if one { "$name still needs an update" } else { "${list.len()} providers still need updates" },
+                "${name_list(list)} ${if one { "still appears" } else { "still appear" }} outdated. Review provider settings for details.",
+                true,
+            )
+            _ => notice(
+                notice_key("succeeded", list), .Success,
+                if !one { "${list.len()} providers updated" } else if first.version.is_empty() { "$name updated" } else { "$name updated: v${first.version}" },
+                if one { "New sessions will use the updated provider." } else { "New sessions will use the updated providers." },
+                false,
+            )
+        }
+        if dismissed.contains(shown.key) { continue }
+        let at = list.fold(0u64) { latest, v => std.num.max(latest, v.finished_at) }
+        let newer = if best is .Some(b) { at > b.0 } else { true }
+        if newer { best = .Some((at, shown)) }
+    }
+    if best is .Some(b) { return .Some(b.1.clone()) }
+    let waiting = all.filter { v => v.enabled && v.behind() }
+    if waiting.is_empty() { return .None }
+    let parts = waiting.map { v => "${v.kind.id()}:${v.latest}" }
+    std.slice.sort(mut parts)
+    let key = std.text.join(parts, "|")
+    if dismissed.contains(key) { return .None }
+    let first = waiting[0].clone()
+    if waiting.len() > 1 {
+        return .Some(notice(key, .Warning, "Updates available: ${waiting.len()} providers", "${name_list(waiting)} can be updated from provider settings.", true))
+    }
+    .Some(notice(key, .Warning, "Update available: ${short_name(first.kind)} v${first.latest}", "Review provider settings to install the update.", true))
+}

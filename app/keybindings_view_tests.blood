@@ -1,0 +1,65 @@
+namespace app
+
+fn bindings_app(dir: str) -> AppState needs { std.sys.Clock } {
+    let app = demo()
+    app.views.keybindings.source.path = .Some(std.path.join(dir, "keybindings.json"))
+    app
+}
+
+test "a missing keybindings file is written with the defaults" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let app = demo()
+        app.attach_keybindings("/data")
+        let file = input.decode_keybindings(std.sys.Fs.read_text("/data/keybindings.json")?)
+        assert file.rules == input.default_keybindings()
+        assert app.keybindings == input.default_resolved_keybindings()
+    }
+}
+
+test "a user binding is used and missing defaults are added" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/keybindings.json", std.bytes.of_str("[{\"key\":\"ctrl+y\",\"command\":\"diff.toggle\"}]"))?
+        let app = demo()
+        app.attach_keybindings("/data")
+        handle_key(mut app, Key { code: .Char('y'), ctrl: true })
+        assert app.focus == .Diff
+        assert std.sys.Fs.read_text("/data/keybindings.json")?.contains("thread.next")
+    }
+}
+
+test "a broken keybindings file is kept, reported and shown" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.write("/data/keybindings.json", std.bytes.of_str("{oops"))?
+        let app = demo()
+        app.attach_keybindings("/data")
+        assert std.sys.Fs.read_text("/data/keybindings.json")? == "{oops"
+        assert app.keybindings == input.default_resolved_keybindings()
+        app.run_command("view.keybindings")
+        assert render_text(mut app, COLS, ROWS).contains("expected JSON array")
+    }
+}
+
+test "the keybindings view shows t1code's guide and scrolls to its end" {
+    provide { std.sys.Clock.Fixed } {
+        let app = bindings_app("/data")
+        app.run_command("view.keybindings")
+        let text = render_text(mut app, COLS, ROWS)
+        assert text.contains("Reference for the keyboard and mouse controls")
+        assert text.contains("Opens in your preferred editor.")
+        assert text.contains("Open file")
+        press(mut app, .End)
+        assert render_text(mut app, COLS, ROWS).contains("Close the image preview overlay")
+        press(mut app, .Home)
+        assert app.views.keybindings.scroll == 0
+    }
+}
+
+test "Ctrl+P opens the add-project prompt" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        handle_key(mut app, Key { code: .Char('p'), ctrl: true })
+        assert app.overlay == .ProjectEntry
+    }
+}

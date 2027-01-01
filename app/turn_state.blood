@@ -1,0 +1,372 @@
+// What the app knows about turns: which run, which prompts wait for one to end, and how the events of
+// each turn reach its own thread. Running them is the work of turns.blood.
+namespace app
+
+/// Everything a prompt was sent with, so that later changes of the draft do not reach it.
+struct TurnDraft {
+    thread_id: str,
+    text: str,
+    images: Vec<Attachment>,
+    kind: provider.ProviderKind,
+    instance: str,
+    model: str,
+    runtime_mode: provider.RuntimeMode,
+    interaction_mode: provider.InteractionMode,
+    effort: Option<str>,
+}
+
+/// The draft of a thread that is not on screen.
+struct ThreadDraft { thread_id: str, text: str, images: Vec<Attachment> }
+
+/// What belongs to threads other than the selected one, or to turns to come.
+pub struct ThreadWork {
+    /// Prompts sent while their thread's turn was running, oldest first.
+    queued: Vec<TurnDraft> = [],
+    /// Requests of turns whose thread is not on screen, oldest first.
+    approvals: Vec<Approval> = [],
+    drafts: Vec<ThreadDraft> = [],
+    /// The thread the composer's draft belongs to.
+    shown: Option<str> = .None,
+    /// The effort chosen in the composer, and what was chosen in each thread (effort_menu.blood).
+    effort: Option<str> = .None,
+    efforts: Vec<ThreadEffort> = [],
+    /// Turns the event loop must stop.
+    stops: Vec<str> = [],
+    /// Answers to questions, for the event loop to hand to their turns.
+    question_answers: Vec<QuestionAnswer> = [],
+    /// Questions of running turns that wait for the user, oldest first.
+    questions: Vec<PendingQuestions> = [],
+}
+
+fn AppState.turn_index(app: AppState, turn_id: str) -> Option<u64> {
+    app.active_turns.find_index { t => t.turn_id == turn_id }
+}
+
+/// Whether a local turn runs in the thread.
+fn AppState.thread_has_turn(app: AppState, thread_id: str) -> bool {
+    app.active_turns.find_index({ t => t.thread_id == thread_id }).is_some()
+}
+
+/// Whether the composer's button stops the turn instead of sending, as in t1code: only with
+/// nothing to send.
+fn AppState.sends_stop(app: AppState) -> bool {
+    app.is_streaming() && app.question_index().is_none() && app.composer.trim().is_empty() && app.images.list.is_empty()
+}
+
+fn AppState.is_selected(app: AppState, thread_id: str) -> bool {
+    if app.selected_thread is .Some(id) { id == thread_id } else { false }
+}
+
+/// The current draft as a turn of `thread_id`.
+fn AppState.draft_turn(app: AppState, thread_id: str, text: str) -> TurnDraft {
+    TurnDraft {
+        thread_id: thread_id.clone(),
+        text: text.clone(),
+        images: app.images.list.clone(),
+        kind: app.draft_provider,
+        instance: app.draft_instance.clone(),
+        model: app.draft_model.clone(),
+        runtime_mode: app.draft_runtime,
+        interaction_mode: app.draft_interaction,
+        effort: app.chosen_effort(),
+    }
+}
+
+/// Record the turn and leave it for the event loop to start. False if it could not be recorded.
+fn AppState.begin_turn(mut app: AppState, draft: TurnDraft) -> bool needs { std.sys.Clock } {
+    let thread_id = draft.thread_id.clone()
+    let home = app.registry.config_folder(draft.instance)
+    // Give the thread a title from its first prompt if it's still the default.
+    let untitled = match app.engine.model().thread(thread_id) {
+        .Some(thread) => thread.title == present.DEFAULT_THREAD_TITLE && thread.messages.is_empty()
+        .None => false
+    }
+    if untitled {
+        let title = if draft.text.is_empty() && !draft.images.is_empty() { "Image: ${image_name(draft.images[0].path)}" } else { draft.text.clone() }
+        app.dispatch(.ThreadMetaUpdate {
+            thread_id: thread_id.clone(),
+            title: .Some(present.truncate_title(title, 50)),
+            model: .None,
+        })
+    }
+    let user_message_id = app.engine.mint_id("msg")
+    let events = app.dispatch(.ThreadTurnStart {
+        thread_id: thread_id.clone(),
+        message_id: user_message_id,
+        text: draft.text.clone(),
+        provider: draft.kind,
+        instance: draft.instance.clone(),
+        home: home.clone(),
+        model: draft.model.clone(),
+        runtime_mode: draft.runtime_mode,
+        interaction_mode: draft.interaction_mode,
+        images: draft.images.map { image => image.path.clone() },
+    })
+    let started: Option<str> = .None
+    for event in events {
+        if event.payload is .ThreadTurnStartRequested { turn_id, .. } { started = .Some(turn_id.clone()) }
+    }
+    // No event: dispatch failed and already set the status.
+    let .Some(turn_id) = started else { return false }
+
+    let assistant_message_id = app.engine.mint_id("msg")
+    app.pending_turn = .Some(PendingTurn {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        adapter: app.registry.adapter(draft.instance),
+        request: backend.TurnRequest {
+            prompt: draft.text.clone(),
+            cwd: app.thread_cwd(thread_id),
+            model: draft.model.clone(),
+            runtime_mode: draft.runtime_mode,
+            interaction_mode: draft.interaction_mode,
+            resume: app.resume_id(thread_id, draft.instance),
+            setup: .Some(setup_with_effort(app.registry.setup(draft.instance, draft.model), draft.effort)),
+            images: draft.images.map { image =>
+                backend.TurnImage { path: image.path.clone(), media_type: image.media_type.clone(), data: image.data.clone() }
+            },
+        },
+    })
+    app.active_turns.push(ActiveTurn {
+        thread_id: thread_id.clone(),
+        turn_id,
+        assistant_message_id,
+        assistant_started: false,
+        provider: draft.kind,
+        instance: draft.instance.clone(),
+        home,
+        runtime_mode: draft.runtime_mode,
+    })
+    app.note_plan_sent(thread_id, draft.text)
+    if app.is_selected(thread_id) {
+        app.timeline_scroll = SCROLL_BOTTOM
+        let suffix = if app.registry.is_real(draft.instance) { "" } else { " (offline demo)" }
+        app.set_quiet_status("${app.instance_name(draft.instance)} is working…$suffix")
+    }
+    true
+}
+
+/// Apply one event of the turn `turn_id`. A turn that was stopped or has ended is no longer known,
+/// so whatever its process still says is dropped.
+fn AppState.apply_turn_event(mut app: AppState, turn_id: str, event: backend.ProviderEvent) needs { std.sys.Clock } {
+    let .Some(index) = app.turn_index(turn_id) else {
+        // Nobody can judge a request of a turn that is gone.
+        if event is .ApprovalRequested { id, .. } {
+            app.approval_answer = .Some(ApprovalAnswer { id: id.clone(), decision: .Cancel, turn_id: turn_id.clone() })
+        }
+        // No answers refuse the questions.
+        if event is .QuestionsAsked { id, .. } {
+            app.work.question_answers.push(QuestionAnswer { turn_id: turn_id.clone(), id: id.clone(), answers: [] })
+        }
+        return
+    }
+    let thread_id = app.active_turns[index].thread_id.clone()
+    match event {
+        // Not events of a turn.
+        .LoginDetected { .. } | .CliDetected { .. } | .ModelsDetected { .. } | .OfTurn { .. } => ()
+        .Tool(item) => {
+            let activity_id = app.engine.mint_id("act")
+            app.dispatch(.ThreadActivityAppend {
+                thread_id: thread_id.clone(),
+                activity_id,
+                tone: "tool",
+                summary: item.title.clone(),
+                turn_id: .Some(turn_id.clone()),
+                work: .Some(item.clone()),
+            })
+            if app.is_selected(thread_id) { app.timeline_scroll = SCROLL_BOTTOM }
+        }
+        .QuestionsAsked { id, questions } => app.ask_questions(thread_id, turn_id, id, questions)
+        .PlanProposed(markdown) => {
+            let plan_id = app.engine.mint_id("plan")
+            app.dispatch(.ThreadPlanPropose { thread_id: thread_id.clone(), plan_id, turn_id: turn_id.clone(), markdown: markdown.clone() })
+            if app.is_selected(thread_id) { app.timeline_scroll = SCROLL_BOTTOM }
+        }
+        .PlanUpdated { explanation, steps } => {
+            app.dispatch(.ThreadTasksUpdate { thread_id, turn_id: turn_id.clone(), explanation: explanation.clone(), steps: steps.clone() })
+            ()
+        }
+        .ApprovalRequested { id, summary, kind } => {
+            let approval = new_approval(id, summary, thread_id, turn_id)
+            approval.kind = kind.clone()
+            app.work.approvals.push(approval)
+            app.sync_thread()
+        }
+        .SessionReady { session_id } => {
+            let session = {
+                let active = app.active_turns[index]
+                orchestration.Session {
+                    status: .Running,
+                    provider: active.provider,
+                    runtime_mode: active.runtime_mode,
+                    active_turn_id: .Some(turn_id.clone()),
+                    last_error: .None,
+                    updated_at: 0,
+                    resume_id: session_id.clone(),
+                    instance: provider.instance_for_log(active.instance, active.provider),
+                    home: .Some(active.home.clone()),
+                }
+            }
+            app.dispatch(.ThreadSessionSet { thread_id, session })
+            ()
+        }
+        .Activity { tone, summary } => {
+            let activity_id = app.engine.mint_id("act")
+            app.dispatch(.ThreadActivityAppend {
+                thread_id: thread_id.clone(),
+                activity_id,
+                tone: tone.clone(),
+                summary: summary.clone(),
+                turn_id: .Some(turn_id.clone()),
+            })
+            if app.is_selected(thread_id) { app.timeline_scroll = SCROLL_BOTTOM }
+        }
+        .AssistantDelta(delta) => {
+            let message_id = app.active_turns[index].assistant_message_id.clone()
+            app.dispatch(.ThreadMessageAssistantDelta {
+                thread_id: thread_id.clone(), message_id, turn_id: turn_id.clone(), delta: delta.clone(),
+            })
+            app.active_turns[index].assistant_started = true
+            if app.is_selected(thread_id) { app.timeline_scroll = SCROLL_BOTTOM }
+        }
+        .Completed => {
+            let started = app.active_turns[index].assistant_started
+            let message_id = app.active_turns[index].assistant_message_id.clone()
+            app.forget_turn(turn_id)
+            if started {
+                app.dispatch(.ThreadMessageAssistantComplete { thread_id: thread_id.clone(), message_id, turn_id: turn_id.clone() })
+            }
+            app.dispatch(.ThreadTurnComplete { thread_id: thread_id.clone(), turn_id: turn_id.clone() })
+            if app.is_selected(thread_id) { app.status = .None }
+            app.start_queued(thread_id)
+        }
+        .Failed(message) => {
+            app.forget_turn(turn_id)
+            app.dispatch(.ThreadTurnError { thread_id: thread_id.clone(), turn_id: turn_id.clone(), message: message.clone() })
+            app.return_queued(thread_id)
+            if app.is_selected(thread_id) { app.status = .Some("⚠ $message") }
+        }
+    }
+}
+
+/// Drop a turn that ended, with its open requests.
+fn AppState.forget_turn(mut app: AppState, turn_id: str) {
+    app.active_turns.retain { t => t.turn_id != turn_id }
+    app.work.approvals.retain { a => a.turn_id != turn_id }
+    let shown = if app.approval is .Some(approval) { approval.turn_id == turn_id } else { false }
+    if shown { app.approval = .None }
+    app.drop_questions(turn_id)
+}
+
+/// Start the thread's oldest waiting prompt. One turn is started per event, which is enough: a
+/// thread has at most one turn, and only the end of a turn gets here.
+fn AppState.start_queued(mut app: AppState, thread_id: str) needs { std.sys.Clock } {
+    let .Some(index) = app.work.queued.find_index { d => d.thread_id == thread_id } else { return }
+    let draft = app.work.queued[index].clone()
+    let kept: Vec<TurnDraft> = []
+    for i in 0..app.work.queued.len() { if i != index { kept.push(app.work.queued[i].clone()) } }
+    app.work.queued = kept
+    let _ = app.begin_turn(draft)
+}
+
+/// Put waiting prompts back into the thread's draft: after a stop or a failure the user decides.
+fn AppState.return_queued(mut app: AppState, thread_id: str) {
+    let text = ""
+    let images: Vec<Attachment> = []
+    for draft in app.work.queued {
+        if draft.thread_id != thread_id { continue }
+        if !text.is_empty() { text.push("\n\n") }
+        text.push(draft.text)
+        for image in draft.images { images.push(image.clone()) }
+    }
+    app.work.queued.retain { d => d.thread_id != thread_id }
+    if text.is_empty() && images.is_empty() { return }
+    app.sync_thread()
+    if app.is_selected(thread_id) {
+        if !app.composer.is_empty() { text.push("\n\n${app.composer}") }
+        app.composer = text
+        for image in app.images.list { images.push(image.clone()) }
+        app.images.list = images
+        return
+    }
+    let old = app.take_draft(thread_id)
+    if !old.text.is_empty() { text.push("\n\n${old.text}") }
+    for image in old.images { images.push(image.clone()) }
+    app.work.drafts.push(ThreadDraft { thread_id: thread_id.clone(), text, images })
+}
+
+/// Stop the selected thread's local turn. False if there is none.
+fn AppState.stop_turn(mut app: AppState) -> bool needs { std.sys.Clock } {
+    let .Some(thread_id) = app.selected_thread.clone() else { return false }
+    if !app.stop_thread_turn(thread_id) { return false }
+    app.status = .Some("Stopping")
+    true
+}
+
+/// Stop the thread's turn. The thread is free at once; a next turn waits for the process to be gone.
+fn AppState.stop_thread_turn(mut app: AppState, thread_id: str) -> bool needs { std.sys.Clock } {
+    let .Some(index) = app.active_turns.find_index { t => t.thread_id == thread_id } else { return false }
+    let turn_id = app.active_turns[index].turn_id.clone()
+    // It may not have been handed over yet.
+    let unsent = if app.pending_turn is .Some(turn) { turn.turn_id == turn_id } else { false }
+    if unsent { app.pending_turn = .None } else { app.work.stops.push(turn_id.clone()) }
+    app.forget_turn(turn_id)
+    app.dispatch(.ThreadTurnInterrupt { thread_id: thread_id.clone() })
+    app.return_queued(thread_id)
+    true
+}
+
+fn AppState.take_draft(mut app: AppState, thread_id: str) -> ThreadDraft {
+    let found = ThreadDraft { thread_id: thread_id.clone(), text: "", images: [] }
+    if app.work.drafts.find_index({ d => d.thread_id == thread_id }) is .Some(i) { found = app.work.drafts[i].clone() }
+    app.work.drafts.retain { d => d.thread_id != thread_id }
+    found
+}
+
+/// After another thread was selected: swap the composer's draft and the open request for that
+/// thread's. Many places select a thread, so this compares instead of being told.
+fn AppState.sync_thread(mut app: AppState) {
+    if app.remote.is_on() { return }
+    let selected = app.selected_thread.clone()
+    if app.work.shown != selected {
+        // Without a thread the draft belongs to the thread that comes next.
+        if app.work.shown.clone() is .Some(old) {
+            if !app.composer.is_empty() || !app.images.list.is_empty() {
+                // One may be there already, if the composer held text when that thread was selected.
+                let draft = app.take_draft(old)
+                if !draft.text.is_empty() && !app.composer.is_empty() { draft.text.push("\n\n") }
+                draft.text.push(app.composer)
+                for image in app.images.list { draft.images.push(image.clone()) }
+                app.work.drafts.push(draft)
+            }
+            app.composer = ""
+            app.images.list = []
+        }
+        if selected.clone() is .Some(id) && app.composer.is_empty() && app.images.list.is_empty() {
+            let draft = app.take_draft(id)
+            app.composer = draft.text
+            app.images.list = draft.images
+        }
+        app.caret = ComposerCaret {}
+        app.slash_menu_index = 0
+        // A thread without a choice of its own keeps the last one, as a new thread does.
+        if selected.clone() is .Some(id) && app.work.efforts.find_index({ e => e.thread_id == id }) is .Some(i) {
+            app.work.effort = .Some(app.work.efforts[i].effort.clone())
+        }
+        app.work.shown = selected
+    }
+    app.open_questions()
+    // Requests of a server have no turn id and stay where they are.
+    let foreign = if app.approval is .Some(a) { !a.turn_id.is_empty() && !app.is_selected(a.thread_id) } else { false }
+    if foreign && std.mem.take(mut app.approval) is .Some(approval) {
+        // It is to be read again when it comes back.
+        approval.rows = []
+        approval.seen = false
+        approval.addressed = false
+        app.work.approvals.insert(0, approval) catch { _ => () }
+    }
+    if app.approval.is_none() {
+        let next = app.work.approvals.find_index { a => app.is_selected(a.thread_id) }
+        if next is .Some(i) { app.approval = try { .Some(app.work.approvals.remove(i)?) } catch { _ => .None } }
+    }
+}

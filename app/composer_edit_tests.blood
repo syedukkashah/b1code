@@ -1,0 +1,113 @@
+namespace app
+
+fn press_mod(mut app: AppState, key: Key) needs { std.sys.Clock } { handle_key(mut app, key) }
+
+fn typing(text: str) -> AppState needs { std.sys.Clock } {
+    let app = demo()
+    app.focus = .Composer
+    handle_paste(mut app, text)
+    app
+}
+
+/// The draft with `|` at the caret.
+fn marked(app: AppState) -> str {
+    let at = app.caret_at()
+    "${app.composer[0..at]}|${app.composer[at..app.composer.len()]}"
+}
+
+test "the caret moves and text goes in where it is" {
+    provide { std.sys.Clock.Fixed } {
+        let app = typing("one two")
+        press_mod(mut app, Key { code: .Left, ctrl: true })
+        type_text(mut app, "and ")
+        assert marked(app) == "one and |two"
+        press(mut app, .Backspace)
+        press(mut app, .Delete)
+        assert marked(app) == "one and|wo"
+        press(mut app, .Home)
+        press(mut app, .Right)
+        handle_paste(mut app, "X\nY")
+        assert marked(app) == "oX\nY|ne andwo"
+        press(mut app, .End)
+        assert marked(app) == "oX\nYne andwo|"
+    }
+}
+
+test "characters of several bytes move and go as one" {
+    provide { std.sys.Clock.Fixed } {
+        let app = typing("aé漢")
+        press(mut app, .Left)
+        assert marked(app) == "aé|漢"
+        press(mut app, .Backspace)
+        assert marked(app) == "a|漢"
+        press(mut app, .Delete)
+        press(mut app, .Delete)
+        assert marked(app) == "a|"
+    }
+}
+
+test "words and lines are deleted with the textarea's keys" {
+    provide { std.sys.Clock.Fixed } {
+        let app = typing("first line\nsecond one here")
+        press_ctrl(mut app, 'w')
+        assert marked(app) == "first line\nsecond one |"
+        press_ctrl(mut app, 'a')
+        press_mod(mut app, Key { code: .Char('d'), alt: true })
+        assert marked(app) == "first line\n|one "
+        press_ctrl(mut app, 'e')
+        press_ctrl(mut app, 'u')
+        assert marked(app) == "first line\n|"
+        press_ctrl(mut app, '-')
+        assert marked(app) == "first line\none |"
+        press_ctrl(mut app, '-')
+        press_ctrl(mut app, '.')
+        assert marked(app) == "first line\none |"
+    }
+}
+
+test "up and down move between lines and wrapped rows" {
+    provide { std.sys.Clock.Fixed } {
+        let app = typing("abcd\nxy\nlong line")
+        press(mut app, .Up)
+        assert marked(app) == "abcd\nxy|\nlong line"
+        press(mut app, .Up)
+        assert marked(app) == "ab|cd\nxy\nlong line"
+        press(mut app, .Up)
+        assert app.focus == .Composer && marked(app) == "ab|cd\nxy\nlong line"
+        app.caret.width = 5
+        press(mut app, .End)
+        press(mut app, .Up)
+        assert marked(app) == "abcd\nxy\nlong| line"
+    }
+}
+
+test "long drafts wrap after spaces and keep every byte" {
+    let text = "alpha beta gammagamma\n\nz"
+    let parts: Vec<str> = []
+    for r in draft_rows(text, 8) { parts.push(text[r.start..r.end].clone()) }
+    assert parts == ["alpha ", "beta ", "gammagam", "ma", "", "z"]
+}
+
+test "the caret is drawn inside the draft" {
+    provide { std.sys.Clock.Fixed } {
+        let app = typing("hello")
+        press(mut app, .Left)
+        let lines = draft_lines(mut app, 20, 2)
+        assert lines.len() == 1
+        assert lines[0].spans[0].text == "hell" && lines[0].spans[1].text == "o"
+        assert lines[0].spans[1].bg == app.palette.cursor
+    }
+}
+
+test "a file is put in at the caret" {
+    provide { std.sys.Clock.Fixed } {
+        let app = typing("see @src now")
+        press_mod(mut app, Key { code: .Left, ctrl: true })
+        press(mut app, .Left)
+        app.sync_file_menu()
+        assert app.file_menu.open && app.file_menu.query == "src"
+        app.apply_found_files(app.file_menu.id, ["src/main.rs"])
+        press(mut app, .Enter)
+        assert app.composer.starts_with("see @src/main.rs") && app.composer.ends_with(" now")
+    }
+}

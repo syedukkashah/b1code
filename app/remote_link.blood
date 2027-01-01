@@ -24,6 +24,8 @@ enum RemoteJob {
     Send { batch: u64, commands: Vec<str> },
     /// A request for a diff.
     Ask { session: u64, id: u64, body: str },
+    /// Any other request; all are answered, in any order (remote_calls.blood).
+    Call { session: u64, tag: CallTag, body: str },
     Disconnect,
 }
 
@@ -41,6 +43,11 @@ enum RemoteNews {
     Message { thread_id: str, message: orchestration.Message },
     /// The provider instances the server has.
     Instances(Vec<RemoteInstance>),
+    Environment(RemoteEnvironment),
+    /// The whole answer to a `Call`, or why there is none.
+    Answer { tag: CallTag, answer: Result<str, str> },
+    /// Something happened in a terminal of the server.
+    Shell(ShellEvent),
     BatchFailed { batch: u64, reason: str },
     /// The answer to an `Ask`.
     Diff { id: u64, outcome: DiffOutcome },
@@ -66,6 +73,9 @@ struct Traffic {
     /// Diffs to ask for, and the one being answered with the time it was asked for.
     questions: Vec<LinkQuestion> = [],
     question: Option<(str, u64, u64)> = .None,
+    /// Calls to make, and those being answered with the time each was made.
+    calls: Vec<(CallTag, str)> = [],
+    called: Vec<(str, CallTag, u64)> = [],
     /// Something happened that the last snapshot does not have.
     stale: bool = true,
     last_snapshot: u64 = 0,
@@ -131,7 +141,7 @@ fn keep_connected(session: u64, url: str, jobs: std.sync.Channel<RemoteJob>, rep
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls,
 } {
     let config = http.WsDialConfig {
-        // The user was asked before a token goes out in cleartext (connections_panel.blood).
+        // The user was asked before a token goes out in cleartext (connections_view.blood).
         allow_insecure: true,
         allow_private_ips: true,
         client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES },
@@ -166,6 +176,7 @@ fn keep_connected(session: u64, url: str, jobs: std.sync.Channel<RemoteJob>, rep
             match jobs.recv_timeout(until - now) {
                 .Ok(.Send { batch, .. }) => tell(reports, session, .BatchFailed { batch, reason: "not connected" })
                 .Ok(.Ask { id, .. }) => tell_unanswered(reports, session, id, "Not connected to the server.")
+                .Ok(.Call { tag, .. }) => tell(reports, session, .Answer { tag, answer: .Err("not connected") })
                 .Ok(job) => return .Job(job)
                 .Err(.Timeout) => break
                 .Err(_) => return .Quit
@@ -189,6 +200,8 @@ fn talk(
     }
     if traffic.question is .Some(asked) { tell_unanswered(reports, session, asked.1, "The connection ended before the diff arrived.") }
     for waiting in traffic.questions { tell_unanswered(reports, session, waiting.id, "The connection ended before the diff arrived.") }
+    for c in traffic.calls { tell(reports, session, .Answer { tag: c.0, answer: .Err("the connection ended") }) }
+    for c in traffic.called { tell(reports, session, .Answer { tag: c.1, answer: .Err("the connection ended") }) }
     // Reported with the first snapshot after reconnecting.
     for id in traffic.included { carried_out.push(id) }
     for id in traffic.carried_out { carried_out.push(id) }
@@ -210,6 +223,7 @@ fn exchange(
                 .Ok(.Send { batch, commands }) => traffic.batches.push(LinkBatch { id: batch, commands: commands.clone() })
                 // Only the newest answer would be shown.
                 .Ok(.Ask { id, body, .. }) => traffic.questions = [LinkQuestion { id, body: body.clone() }]
+                .Ok(.Call { tag, body, .. }) => traffic.calls.push((tag, body.clone()))
                 .Ok(job) => return .Job(job)
                 .Err(.Empty) => break
                 .Err(_) => return .Quit
@@ -218,6 +232,7 @@ fn exchange(
         let now = std.sys.Clock.now()
         if sub_sat(now, heard) > SILENCE_NS || traffic.overdue(now) { return .Lost { reason: "the server stopped answering" } }
         traffic.give_up_question(now, session, reports)
+        traffic.give_up_calls(now, session, reports)
         try {
             while traffic.next_request(now) is .Some(text) { conn.send_text(text, now + SEND_NS)? }
             if sub_sat(now, pinged) > PING_NS {
@@ -258,6 +273,14 @@ fn Traffic.give_up_question(mut t: Traffic, now: u64, session: u64, reports: std
     tell_unanswered(reports, session, id, "The server did not send the diff in time.")
 }
 
+/// Like a diff, a late answer does not end the connection.
+fn Traffic.give_up_calls(mut t: Traffic, now: u64, session: u64, reports: std.sync.Channel<RemoteReport>) {
+    for c in t.called {
+        if sub_sat(now, c.2) > ANSWER_NS { tell(reports, session, .Answer { tag: c.1, answer: .Err("the server did not answer in time") }) }
+    }
+    t.called.retain { c => sub_sat(now, c.2) <= ANSWER_NS }
+}
+
 fn tell_unanswered(reports: std.sync.Channel<RemoteReport>, session: u64, id: u64, reason: str) {
     tell(reports, session, .Diff { id, outcome: .Message(reason.clone()) })
 }
@@ -283,6 +306,13 @@ fn Traffic.next_request(mut t: Traffic, now: u64) -> Option<str> {
         t.last_id = t.last_id + 1
         t.question = .Some(("${t.last_id}", next.id, now))
         return .Some(wire_request(t.last_id, next.body))
+    }
+    if !t.calls.is_empty() {
+        let (tag, body) = t.calls[0].clone()
+        t.calls = t.calls.slice(1, t.calls.len())
+        t.last_id = t.last_id + 1
+        t.called.push(("${t.last_id}", tag, now))
+        return .Some(wire_request(t.last_id, body))
     }
     if t.stale && t.snapshot.is_none() && (t.last_snapshot == 0 || sub_sat(now, t.last_snapshot) >= SNAPSHOT_GAP_NS) {
         t.last_id = t.last_id + 1
@@ -323,7 +353,13 @@ fn Traffic.receive(mut t: Traffic, text: str, now: u64, session: u64, reports: s
                 if late.sequence > sequence { tell(reports, session, .Message { thread_id: late.thread_id.clone(), message: late.message.clone() }) }
             }
             t.early = []
+        } else if t.called.find_index({ c => c.0 == id }) is .Some(i) {
+            let tag = t.called[i].1
+            t.called.retain { c => c.0 != id }
+            let answer: Result<str, str> = if error is .Some(reason) { .Err(reason.clone()) } else { .Ok(text.clone()) }
+            tell(reports, session, .Answer { tag, answer })
         } else if t.config == Option.Some(id.clone()) {
+            if read_environment(text) is .Some(environment) { tell(reports, session, .Environment(environment)) }
             // A server that does not know the request answers with an error and has only the default ones.
             if read_instances(text, "result") is .Some(instances) { tell(reports, session, .Instances(instances)) }
         }
@@ -331,6 +367,10 @@ fn Traffic.receive(mut t: Traffic, text: str, now: u64, session: u64, reports: s
     }
     if envelope.channel == Option.Some(CONFIG_CHANNEL.clone()) && t.last_snapshot != 0 {
         if read_instances(text, "data") is .Some(instances) { tell(reports, session, .Instances(instances)) }
+        return .None
+    }
+    if envelope.channel == Option.Some(TERMINAL_EVENT_CHANNEL.clone()) {
+        if read_shell_event(text) is .Some(event) { tell(reports, session, .Shell(event)) }
         return .None
     }
     if envelope.channel != Option.Some(DOMAIN_EVENT_CHANNEL.clone()) { return .None }

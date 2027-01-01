@@ -57,9 +57,11 @@ cd C:\path\to\your\project
   `B1CODE_MOUSE=0` turns mouse capture off.
 - **Code blocks** are highlighted for Python, JavaScript, TypeScript, Rust, Go, JSON, shell, TOML, YAML
   and Blood.
-- **Provider settings** (`/settings`): turn a provider on or off, set its CLI path and config folder, add
-  model ids, and pick effort and similar options. Add several named setups per provider, each with its
-  own config folder and login.
+- **Providers** (sidebar, or `/settings`): turn a provider on or off, set its CLI path and config folder,
+  add model ids, and pick effort and similar options. Add several named setups per provider, each with
+  its own config folder and login.
+- **Keybindings and connections views**: edit shortcuts (saved in `keybindings.json`), open that file in
+  your editor, and manage server connections.
 - **Diff view** (`/diff` or Ctrl+D): what the thread or one turn changed, unified or split, with
   highlighted hunks.
 - **T3 Code server** (`/connect`): use a server's projects and threads, stream turns, answer approvals and
@@ -95,8 +97,9 @@ cd C:\path\to\your\project
   writes outside the project and network access still fail; b1code adds no sandbox for Claude. Tools of
   MCP servers follow the CLI's own settings. OpenCode cannot ask, so its turns fail in this mode.
 - **It does not yet match t1code.** Missing: source control and `git` actions, branch and worktree
-  selection, project scripts, answering an agent's questions, the plan sidebar, themes, editing
-  keybindings, Open in Editor and Open Folder. This list may not be complete.
+  selection, project scripts, answering an agent's questions, the plan sidebar, themes, Open in Editor
+  and Open Folder for threads. The Settings, Source Control, Scripts, Diagnostics and Archive views
+  are placeholders. This list may not be complete.
 - **Diffs need a `git` repository.** b1code snapshots the tree before and after each turn into
   `snapshots/` in the data folder, including untracked files that are not ignored. Your index, branches
   and stash are left alone. A running turn shows its changes when it ends. Snapshots are never deleted.

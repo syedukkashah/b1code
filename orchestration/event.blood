@@ -31,6 +31,8 @@ pub enum EventPayload {
         project_id: str,
         title: Option<str>,
         workspace_root: Option<str>,
+        /// Not `omit_empty`: an empty list deletes the last script.
+        scripts: Option<Vec<ProjectScript>> = .None,
     },
     ProjectDeleted { project_id: str },
     ProjectArchived { project_id: str },
@@ -54,6 +56,12 @@ pub enum EventPayload {
         thread_id: str,
         title: Option<str>,
         model: Option<str>,
+    },
+    ThreadWorkspaceSet {
+        thread_id: str,
+        branch: Option<str>,
+        worktree_path: Option<str>,
+        new_worktree: bool = false,
     },
     ThreadRuntimeModeSet {
         thread_id: str,
@@ -104,6 +112,23 @@ pub enum EventPayload {
         tone: str,
         summary: str,
         turn_id: Option<str>,
+        @std.Json(omit_empty) work: Option<provider.WorkItem> = .None,
+    },
+    ThreadPlanProposed {
+        thread_id: str,
+        plan_id: str,
+        turn_id: str,
+        markdown: str,
+    },
+    ThreadPlanImplemented {
+        thread_id: str,
+        plan_id: str,
+    },
+    ThreadTasksUpdated {
+        thread_id: str,
+        turn_id: str,
+        explanation: str,
+        steps: Vec<provider.PlanStep>,
     },
     ThreadTurnCompleted {
         thread_id: str,
@@ -129,6 +154,7 @@ pub fn EventPayload.aggregate(p: EventPayload) -> (AggregateKind, str) {
         | .ThreadArchived { thread_id }
         | .ThreadUnarchived { thread_id }
         | .ThreadMetaUpdated { thread_id, .. }
+        | .ThreadWorkspaceSet { thread_id, .. }
         | .ThreadRuntimeModeSet { thread_id, .. }
         | .ThreadInteractionModeSet { thread_id, .. }
         | .ThreadMessageSent { thread_id, .. }
@@ -138,6 +164,9 @@ pub fn EventPayload.aggregate(p: EventPayload) -> (AggregateKind, str) {
         | .ThreadAssistantMessageDelta { thread_id, .. }
         | .ThreadAssistantMessageCompleted { thread_id, .. }
         | .ThreadActivityAppended { thread_id, .. }
+        | .ThreadPlanProposed { thread_id, .. }
+        | .ThreadPlanImplemented { thread_id, .. }
+        | .ThreadTasksUpdated { thread_id, .. }
         | .ThreadTurnCompleted { thread_id, .. }
         | .ThreadTurnErrored { thread_id, .. } => (.Thread, thread_id.clone())
     }

@@ -16,14 +16,9 @@ fn failures(a: ProviderAdapter, request: TurnRequest) -> Vec<str> {
 
 const CLAUDE_IMAGE: str = r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAEC"}}"#
 
-test "codex gets each image as a flag, before a separator" {
+test "codex gets each image as an input item" {
     let request = with_image(.FullAccess, "C:\\im g\\a.png")
-    let args = codex_command(request).args
-    assert std.text.join(args[args.len() - 3..args.len()].to_vec(), "|") == "--image=C:\\im g\\a.png|--|say \"hi\""
-    request.resume = .Some("th-1")
-    let resumed = codex_command(request).args
-    assert std.text.join(resumed[resumed.len() - 4..resumed.len()].to_vec(), "|") == "--image=C:\\im g\\a.png|--|th-1|say \"hi\""
-    assert codex_turn_start(request, "th-1").contains(r#""input":[{"type":"localImage","path":"C:\\im g\\a.png"},{"type":"text""#)
+    assert codex_turn_start(request, "th-1", .None).contains(r#""input":[{"type":"localImage","path":"C:\\im g\\a.png"},{"type":"text""#)
 }
 
 test "claude gets images over stdin in both runtime modes" {
@@ -49,6 +44,4 @@ test "an image alone sends no empty text" {
 
 test "a turn that would lose its images fails instead" {
     assert failures(.OpenCode { available: true }, with_image(.FullAccess, "a.png")) == ["OpenCode cannot take images here"]
-    assert failures(.Fallback { kind: .Cursor }, with_image(.FullAccess, "a.png")) == ["Cursor cannot take images here"]
-    assert failures(.Codex { available: true }, with_image(.FullAccess, "a,b.png")) == ["Codex cannot take an image whose path has a comma: a,b.png"]
 }

@@ -72,6 +72,8 @@ pub struct Activity {
     pub summary: str,
     pub turn_id: Option<str>,
     pub created_at: u64,
+    /// What a tool call was about.
+    pub work: Option<provider.WorkItem> = .None,
 }
 
 /// A conversation thread.
@@ -93,6 +95,14 @@ pub struct Thread {
     pub archived: bool,
     pub created_at: u64,
     pub updated_at: u64,
+    /// The branch the thread works on, or starts its worktree from. `.None` follows the project.
+    pub branch: Option<str> = .None,
+    /// The git worktree the thread works in. `.None` for the project's own folder.
+    pub worktree_path: Option<str> = .None,
+    /// Whether the first turn makes a worktree from `branch`.
+    pub new_worktree: bool = false,
+    pub plans: Vec<ProposedPlan> = [],
+    pub tasks: Option<TaskList> = .None,
 }
 
 /// Whether the thread currently has a running turn.
@@ -113,6 +123,7 @@ pub struct Project {
     pub id: str,
     pub title: str,
     pub workspace_root: str,
+    pub scripts: Vec<ProjectScript> = [],
     pub archived: bool = false,
     pub created_at: u64,
     pub updated_at: u64,

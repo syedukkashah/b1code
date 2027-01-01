@@ -1,0 +1,193 @@
+// Plans: the block in the timeline, the prompt to implement or refine, and the side panel with the
+// agent's task list. Ported from t1code's `PlanDetailsPanel` and `client-core/proposedPlan.ts`.
+namespace app
+
+const PLAN_GLYPH: str = "\u{f0a16}"
+const PLAN_READY: str = "\u{f1781} plan ready"
+const IMPLEMENT_PREFIX: str = "PLEASE IMPLEMENT THIS PLAN:\n"
+/// Below this width the panel takes the conversation's place instead of standing next to it.
+const PLAN_MIN_COLUMNS: u64 = 60
+
+pub struct PlanPanel { pub open: bool = false, scroll: u64 = 0 }
+
+fn plan_prompt(markdown: str) -> str { "$IMPLEMENT_PREFIX${markdown.trim()}" }
+
+/// The latest plan of the thread on screen, unless it was implemented.
+fn AppState.open_plan(app: AppState) -> Option<orchestration.ProposedPlan> {
+    if app.remote.is_on() { return .None }
+    let .Some(thread) = app.active_thread() else { return .None }
+    let .Some(at) = thread.latest_plan() else { return .None }
+    if thread.plans[at].implemented { .None } else { .Some(thread.plans[at].clone()) }
+}
+
+/// Whether the composer asks to implement or refine a plan.
+fn AppState.asks_about_plan(app: AppState) -> bool {
+    if app.draft_interaction != .Plan || app.question_index().is_some() { return false }
+    let .Some(thread) = app.active_thread() else { return false }
+    let settled = if thread.latest_turn is .Some(turn) { turn.completed_at.is_some() } else { false }
+    settled && !app.thread_has_turn(thread.id) && app.open_plan().is_some()
+}
+
+/// `/implement-plan`: the prompt for the latest plan, left in the composer to be sent.
+fn AppState.prepare_plan(mut app: AppState) -> bool needs { std.sys.Clock } {
+    let .Some(plan) = app.open_plan() else {
+        app.status = .Some("No plan ready")
+        return false
+    }
+    app.draft_interaction = .Default
+    if app.selected_thread.clone() is .Some(thread_id) {
+        app.dispatch(.ThreadInteractionModeSet { thread_id, interaction_mode: .Default })
+    }
+    app.composer = plan_prompt(plan.markdown)
+    app.caret = ComposerCaret {}
+    true
+}
+
+/// Note that the prompt `text`, now sent, carries out the thread's plan.
+fn AppState.note_plan_sent(mut app: AppState, thread_id: str, text: str) needs { std.sys.Clock } {
+    if !text.starts_with(IMPLEMENT_PREFIX) { return }
+    let plan_id: Option<str> = .None
+    if app.engine.model().thread(thread_id) is .Some(thread) {
+        if thread.latest_plan() is .Some(at) {
+            if !thread.plans[at].implemented && plan_prompt(thread.plans[at].markdown) == text.trim() { plan_id = .Some(thread.plans[at].id.clone()) }
+        }
+    }
+    let .Some(id) = plan_id else { return }
+    app.dispatch(.ThreadPlanImplement { thread_id: thread_id.clone(), plan_id: id })
+    ()
+}
+
+fn AppState.toggle_plan_panel(mut app: AppState) {
+    app.plan_panel.open = !app.plan_panel.open
+    app.plan_panel.scroll = 0
+    app.status = .Some(if app.plan_panel.open { "Plan panel shown" } else { "Plan panel hidden" })
+}
+
+/// The panel's width in a main area of `main_width` columns; 0 when it is closed.
+fn AppState.plan_panel_width(app: AppState, main_width: u64) -> u64 {
+    if !app.plan_panel.open { return 0 }
+    if main_width < PLAN_MIN_COLUMNS { return main_width }
+    std.num.max(30, std.num.min(42, main_width * 34 / 100))
+}
+
+/// The text of the first heading.
+fn plan_title(markdown: str) -> str {
+    for line in markdown.lines() {
+        let text = line.trim()
+        let marks: u64 = 0
+        while marks < text.len() && text.byte(marks) == 0x23 { marks += 1 }
+        if marks > 0 && marks < 7 && marks < text.len() && text.byte(marks) == 0x20 { return text[marks..text.len()].trim() }
+    }
+    "Full plan"
+}
+
+/// The plan without the heading that the panel shows as its title, nor a `Summary` heading after it.
+fn plan_body(markdown: str) -> str {
+    let rows: Vec<str> = markdown.trim_end().lines()
+    let from: u64 = 0
+    if !rows.is_empty() && rows[0].trim().starts_with("#") { from = 1 }
+    while from < rows.len() && rows[from].trim().is_empty() { from += 1 }
+    if from < rows.len() {
+        let text = rows[from].trim().lower()
+        if text.starts_with("#") && text.replace("#", "").trim() == "summary" {
+            from += 1
+            while from < rows.len() && rows[from].trim().is_empty() { from += 1 }
+        }
+    }
+    std.text.join(rows[from..rows.len()].to_vec(), "\n")
+}
+
+/// The panel's rows below its header.
+fn plan_rows(thread: Option<view orchestration.Thread>, width: u64, palette: present.Palette) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    let tasks: Option<orchestration.TaskList> = .None
+    let plan: Option<orchestration.ProposedPlan> = .None
+    if thread is .Some(t) {
+        tasks = t.active_tasks()
+        if t.latest_plan() is .Some(at) { plan = .Some(t.plans[at].clone()) }
+    }
+    if tasks is .Some(list) {
+        if !list.explanation.trim().is_empty() {
+            markdown_lines(list.explanation, palette.muted, width, palette, mut lines)
+            lines.push(blank_line())
+        }
+        lines.push(line_of(span("STEPS", palette.subtle)))
+        lines.push(blank_line())
+        for step in list.steps {
+            let (icon, color, bg, fg) = match step.status {
+                .Completed => ("✓", palette.success, palette.control_inset, palette.muted)
+                .InProgress => ("↻", palette.info, palette.surface_info, palette.text)
+                .Pending => ("·", palette.subtle, palette.main, palette.text)
+            }
+            let first = true
+            for row in wrap_cells(agent_row(step.text), sub_sat(width, 4)) {
+                let lead = Span { text: if first { " $icon " } else { "   " }, fg: color, bg }
+                lines.push(fit_line(Line { spans: [lead, Span { text: row.clone(), fg, bg }] }, width, bg))
+                first = false
+            }
+            lines.push(blank_line())
+        }
+    }
+    if plan is .Some(shown) {
+        for row in wrap_cells(plain(plan_title(shown.markdown)).upper(), width) { lines.push(line_of(span(row, palette.subtle))) }
+        lines.push(blank_line())
+        let body: Vec<Line> = [blank_line()]
+        markdown_lines(plan_body(shown.markdown), palette.text, sub_sat(width, 2), palette, mut body)
+        body.push(blank_line())
+        for row in body {
+            let spans: Vec<Span> = [span(" ", palette.text)]
+            for s in row.spans { spans.push(s.clone()) }
+            lines.push(fit_line(Line { spans }, width, palette.surface_alt))
+        }
+    }
+    if lines.is_empty() {
+        for (text, color) in [("No active plan yet.", palette.muted), ("Switch to Plan mode to draft tasks.", palette.subtle)] {
+            if lines.is_empty() { lines = [blank_line(), blank_line()] }
+            let shown = take_cells(text, width)
+            lines.push(line_of(span("${std.text.repeat(" ", (width - cells(shown)) / 2)}$shown", color)))
+        }
+    }
+    lines
+}
+
+/// The whole panel, exactly `width` by `height` cells.
+fn plan_panel_block(mut app: AppState, width: u64, height: u64, now: u64) -> Vec<Line> {
+    let palette = app.palette
+    let inner = sub_sat(width, 3)
+    let head: Vec<Span> = [Span { text: " PLAN ", fg: palette.info }]
+    if app.active_thread() is .Some(thread) {
+        if thread.active_tasks() is .Some(tasks) { head.push(span(relative_time(tasks.updated_at, now), palette.subtle)) }
+    }
+    let title = fit_line(Line { spans: head }, sub_sat(width, 4), palette.main)
+    title.spans.push(Span { text: " ✕ ", fg: palette.muted, bg: palette.main, hit: .PlanPanel })
+    let rows = plan_rows(app.active_thread(), inner, palette)
+    let visible = sub_sat(height, 2)
+    app.plan_panel.scroll = std.num.min(app.plan_panel.scroll, sub_sat(rows.len(), visible))
+
+    let block: Vec<Line> = []
+    for i in 0..height {
+        let spans: Vec<Span> = [Span { text: "│", fg: palette.divider, bg: palette.main }]
+        if i == 0 {
+            for s in title.spans { spans.push(s.clone()) }
+        } else if i == 1 {
+            spans.push(Span { text: std.text.repeat("─", sub_sat(width, 1)), fg: palette.divider, bg: palette.main })
+        } else {
+            spans.push(Span { text: " ", bg: palette.main })
+            let at = app.plan_panel.scroll + i - 2
+            if at < rows.len() { for s in rows[at].spans { spans.push(s.clone()) } }
+        }
+        block.push(fit_line(Line { spans }, width, palette.main))
+    }
+    block
+}
+
+/// A proposed plan in the timeline: as written, without rendering its markdown.
+fn plan_lines(plan: orchestration.ProposedPlan, width: u64, now: u64, palette: present.Palette, mut lines: Vec<Line>) {
+    let bg = palette.surface_plan
+    let rows: Vec<Line> = [blank_line(), line_of(span(" plan · ${relative_time(plan.created_at, now)}", palette.success)), blank_line()]
+    for raw in plain(plan.markdown).split("\n") {
+        for row in wrap_cells(raw, sub_sat(width, 2)) { rows.push(line_of(span(" $row", palette.text))) }
+    }
+    rows.push(blank_line())
+    for row in rows { lines.push(fit_line(row, width, bg)) }
+}

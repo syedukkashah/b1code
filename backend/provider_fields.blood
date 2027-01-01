@@ -1,0 +1,303 @@
+// The settings of a provider instance beyond its program, folder and custom models: the fields its CLI
+// takes, environment variables, the accent color, and how its models are listed. After t1code
+// `providerSettings.ts`, `ProviderInstanceEnvironment` and `ProviderModelPreferences`.
+//
+// t1code's Codex field "Shadow home path" is missing: b1code does not build such a folder.
+namespace backend
+
+/// An environment variable of one instance. A `sensitive` value is never shown.
+@derive(Eq, Show)
+pub struct EnvVariable { pub name: str, pub value: str, pub sensitive: bool }
+
+@derive(Eq, Show)
+pub struct ConfigExtras {
+    /// Six-digit hex such as `#7c3aed`, or empty.
+    pub accent_color: str = "",
+    pub launch_args: str = "",
+    pub api_endpoint: str = "",
+    pub server_url: str = "",
+    pub server_password: str = "",
+    pub environment: Vec<EnvVariable> = [],
+    /// Codex only: the model that writes commit messages and branch names; empty for the default.
+    pub text_model: str = "",
+    pub favorite_models: Vec<str> = [],
+    pub hidden_models: Vec<str> = [],
+    /// The models the user moved, in their order; all others follow.
+    pub model_order: Vec<str> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum FieldKey { Binary, Home, LaunchArgs, ApiEndpoint, ServerUrl, ServerPassword }
+
+/// A text setting of a provider, as its editor shows it.
+pub struct ConfigField { pub key: FieldKey, pub label: str, pub description: str, pub placeholder: str }
+
+fn field(key: FieldKey, label: str, description: str, placeholder: str) -> ConfigField {
+    ConfigField { key, label: label.clone(), description: description.clone(), placeholder: placeholder.clone() }
+}
+
+pub fn config_fields(kind: provider.ProviderKind) -> Vec<ConfigField> {
+    match kind {
+        .Codex => [
+            field(.Binary, "Binary path", "Path to the Codex binary used by this instance.", "codex"),
+            field(.Home, "CODEX_HOME path", "Custom Codex home and config directory.", "~/.codex"),
+        ]
+        .ClaudeAgent => [
+            field(.Binary, "Binary path", "Path to the Claude binary used by this instance.", "claude"),
+            field(.Home, "Claude config path", "Custom CLAUDE_CONFIG_DIR used when running this Claude instance.", "~/.claude"),
+            field(.LaunchArgs, "Launch arguments", "Additional CLI arguments passed on session start.", "e.g. --chrome"),
+        ]
+        .Cursor => [
+            field(.Binary, "Binary path", "Path to the Cursor agent binary.", "agent"),
+            field(.ApiEndpoint, "API endpoint", "Override the Cursor API endpoint for this instance.", "https://..."),
+        ]
+        .OpenCode => [
+            field(.Binary, "Binary path", "Path to the OpenCode binary.", "opencode"),
+            field(.ServerUrl, "Server URL", "Leave blank to let OpenCode run without a server.", "http://127.0.0.1:4096"),
+            field(.ServerPassword, "Server password", "Stored in plain text on disk.", "Optional"),
+        ]
+    }
+}
+
+pub fn CliConfig.field(c: CliConfig, key: FieldKey) -> str {
+    match key {
+        .Binary => c.binary_path.clone()
+        .Home => c.home_dir.clone()
+        .LaunchArgs => c.extra.launch_args.clone()
+        .ApiEndpoint => c.extra.api_endpoint.clone()
+        .ServerUrl => c.extra.server_url.clone()
+        .ServerPassword => c.extra.server_password.clone()
+    }
+}
+
+/// Set a field, or return why it cannot have this value. Empty means the default.
+pub fn CliConfig.set_field(mut c: CliConfig, key: FieldKey, value: str) -> Option<str> {
+    if has_control(value) { return .Some("Use one line of plain text") }
+    let given = !value.is_empty()
+    match key {
+        .Binary => {
+            if given && !is_binary_path(value) { return .Some("Use a full path, or a program name to find on PATH") }
+            c.binary_path = value.clone()
+        }
+        .Home => {
+            if given && !is_home_dir(value) { return .Some("Use a full path") }
+            c.home_dir = value.clone()
+        }
+        .LaunchArgs => {
+            if split_args(value).is_none() { return .Some("A quote is not closed") }
+            c.extra.launch_args = value.clone()
+        }
+        .ApiEndpoint => {
+            if given && !is_web_url(value) { return .Some("Use an http:// or https:// address") }
+            c.extra.api_endpoint = value.clone()
+        }
+        .ServerUrl => {
+            if given && !is_web_url(value) { return .Some("Use an http:// or https:// address") }
+            c.extra.server_url = value.clone()
+        }
+        .ServerPassword => { c.extra.server_password = value.clone() }
+    }
+    .None
+}
+
+fn is_web_url(text: str) -> bool {
+    let rest = if text.starts_with("https://") { text.len() - 8 } else if text.starts_with("http://") { text.len() - 7 } else { 0 }
+    rest > 0 && !text.contains(" ")
+}
+
+/// `#rrggbb`.
+pub fn is_accent_color(text: str) -> bool {
+    if text.len() != 7 || !text.starts_with("#") { return false }
+    for c: u32 in text[1..7].chars() {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+pub fn is_env_name(name: str) -> bool {
+    let first = true
+    for c: u32 in name.chars() {
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if !letter && (first || c < '0' || c > '9') { return false }
+        first = false
+    }
+    !first
+}
+
+/// Words as a shell splits them, with double or single quotes; `.None` for an open quote.
+fn split_args(text: str) -> Option<Vec<str>> {
+    let words: Vec<str> = []
+    let word = ""
+    let started = false
+    let quote: u32 = 0
+    for c: u32 in text.chars() {
+        if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_char(std.text.Char(c)) }
+        } else if c == '"' || c == '\'' {
+            quote = c
+            started = true
+        } else if c == ' ' || c == '\t' {
+            if started { words.push(std.mem.replace(mut word, "")) }
+            started = false
+        } else {
+            word.push_char(std.text.Char(c))
+            started = true
+        }
+    }
+    if quote != 0 { return .None }
+    if started { words.push(word) }
+    .Some(words)
+}
+
+/// The arguments these settings add in front of the others.
+fn CliConfig.extra_args(c: CliConfig, kind: provider.ProviderKind) -> Vec<str> {
+    match kind {
+        .ClaudeAgent => split_args(c.extra.launch_args) ?? []
+        .Cursor => if c.extra.api_endpoint.is_empty() { [] } else { ["-e", c.extra.api_endpoint.clone()] }
+        .OpenCode => if c.extra.server_url.is_empty() { [] } else { ["--attach", c.extra.server_url.clone()] }
+        .Codex => []
+    }
+}
+
+/// The variables to set for the CLI, the user's own last.
+fn CliConfig.variables(c: CliConfig, kind: provider.ProviderKind) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    if !c.home_dir.is_empty() && home_variable(kind) is .Some(name) { found.push((name.clone(), c.home_dir.clone())) }
+    if kind == .OpenCode && !c.extra.server_password.is_empty() {
+        found.push(("OPENCODE_SERVER_PASSWORD", c.extra.server_password.clone()))
+    }
+    for v in c.extra.environment { found.push((v.name.clone(), v.value.clone())) }
+    found
+}
+
+/// Set a variable, replacing one of the same name.
+pub fn CliConfig.set_variable(mut c: CliConfig, variable: EnvVariable) {
+    if c.extra.environment.find_index({ v => v.name == variable.name }) is .Some(i) {
+        c.extra.environment[i] = variable.clone()
+    } else { c.extra.environment.push(variable.clone()) }
+}
+
+// --- How models are listed ---
+
+/// `models` in the order the picker and the settings show them: favorites first, and within each group
+/// the moved ones first. Hidden models are included.
+pub fn CliConfig.ordered_models(c: CliConfig, models: Vec<provider.ProviderModel>) -> Vec<provider.ProviderModel> {
+    let sorted: Vec<provider.ProviderModel> = []
+    for slug in c.extra.model_order {
+        if models.find_index({ m => m.slug == slug }) is .Some(i) { sorted.push(models[i].clone()) }
+    }
+    for m in models { if !c.extra.model_order.contains(m.slug) { sorted.push(m.clone()) } }
+    let out: Vec<provider.ProviderModel> = []
+    for m in sorted { if c.extra.favorite_models.contains(m.slug) { out.push(m.clone()) } }
+    for m in sorted { if !c.extra.favorite_models.contains(m.slug) { out.push(m.clone()) } }
+    out
+}
+
+/// Whether the picker leaves a model out. Custom models are never hidden.
+pub fn CliConfig.hides(c: CliConfig, slug: str) -> bool {
+    c.extra.hidden_models.contains(slug) && !c.custom_models.contains(slug)
+}
+
+fn toggled(list: Vec<str>, item: str) -> Vec<str> {
+    let next = list.clone()
+    if list.contains(item) { next.retain { known => known != item } } else { next.push(item.clone()) }
+    next
+}
+
+pub fn CliConfig.toggle_favorite(mut c: CliConfig, slug: str) { c.extra.favorite_models = toggled(c.extra.favorite_models, slug) }
+pub fn CliConfig.toggle_hidden(mut c: CliConfig, slug: str) { c.extra.hidden_models = toggled(c.extra.hidden_models, slug) }
+
+/// Whether a model has a neighbour on that side in its own group, to swap with.
+pub fn CliConfig.can_move(c: CliConfig, models: Vec<provider.ProviderModel>, slug: str, up: bool) -> bool {
+    let shown = c.ordered_models(models)
+    let .Some(at) = shown.find_index({ m => m.slug == slug }) else { return false }
+    if up && at == 0 || !up && at + 1 >= shown.len() { return false }
+    let other = if up { at - 1 } else { at + 1 }
+    c.extra.favorite_models.contains(slug) == c.extra.favorite_models.contains(shown[other].slug)
+}
+
+pub fn CliConfig.move_model(mut c: CliConfig, models: Vec<provider.ProviderModel>, slug: str, up: bool) {
+    if !c.can_move(models, slug, up) { return }
+    let slugs = c.ordered_models(models).map { m => m.slug.clone() }
+    let at = slugs.find_index({ s => s == slug }) ?? 0
+    let other = if up { at - 1 } else { at + 1 }
+    slugs[at] = slugs[other].clone()
+    slugs[other] = slug.clone()
+    c.extra.model_order = slugs
+}
+
+pub fn CliConfig.has_model_preferences(c: CliConfig) -> bool {
+    !c.extra.favorite_models.is_empty() || !c.extra.hidden_models.is_empty() || !c.extra.model_order.is_empty()
+}
+
+pub fn CliConfig.reset_model_preferences(mut c: CliConfig) {
+    c.extra.favorite_models = []
+    c.extra.hidden_models = []
+    c.extra.model_order = []
+}
+
+// --- The settings file ---
+
+fn text_list(items: Vec<str>) -> str { "[${std.text.join(items.map { i => json_str(i) }, ",")}]" }
+
+/// The extra settings as JSON members with a leading comma. Only those that are set are written, so
+/// that a file without them stays as it was.
+fn encode_extras(x: ConfigExtras) -> str {
+    let out = ""
+    for (name, value) in [
+        ("accentColor", x.accent_color.clone()), ("launchArgs", x.launch_args.clone()), ("apiEndpoint", x.api_endpoint.clone()),
+        ("serverUrl", x.server_url.clone()), ("textGenerationModel", x.text_model.clone()), ("serverPassword", x.server_password.clone()),
+    ] {
+        if !value.is_empty() { out.push(",\"$name\":${json_str(value)}") }
+    }
+    for (name, items) in [
+        ("favoriteModels", x.favorite_models.clone()), ("hiddenModels", x.hidden_models.clone()), ("modelOrder", x.model_order.clone()),
+    ] {
+        if !items.is_empty() { out.push(",\"$name\":${text_list(items)}") }
+    }
+    if !x.environment.is_empty() {
+        let list = x.environment.map { v => "{\"name\":${json_str(v.name)},\"value\":${json_str(v.value)},\"sensitive\":${v.sensitive}}" }
+        out.push(",\"environment\":[${std.text.join(list, ",")}]")
+    }
+    out
+}
+
+/// Read one member of an instance. Returns whether it was understood.
+fn decode_extra(name: str, value: std.json.Value, mut c: CliConfig) -> bool {
+    let text = value.as_str() ?? ""
+    match name {
+        "accentColor" => {
+            if !is_accent_color(text) { return false }
+            c.extra.accent_color = text
+            true
+        }
+        "launchArgs" => c.set_field(.LaunchArgs, text).is_none()
+        "apiEndpoint" => c.set_field(.ApiEndpoint, text).is_none()
+        "serverUrl" => c.set_field(.ServerUrl, text).is_none()
+        "serverPassword" => c.set_field(.ServerPassword, text).is_none()
+        "textGenerationModel" => {
+            if !is_custom_model_id(text) { return false }
+            c.extra.text_model = text
+            true
+        }
+        "favoriteModels" => decode_models(value, mut c.extra.favorite_models)
+        "hiddenModels" => decode_models(value, mut c.extra.hidden_models)
+        "modelOrder" => decode_models(value, mut c.extra.model_order)
+        "environment" => decode_environment(value, mut c)
+        _ => false
+    }
+}
+
+fn decode_environment(value: std.json.Value, mut c: CliConfig) -> bool {
+    if !value.is_array() { return false }
+    let intact = true
+    let i: u64 = 0
+    while value.at_view(i) is .Some(item) {
+        i += 1
+        let name = str_field(item, "name") ?? ""
+        if is_env_name(name) && str_field(item, "value") is .Some(text) && !has_control(text) {
+            c.set_variable(EnvVariable { name, value: text.clone(), sensitive: bool_field(item, "sensitive") ?? true })
+        } else { intact = false }
+    }
+    intact
+}

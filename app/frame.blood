@@ -1,0 +1,108 @@
+// The frame of the main area: its header, and the scrolled pane below it with its margins and scroll
+// bar. Ported from t1code `ui.tsx`.
+namespace app
+
+const TOGGLE_GLYPH: str = "☰"
+const CLOSE_GLYPH: str = "✕"
+const GIT_GLYPH: str = "\u{f02a2}"
+const TERMINAL_GLYPH: str = "\u{e795}"
+const NEW_THREAD: str = "New thread"
+const TITLE_MAX_CELLS: u64 = 44
+/// The four buttons at the right of the header, and the margin after them.
+const TOOLBAR_CELLS: u64 = 17
+
+/// The title of the thread or view, its project on a wide screen, and the buttons.
+fn header_lines(app: AppState, width: u64, height: u64) -> Vec<Line> {
+    let palette = app.palette
+    let layout = app.layout()
+    let left: Vec<Span> = [Span { text: "  " }]
+    if layout.show_sidebar_toggle {
+        left = [Span {
+            text: "  ${if layout.show_sidebar { CLOSE_GLYPH } else { TOGGLE_GLYPH }}  ",
+            fg: palette.muted,
+            hit: .SidebarControl(.Toggle),
+        }]
+        if !layout.show_sidebar { left[0].text = " $TOGGLE_GLYPH   " }
+    }
+    let taken = (if layout.show_sidebar_toggle { 6 } else { 0 }) + (if layout.show_header_project_badge { 20 } else { 4 })
+    let room = std.num.max(12, std.num.min(TITLE_MAX_CELLS, sub_sat(width, taken)))
+    let view_title = app.main_view_title()
+    let title = match app.active_thread() {
+        .Some(thread) => plain(thread.title)
+        .None => NEW_THREAD.clone()
+    }
+    left.push(span(present.truncate_title_for_display(view_title ?? title, room), palette.text))
+    if view_title.is_some() {
+        return framed_header(left, [], width, height, palette)
+    }
+
+    if layout.show_header_project_badge && app.selected_project is .Some(id) && app.engine.model().project(id) is .Some(project) {
+        left.push(Span { text: " " })
+        left.push(Span { text: " ${plain(project.title)} ", fg: palette.muted, bg: palette.control_hover })
+    }
+    let has_plan = if app.active_thread() is .Some(thread) { thread.latest_plan().is_some() || thread.active_tasks().is_some() } else { false }
+    framed_header(left, [
+        Span { text: "  $GIT_GLYPH ", fg: palette.muted, hit: .ViewLink(.SourceControl) },
+        Span { text: " $DIFF_GLYPH  ", fg: palette.muted, hit: .Diff(.Toggle) },
+        Span { text: " $PLAN_GLYPH  ", fg: if has_plan { palette.info } else { palette.muted }, hit: .PlanPanel },
+        Span { text: " $TERMINAL_GLYPH  ", fg: if app.terminal_open { palette.text } else { palette.muted }, hit: .TerminalToggle },
+    ], width, height, palette)
+}
+
+fn framed_header(left: Vec<Span>, buttons: Vec<Span>, width: u64, height: u64, palette: present.Palette) -> Vec<Line> {
+    let row = Line { spans: left.clone() }
+    if !buttons.is_empty() {
+        row = fit_line(row, sub_sat(width, TOOLBAR_CELLS), palette.main)
+        for b in buttons { row.spans.push(b.clone()) }
+    }
+    fit_block([blank_line(), row, line_of(span(std.text.repeat("─", width), palette.divider))], width, height, palette.main)
+}
+
+/// The visible part of `lines` in a pane with a row free above and below, two cells at each side and
+/// a scroll bar when they do not fit. `scroll` must be clamped to `scrolled_past`.
+fn scrolled_pane(lines: Vec<Line>, scroll: u64, width: u64, height: u64, palette: present.Palette) -> Vec<Line> {
+    let rows = pane_rows(height)
+    let inner = pane_cells(width)
+    let above = (height - rows) / 2
+    let hidden = sub_sat(lines.len(), rows)
+    let thumb = if hidden == 0 { 0 } else { std.num.max(1, rows * rows / lines.len()) }
+    let start = if hidden == 0 { 0 } else { sub_sat(rows, thumb) * std.num.min(scroll, hidden) / hidden }
+    let block: Vec<Line> = []
+    for row in 0..height {
+        if row < above || row >= above + rows {
+            block.push(fit_line(blank_line(), width, palette.main))
+            continue
+        }
+        let y = row - above
+        let spans: Vec<Span> = [Span { text: "  " }]
+        let source = if scroll + y < lines.len() { lines[scroll + y].clone() } else { blank_line() }
+        for s in fit_line(source, inner, palette.main).spans { spans.push(s.clone()) }
+        if hidden > 0 {
+            let on = y >= start && y < start + thumb
+            spans.push(Span { text: " " })
+            spans.push(Span { text: if on { "█" } else { " " }, fg: palette.subtle, bg: palette.control_active })
+        }
+        block.push(fit_line(Line { spans, hit: source.hit.clone() }, width, palette.main))
+    }
+    block
+}
+
+/// Rows and cells of the content of a `scrolled_pane`.
+fn pane_rows(height: u64) -> u64 { if height > 4 { height - 2 } else { height } }
+
+fn pane_cells(width: u64) -> u64 { sub_sat(width, 6) }
+
+/// The composer's box: a frame with a margin, the rows over the text, the text and the controls.
+/// Free rows go first when the window is low.
+struct ComposerFrame { margin: bool, over: bool, between: bool, under: bool, text_rows: u64 }
+
+fn composer_frame(height: u64, full: u64, wanted_text: u64) -> ComposerFrame {
+    let missing = sub_sat(full, height)
+    ComposerFrame {
+        margin: missing < 1,
+        over: missing < 2,
+        between: missing < 3,
+        under: missing < 4,
+        text_rows: std.num.max(1, sub_sat(wanted_text, sub_sat(missing, 4))),
+    }
+}

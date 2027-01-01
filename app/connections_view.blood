@@ -1,27 +1,327 @@
-// The Connections view. A stub: main_view.blood routes to these functions, the contents are still to come.
+// The Connections view: the server b1code is connected to, and the saved servers. Ported from the
+// `connections` branch of t1code's main view (`ui.tsx`) and `connectionsPanel.ts`. t1code always talks
+// to a backend; b1code has none in local mode, so choosing a server is done here too. The view asks
+// before a token goes out in cleartext.
 namespace app
+
+/// What the view waits for. Anything but `List` takes all keys.
+enum ConnectionsStep {
+    List,
+    Address,
+    Token { url: str },
+    /// The token would be readable on the way; only `y` connects.
+    Exposed { server: SavedServer },
+    Remove { server: SavedServer },
+}
 
 pub struct ConnectionsView {
     /// The first body row shown.
     pub scroll: u64 = 0,
+    controls: ViewControls = ViewControls {},
+    step: ConnectionsStep = .List,
+    typed: str = "",
+    error: Option<str> = .None,
 }
 
 /// What a cell of this view stands for; draw it as `hit: .View(.Connections(..))`.
 @derive(Eq, Show)
-pub enum ConnectionsViewHit { Row(u64) }
+pub enum ConnectionsViewHit { Local, Server(u64), Remove(u64), Add, Next, Back, CopyUrl, CopyCommand, Refresh, CopyEndpoint(u64) }
+
+fn link_hit(hit: ConnectionsViewHit) -> Hit { .View(.Connections(hit.clone())) }
 
 /// Called each time the view opens.
-fn AppState.open_connections_view(mut app: AppState) needs { std.sys.Clock } { app.views.connections.scroll = 0 }
+fn AppState.open_connections_view(mut app: AppState) needs { std.sys.Clock } {
+    app.views.connections = ConnectionsView {}
+    app.refresh_endpoints()
+}
+
+fn AppState.to_connections_list(mut app: AppState) {
+    app.views.connections.step = .List
+    app.views.connections.typed = ""
+    app.views.connections.error = .None
+}
+
+/// Connect and show the server's threads, after asking if the token would be readable on the way.
+fn AppState.choose_server(mut app: AppState, server: SavedServer) {
+    if server.exposes_token() {
+        app.views.connections.step = .Exposed { server: server.clone() }
+        app.views.connections.scroll = 0
+        return
+    }
+    app.to_connections_list()
+    app.connect_server(server)
+    if app.remote.is_on() { app.return_to_thread_view() }
+}
+
+fn AppState.submit_connection_text(mut app: AppState) {
+    let typed = app.views.connections.typed.trim().clone()
+    let step = app.views.connections.step.clone()
+    if step is .Token { url } {
+        app.add_server(SavedServer { url: url.clone(), token: typed })
+        return
+    }
+    let .Some(server) = parse_server(typed) else {
+        app.views.connections.error = .Some("Type host:port, or a ws:// or wss:// address")
+        return
+    }
+    if server.token.is_empty() {
+        app.views.connections.typed = ""
+        app.views.connections.step = .Token { url: server.url.clone() }
+    } else {
+        app.add_server(server)
+    }
+}
+
+fn AppState.add_server(mut app: AppState, server: SavedServer) {
+    app.change_server(server, false)
+    app.to_connections_list()
+    app.choose_server(server)
+}
+
+/// What the field shows: all of a token, and in an address whatever follows `token=`, is hidden.
+fn hide_token(text: str, is_token: bool) -> str {
+    if !is_token && !text.contains("token=") { return plain(text) }
+    let from = if is_token { 0 } else { (text.find("token=") ?? 0) + 6 }
+    let shown = text[0..from].clone()
+    let hidden = text[from..text.len()].clone()
+    "${plain(shown)}${std.text.repeat("•", cells(plain(hidden)))}"
+}
+
+// --- Attaching another TUI ---
+
+fn shell_quote(value: str) -> str { "'${value.replace("'", "'\\''")}'" }
+
+/// The command that starts t1code on the same server, or `.None` in local mode. It contains the token
+/// unless `masked`, and only the masked one may be drawn.
+fn AppState.attach_command(app: AppState, masked: bool) -> Option<str> {
+    let .Some(server) = app.connected_server() else { return .None }
+    let label = server.label()
+    let colon = label.find(":") ?? label.len()
+    let port = if colon < label.len() { label[colon + 1..label.len()].clone() } else { "" }
+    let command = "env T1CODE_TUI_ATTACH_ONLY='1' T1CODE_HOST=${shell_quote(label[0..colon].clone())} T1CODE_PORT=${shell_quote(port)}"
+    if !server.token.is_empty() { command.push(" T1CODE_AUTH_TOKEN=${shell_quote(if masked { "••••••••" } else { server.token })}") }
+    .Some("$command t1code")
+}
+
+/// The saved server the app shows.
+fn AppState.connected_server(app: AppState) -> Option<SavedServer> {
+    if !app.remote.is_on() { return .None }
+    for server in app.remote.servers { if server.label() == app.remote.link.label { return .Some(server.clone()) } }
+    .None
+}
+
+fn RemoteEndpoint.describe(e: RemoteEndpoint) -> str {
+    let status = match e.status {
+        "available" => "Available"
+        "unavailable" => "Unavailable"
+        _ => "Unknown"
+    }
+    let hosted = match e.hosted {
+        "compatible" => "Hosted HTTPS compatible"
+        "mixed-content-blocked" => "Hosted HTTPS blocked"
+        "requires-configuration" => "Hosted HTTPS needs setup"
+        _ => "Hosted HTTPS unknown"
+    }
+    "$status · $hosted · Desktop ${e.desktop}"
+}
+
+// --- Drawing ---
+
+/// The question or input of the current step; no rows for the list.
+fn AppState.connection_step_rows(app: AppState, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let view = app.views.connections
+    let rows: Vec<Line> = []
+    let keys: Vec<Span> = []
+    match view.step {
+        .List => return rows
+        .Address | .Token { .. } => {
+            let secret = view.step is .Token { .. }
+            let label = if view.step is .Token { url } { "Token for $url (empty if it needs none)" } else { "Address of the T3 Code server (host:port or ws:// URL)" }
+            push_all(mut rows, text_rows(label, p.text, width))
+            push_all(mut rows, settings_input(hide_token(view.typed, secret), "", true, width, p, .None))
+            if view.error is .Some(problem) { push_all(mut rows, text_rows(problem, p.warning, width)) }
+            if secret { push_all(mut rows, text_rows("Saved in connections.json in b1code's data directory, unencrypted.", p.subtle, width)) }
+            keys.push(settings_button(if secret { "Save and connect" } else { "Next" }, .Plain, p, link_hit(.Next)))
+        }
+        .Exposed { server } => {
+            push_all(mut rows, text_rows("⚠ ${server.label()} is not on this computer and ws:// is not encrypted.", p.warning, width))
+            push_all(mut rows, text_rows("Anyone on the network path can read the token and then control the server and its agents. Use wss:// or an encrypted tunnel instead.", p.text, width))
+            // Only the key confirms, never a click.
+            push_all(mut rows, text_rows("Press y to send the token anyway, or any other key to go back.", p.muted, width))
+        }
+        .Remove { server } => {
+            push_all(mut rows, text_rows("Forget ${server.label()} and its token?", p.text, width))
+            push_all(mut rows, text_rows("Press y to remove it, or any other key to go back.", p.muted, width))
+        }
+    }
+    keys.push(span(" ", p.text))
+    keys.push(settings_button("Back", .Plain, p, link_hit(.Back)))
+    rows.push(Line { spans: keys })
+    rows.push(blank_line())
+    rows
+}
+
+/// The name of a server, with a filled mark on the one in use.
+fn server_choice(text: str, current: bool, move hit: Hit, p: present.Palette) -> Vec<Span> {
+    [Span { text: "${if current { "●" } else { "○" }} $text", fg: if current { p.text } else { p.muted }, hit }]
+}
+
+fn AppState.server_lines(app: AppState, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let on_server = app.remote.is_on()
+    let lines: Vec<Line> = [card_row(server_choice("Local mode", !on_server, link_hit(.Local), p), [], width, p)]
+    for i in 0..app.remote.servers.len() {
+        let server = app.remote.servers[i]
+        let current = on_server && app.remote.link.label == server.label()
+        let text = "${plain(server.label())}${if server.is_secure() { " (wss)" } else { "" }}${if server.token.is_empty() { "" } else { " · token saved" }}"
+        lines.push(card_row(server_choice(text, current, link_hit(.Server(i)), p), [settings_button("Remove", .Plain, p, link_hit(.Remove(i)))], width, p))
+    }
+    lines.push(blank_line())
+    lines.push(line_of(settings_button("Add a server", .Inset, p, link_hit(.Add))))
+    lines
+}
+
+fn AppState.connections_rows(app: AppState, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let link = app.remote.link
+    let connected = app.remote.is_on()
+    let rows = app.connection_step_rows(width)
+    settings_section("Local backend access", p, mut rows)
+    let identity = if !connected { "This computer. b1code runs the agents itself, without a server." } else if link.environment is .Some(e) {
+        "${e.label} · ${e.platform} · server ${e.version}${if e.worktrees { " · repository identity" } else { "" }}"
+    } else { "Environment identity is still resolving." }
+    settings_row(SettingsItem {
+        title: "Local environment", description: "Stable environment identity advertised by this backend.", status: [(identity, p.subtle)],
+    }, width, p, mut rows)
+    let server = app.connected_server()
+    let origin = if !connected { "Local mode has no endpoint." } else if server is .Some(s) {
+        match link.phase {
+            .Online => "Connected to backend at ${s.http_url()}"
+            .Connecting => "Connecting to ${s.http_url()}"
+            .Waiting => "Not connected to ${s.http_url()}. Trying again."
+            .Refused => "${s.http_url()} refused the connection."
+        }
+    } else { "Connected to ${link.label}, which is no longer saved." }
+    settings_row(SettingsItem {
+        title: "Backend endpoint", description: "Current HTTP/WebSocket endpoint for this TUI session.", status: [(origin, p.subtle)],
+        control: if !connected { [] } else { [
+            settings_button("Copy URL", if server.is_some() { .Plain } else { .Disabled }, p, link_hit(.CopyUrl)), span(" ", p.text),
+            settings_button(if link.endpoints_loading { "Refreshing..." } else { "Refresh" }, if link.endpoints_loading { .Disabled } else { .Plain }, p, link_hit(.Refresh)),
+        ] },
+    }, width, p, mut rows)
+    let preview = app.attach_command(true)
+    settings_row(SettingsItem {
+        title: "Attach another TUI", description: "Start a second TUI against this backend without launching another server.",
+        status: [(preview.clone() ?? "Connect to a server first: local mode cannot be shared.", p.subtle)],
+        control: if preview.is_some() { [settings_button("Copy command", .Plain, p, link_hit(.CopyCommand))] } else { [] },
+    }, width, p, mut rows)
+    if link.endpoints_error is .Some(problem) {
+        settings_row(SettingsItem {
+            title: "Endpoint discovery failed", description: problem.clone(), control: [settings_button("Retry", .Plain, p, link_hit(.Refresh))],
+        }, width, p, mut rows)
+    }
+    for i in 0..link.endpoints.len() {
+        let e = link.endpoints[i]
+        settings_row(SettingsItem {
+            title: e.label.clone(), description: e.http.clone(), status: [("${e.http} · ${e.ws}", p.subtle), (e.describe(), p.subtle)],
+            control: [settings_button("Copy WS", .Plain, p, link_hit(.CopyEndpoint(i)))],
+        }, width, p, mut rows)
+    }
+    end_settings_section(mut rows)
+    settings_section("Remote environments", p, mut rows)
+    settings_row(SettingsItem {
+        title: "Environment pairing", description: "Connect this TUI to a T3 Code server, here or on another computer, and back to local mode.",
+        children: app.server_lines(sub_sat(width, 2)),
+    }, width, p, mut rows)
+    end_settings_section(mut rows)
+    rows
+}
 
 /// The view's rows; the router cuts or pads them to `width` by `height` cells.
 fn AppState.draw_connections_view(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
-    [line_of(span("Connections is not available yet.", app.palette.subtle))]
+    let rows = app.connections_rows(width)
+    app.views.connections.controls.show(rows, mut app.views.connections.scroll, height, app.palette)
 }
 
-/// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
-fn AppState.key_connections_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } { false }
+// --- Keys, clicks and text ---
 
-fn AppState.click_connections_view(mut app: AppState, hit: ConnectionsViewHit) needs { std.sys.Clock } {}
+/// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
+fn AppState.key_connections_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    let yes = !key.ctrl && !key.alt && (key.code == .Char('y') || key.code == .Char('Y'))
+    match app.views.connections.step.clone() {
+        .List => match app.views.connections.controls.key(key, mut app.views.connections.scroll) {
+            .Unused => {
+                // Delete forgets the server the keys are on.
+                if (key.code == .Delete || key.code == .Backspace) && app.views.connections.controls.selected is .View(.Connections(.Server(i))) {
+                    app.click_connections_view(.Remove(i))
+                    return true
+                }
+                return false
+            }
+            .Used => ()
+            .Press(hit) => if hit is .View(.Connections(part)) { app.click_connections_view(part) }
+        }
+        .Address | .Token { .. } => match key.code {
+            .Esc => app.to_connections_list()
+            .Enter => app.submit_connection_text()
+            .Backspace => { app.views.connections.typed = without_last_char(app.views.connections.typed) }
+            .Char(c) => {
+                // AltGr characters arrive with Ctrl and Alt both set.
+                if key.ctrl == key.alt {
+                    let text = ""
+                    push_scalar(mut text, c)
+                    app.paste_connections_view(text)
+                }
+            }
+            _ => ()
+        }
+        .Exposed { server } => {
+            app.to_connections_list()
+            if yes {
+                app.connect_server(server)
+                if app.remote.is_on() { app.return_to_thread_view() }
+            }
+        }
+        .Remove { server } => {
+            app.to_connections_list()
+            if yes { app.change_server(server, true) }
+        }
+    }
+    true
+}
+
+/// No click confirms sending a token in cleartext or forgetting a server.
+fn AppState.click_connections_view(mut app: AppState, hit: ConnectionsViewHit) needs { std.sys.Clock } {
+    if !(app.views.connections.step is .List) {
+        match hit {
+            .Next => app.submit_connection_text()
+            _ => app.to_connections_list()
+        }
+        return
+    }
+    app.views.connections.controls.selected = link_hit(hit)
+    match hit {
+        .Local => {
+            app.disconnect_server()
+            app.return_to_thread_view()
+        }
+        .Server(i) => if i < app.remote.servers.len() { app.choose_server(app.remote.servers[i].clone()) }
+        .Remove(i) => if i < app.remote.servers.len() {
+            app.views.connections.step = .Remove { server: app.remote.servers[i].clone() }
+            app.views.connections.scroll = 0
+        }
+        .Add => {
+            app.views.connections.step = .Address
+            app.views.connections.scroll = 0
+        }
+        .CopyUrl => if app.connected_server() is .Some(server) { app.copy_text(server.http_url(), "Backend URL copied") }
+        .CopyCommand => if app.attach_command(false) is .Some(command) { app.copy_text(command, "Attach command copied") }
+        .Refresh => app.refresh_endpoints()
+        .CopyEndpoint(i) => if i < app.remote.link.endpoints.len() { app.copy_text(app.remote.link.endpoints[i].ws, "Endpoint copied") }
+        .Next | .Back => ()
+    }
+}
 
 /// Drawing must clamp the position.
 fn AppState.wheel_connections_view(mut app: AppState, up: bool) {
@@ -29,4 +329,9 @@ fn AppState.wheel_connections_view(mut app: AppState, up: bool) {
 }
 
 /// Pasted text without line breaks.
-fn AppState.paste_connections_view(mut app: AppState, text: str) {}
+fn AppState.paste_connections_view(mut app: AppState, text: str) {
+    if app.views.connections.step is .Address | .Token { .. } {
+        app.views.connections.typed.push(text)
+        app.views.connections.error = .None
+    }
+}

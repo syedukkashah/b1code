@@ -1,0 +1,68 @@
+// Keyboard control of a view made of settings rows: whatever can be clicked can also be reached with the
+// arrow keys and pressed with Enter. t1code's settings views take the mouse only.
+namespace app
+
+pub struct ViewControls {
+    /// The control the keys are on.
+    selected: Hit = .None,
+    /// The view's controls from top to bottom, with their rows, as last drawn.
+    places: Vec<(Hit, u64)> = [],
+    /// The selection moved: bring it into view.
+    follow: bool = false,
+}
+
+enum ControlKey { Unused, Used, Press(Hit) }
+
+/// The rows from `scroll` on, with the selected control marked.
+fn ViewControls.show(mut c: ViewControls, rows: Vec<Line>, mut scroll: u64, height: u64, palette: present.Palette) -> Vec<Line> {
+    let places: Vec<(Hit, u64)> = []
+    for i in 0..rows.len() {
+        for s in rows[i].spans {
+            let hit = if s.hit == Hit.None { rows[i].hit.clone() } else { s.hit.clone() }
+            // An input is three rows of one control.
+            if hit != Hit.None && !places.any({ p => p.0 == hit }) { places.push((hit, i)) }
+        }
+    }
+    c.places = places
+    if c.follow {
+        c.follow = false
+        for p in c.places {
+            if p.0 != c.selected { continue }
+            // One row of context above, and room for an input below.
+            if p.1 < scroll + 1 { scroll = sub_sat(p.1, 1) }
+            if p.1 + 3 > scroll + height { scroll = sub_sat(p.1 + 3, height) }
+        }
+    }
+    let shown = scrolled(rows, mut scroll, height)
+    if c.selected == Hit.None { return shown }
+    for i in 0..shown.len() {
+        for j in 0..shown[i].spans.len() {
+            if shown[i].spans[j].hit != c.selected { continue }
+            shown[i].spans[j].fg = palette.accent
+            shown[i].spans[j].bold = true
+        }
+    }
+    shown
+}
+
+fn ViewControls.key(mut c: ViewControls, key: Key, mut scroll: u64) -> ControlKey {
+    if key.ctrl || key.alt { return .Unused }
+    let at = c.places.find_index({ p => p.0 == c.selected })
+    match key.code {
+        .Down | .Right => {
+            if c.places.is_empty() { return .Used }
+            c.selected = c.places[if at is .Some(i) { std.num.min(i + 1, c.places.len() - 1) } else { 0 }].0.clone()
+            c.follow = true
+        }
+        .Up | .Left => {
+            if at is .Some(i) { c.selected = c.places[sub_sat(i, 1)].0.clone() }
+            c.follow = true
+        }
+        .Enter | .Char(' ') => {
+            if at.is_none() { return .Unused }
+            return .Press(c.selected.clone())
+        }
+        _ => return if scroll_key(key, mut scroll) { .Used } else { .Unused }
+    }
+    .Used
+}

@@ -147,7 +147,7 @@ fn AppState.apply_image_report(mut app: AppState, move report: ImageReport) {
             app.images.list.push(image.clone())
         }
         .Missing { pasted } => {
-            app.composer.push(plain(pasted))
+            app.insert_text(plain(pasted))
             app.status = .Some("No such image file; pasted the path as text")
         }
         .Failed { message } => { app.status = .Some(plain(message)) }

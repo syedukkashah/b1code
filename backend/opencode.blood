@@ -12,11 +12,30 @@ pub fn opencode_adapter() -> ProviderAdapter needs { AgentProcess } {
     .OpenCode { available: AgentProcess.detect(OPENCODE_BIN) }
 }
 
-/// The command line for one OpenCode turn. As in r1code, the model and runtime
-/// mode are not passed on.
+/// The models `opencode models` lists, one `provider/model` a line.
+fn opencode_models(setup: CliSetup) -> Vec<provider.ProviderModel> needs { AgentProcess } {
+    let models: Vec<provider.ProviderModel> = []
+    let _ = AgentProcess.query(status_command(setup, ["models"]), "") { line =>
+        let id = line.trim()
+        if id.contains("/") && is_custom_model_id(id) { models.push(provider.ProviderModel { slug: id.clone(), name: id.clone() }) }
+        false
+    }
+    models
+}
+
+/// The command line for one OpenCode turn. A model is passed when it is one of OpenCode's own ids,
+/// and the runtime mode is not.
 pub fn opencode_command(request: TurnRequest) -> std.sys.Command {
     let command = std.sys.command(OPENCODE_BIN)
     command.args = ["run", "--format", "json"]
+    if request.model.contains("/") && is_custom_model_id(request.model) {
+        command.args.push("--model")
+        command.args.push(request.model.clone())
+    }
+    if request.interaction_mode == .Plan {
+        command.args.push("--agent")
+        command.args.push("plan")
+    }
     if request.resume_id() is .Some(id) {
         command.args.push("--session")
         command.args.push(id.clone())

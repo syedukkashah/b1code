@@ -1,0 +1,44 @@
+namespace backend
+
+test "commit subjects are one short line without a period" {
+    assert commit_subject("  Add a thing...\nmore") == "Add a thing"
+    assert commit_subject(" \n ") == "Update project files"
+    assert commit_subject(std.text.repeat("ä", 90)) == std.text.repeat("ä", 72)
+}
+
+test "branch fragments keep only safe characters" {
+    assert branch_fragment(" Fix: the 'Login' bug! ") == "fix-the-login-bug"
+    assert branch_fragment("--force") == "force"
+    assert branch_fragment("feature//a b/") == "feature/a-b"
+    assert branch_fragment("日本") == "update"
+    assert branch_fragment(std.text.repeat("a", 100)).len() == 64
+}
+
+test "sections are cut between characters" {
+    assert limit_section("abc", 3) == "abc"
+    assert limit_section("aää", 2) == "a\n\n[truncated]"
+}
+
+test "the prompt and repository content stay out of the command line" {
+    let setup = CliSetup { binary: "codex", env: .None, options: [] }
+    let g = TextGeneration { setup, model: TEXT_GENERATION_MODEL.clone(), cwd: "/repo", temp_dir: "/tmp" }
+    let command = text_command(g, "/tmp/s", "/tmp/a")
+    assert command.args == [
+        "exec", "--ephemeral", "-s", "read-only", "--model", "gpt-5.4-mini", "--config", "model_reasoning_effort=\"low\"",
+        "--output-schema", "/tmp/s", "--output-last-message", "/tmp/a", "-",
+    ]
+    assert command.cwd == "/repo"
+    assert text_schema(["a"]) == r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"#
+}
+
+test "a missing CLI is a failure, not a hang" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = CliSetup { binary: std.path.join(temp.path(), "none.exe"), env: .None, options: [] }
+        let g = TextGeneration { setup, model: "m", cwd: temp.path().clone(), temp_dir: temp.path().clone() }
+        let result = try generate_branch_name(g, "x")
+        assert result is .Err(_)
+        assert std.sys.Fs.list(temp.path())?.is_empty()
+    }
+}

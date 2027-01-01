@@ -1,0 +1,68 @@
+namespace backend
+
+fn program(kind: provider.ProviderKind, binary: str, path: str) -> str {
+    let paths: Vec<str> = if path.is_empty() { [] } else { [path.clone()] }
+    if update_command(kind, binary, paths) is .Some(c) { "${c.program} ${std.text.join(c.args, " ")}" } else { "" }
+}
+
+fn version(kind: provider.ProviderKind, have: str, latest: str) -> ProviderVersion {
+    ProviderVersion { instance: kind.id(), kind, installed: true, version: have.clone(), latest: latest.clone(), update: .Some(UpdateCommand { program: "npm", args: [] }) }
+}
+
+/// The notice, or an empty one.
+fn told(versions: Vec<ProviderVersion>, dismissed: Vec<str>, now: u64) -> UpdateNotice {
+    update_notice(versions, dismissed, now) ?? notice("", .Success, "", "", false)
+}
+
+test "the update command follows how the CLI was installed" {
+    assert program(.Codex, "codex", "") == "npm install -g @openai/codex@latest"
+    assert program(.Codex, "codex", "C:\\Users\\a\\AppData\\Roaming\\npm\\node_modules\\x\\codex") == "npm install -g @openai/codex@latest"
+    assert program(.ClaudeAgent, "claude", "C:\\Users\\a\\.local\\bin\\claude.exe") == "claude update"
+    assert program(.OpenCode, "opencode", "/home/a/.opencode/bin/opencode") == "opencode upgrade"
+    assert program(.Codex, "codex", "/home/a/.bun/bin/codex") == "bun i -g @openai/codex@latest"
+    assert program(.Codex, "codex", "/home/a/.local/share/pnpm/codex") == "pnpm add -g @openai/codex@latest"
+    assert program(.Codex, "codex", "/opt/homebrew/bin/codex") == "brew upgrade codex"
+    assert program(.Cursor, "agent", "") == "agent update"
+    // A program somewhere else is the user's to update.
+    assert program(.Codex, "/opt/mine/codex", "/opt/mine/codex") == ""
+}
+
+test "versions are found and compared" {
+    assert version_in("codex-cli 0.180.0\r\n") == "0.180.0"
+    assert version_in("2.1.358 (Claude Code)") == "2.1.358"
+    assert version_in("v1.2.3-beta.1") == "1.2.3-beta.1"
+    assert version_in("no version") == ""
+    assert is_older("1.2.9", "1.2.10")
+    assert is_older("1.2.3-beta.2", "1.2.3")
+    assert is_older("1.2.3-beta.2", "1.2.3-beta.10")
+    assert !is_older("1.2.3", "1.2.3-beta.1")
+    assert !is_older("1.2.3", "1.2.3")
+    assert !is_older("2.0.0", "1.9.9")
+}
+
+test "the notice follows t1code's texts" {
+    let old = version(.Codex, "1.0.0", "1.1.0")
+    let one = told([old.clone()], [], 0)
+    assert one.title == "Update available: Codex v1.1.0"
+    assert update_notice([old.clone()], [one.key], 0).is_none()
+    let two = told([old.clone(), version(.ClaudeAgent, "1.0.0", "2.0.0")], [], 0)
+    assert two.title == "Updates available: 2 providers"
+    assert two.description == "Codex and Claude can be updated from provider settings."
+    assert update_notice([version(.Codex, "1.1.0", "1.1.0")], [], 0).is_none()
+    let off = old.clone()
+    off.enabled = false
+    assert update_notice([off], [], 0).is_none()
+    let done = version(.Codex, "1.1.0", "1.1.0")
+    done.status = .Succeeded
+    done.finished_at = 1000
+    assert told([done.clone()], [], 2000).title == "Codex updated: v1.1.0"
+    assert update_notice([done.clone()], [], 1000 + UPDATED_NOTICE_MS).is_none()
+    let failed = old.clone()
+    failed.status = .Failed
+    failed.message = "Update timed out."
+    let problem = told([failed.clone()], [], 0)
+    assert problem.title == "Codex v1.1.0 update failed"
+    assert problem.description == "Update timed out."
+    // Dismissing it leaves the update itself to tell of.
+    assert told([failed.clone()], [problem.key], 0).title == one.title
+}

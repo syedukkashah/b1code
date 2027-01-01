@@ -1,0 +1,180 @@
+namespace app
+
+/// The bodies of the calls made since the last time.
+fn calls(mut app: AppState) -> Vec<str> {
+    let found: Vec<str> = []
+    for job in move std.mem.take(mut app.remote.jobs) { if job is .Call { body, .. } { found.push(body.clone()) } }
+    found
+}
+
+/// A server's drawer that was drawn once, with its shell asked for.
+fn server_drawer() -> AppState needs { std.sys.Clock } {
+    let app = connected()
+    // Its question would take the keys.
+    feed_snapshot(mut app, SNAPSHOT_ANSWER.replace("approval.requested", "other"), [])
+    calls(mut app)
+    assert app.open_terminal()
+    render_text(mut app, 120, 40)
+    app.pump_server_terminals()
+    app
+}
+
+fn shell_event(kind: str, more: str) -> RemoteNews {
+    let text = "{\"type\":\"push\",\"channel\":\"terminal.event\",\"data\":{\"threadId\":\"t1\",\"terminalId\":\"default\",\"createdAt\":\"x\",\"type\":\"$kind\"$more}}"
+    .Shell(read_shell_event(text) ?? ShellEvent { thread_id: "", terminal_id: "", news: .Cleared })
+}
+
+const OPENED: str = r#"{"id":"9","result":{"threadId":"t1","terminalId":"default","cwd":"D:\\srv","status":"running","pid":77,"history":"old line\r\n$ ","exitCode":null,"exitSignal":null,"updatedAt":"x"}}"#
+
+fn pane_id(app: AppState) -> u64 { if app.active_pane() is .Some(pane) { pane.id } else { 0 } }
+
+fn opened_drawer() -> AppState needs { std.sys.Clock } {
+    let app = server_drawer()
+    calls(mut app)
+    let id = pane_id(app)
+    feed(mut app, .Answer { tag: CallTag { kind: .ShellOpen, id }, answer: .Ok(OPENED.clone()) })
+    app
+}
+
+test "the server's terminal is opened in its folder and shows what it wrote before" {
+    provide { std.sys.Clock.Fixed } {
+        let app = server_drawer()
+        let asked = calls(mut app)
+        assert asked.len() == 1
+        for part in ["\"_tag\":\"terminal.open\"", "\"threadId\":\"t1\"", "\"terminalId\":\"default\"", "\"cwd\":\"D:\\\\srv\"", "\"cols\":", "\"T3CODE_PROJECT_ROOT\":\"D:\\\\srv\""] { assert asked[0].contains(part) }
+        // Asked once only.
+        app.pump_server_terminals()
+        assert calls(mut app).is_empty()
+        let id = pane_id(app)
+        feed(mut app, .Answer { tag: CallTag { kind: .ShellOpen, id }, answer: .Ok(OPENED.clone()) })
+        feed(mut app, shell_event("output", ",\"data\":\"more\""))
+        let screen = render_text(mut app, 120, 40)
+        assert screen.contains("old line") && screen.contains("$$ more") && screen.contains("pid 77")
+    }
+}
+
+test "keys go to the server's shell, and its end and restart are followed" {
+    provide { std.sys.Clock.Fixed } {
+        let app = opened_drawer()
+        render_text(mut app, 120, 40)
+        app.pump_server_terminals()
+        calls(mut app)
+        type_text(mut app, "ls")
+        press(mut app, .Enter)
+        app.pump_server_terminals()
+        let sent = calls(mut app)
+        assert sent.len() == 1 && sent[0].contains("terminal.write") && sent[0].contains("\"data\":\"ls\\r\"")
+        feed(mut app, shell_event("exited", ",\"exitCode\":3,\"exitSignal\":null"))
+        assert render_text(mut app, 120, 40).contains("Exited 3")
+        press(mut app, .Enter)
+        render_text(mut app, 120, 40)
+        app.pump_server_terminals()
+        let again = calls(mut app)
+        assert again.len() == 1 && again[0].contains("terminal.open") && again[0].contains("\"terminalId\":\"default\"")
+    }
+}
+
+test "a lost connection drops typed keys and asks for the shell again" {
+    provide { std.sys.Clock.Fixed } {
+        let app = opened_drawer()
+        render_text(mut app, 120, 40)
+        app.pump_server_terminals()
+        calls(mut app)
+        feed(mut app, .Waiting { reason: "gone" })
+        type_text(mut app, "rm x")
+        app.pump_server_terminals()
+        assert calls(mut app).is_empty()
+        feed(mut app, .Online)
+        app.pump_server_terminals()
+        let asked = calls(mut app)
+        assert asked.len() == 1 && asked[0].contains("terminal.open")
+        let id = pane_id(app)
+        feed(mut app, .Answer { tag: CallTag { kind: .ShellOpen, id }, answer: .Ok(OPENED.clone()) })
+        app.pump_server_terminals()
+        for body in calls(mut app) { assert !body.contains("terminal.write") }
+        // Leaving the server keeps its shells out of local mode.
+        app.disconnect_server()
+        assert app.terminal.threads.is_empty()
+    }
+}
+
+test "a second tab has a shell of its own, which ends with it" {
+    provide { std.sys.Clock.Fixed } {
+        let app = opened_drawer()
+        app.new_terminal()
+        render_text(mut app, 120, 40)
+        calls(mut app)
+        app.pump_server_terminals()
+        let asked = calls(mut app)
+        assert asked.any({ body => body.contains("terminal.open") && body.contains("\"terminalId\":\"b1-") })
+        app.close_terminal()
+        let ended = calls(mut app)
+        assert ended.len() == 1 && ended[0].contains("terminal.close") && ended[0].contains("\"deleteHistory\":true")
+    }
+}
+
+test "a refused terminal says why, and long input is split between characters" {
+    provide { std.sys.Clock.Fixed } {
+        let app = server_drawer()
+        let id = pane_id(app)
+        feed(mut app, .Answer { tag: CallTag { kind: .ShellOpen, id }, answer: .Err("Terminal cwd does not exist") })
+        assert app.terminal.notice == .Some("Terminal cwd does not exist")
+    }
+    let parts = write_parts("a${std.text.repeat("é", 40_000)}")
+    assert parts.len() == 2 && parts[0].len() == 65_535
+    assert parts[0].len() + parts[1].len() == 80_001
+}
+
+test "files of the server are offered, without those a terminal cannot show" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        calls(mut app)
+        assert app.search_server_files(4, "D:\\srv", "src")
+        let asked = calls(mut app)
+        assert asked[0].contains("projects.searchEntries") && asked[0].contains("\"query\":\"src\"")
+        assert !app.search_server_files(5, "", "src")
+    }
+    let result = call_result("{\"id\":\"1\",\"result\":{\"entries\":[{\"path\":\"src\",\"kind\":\"directory\"},{\"path\":\"src/a.ts\",\"kind\":\"file\"},{\"path\":\"b\\u001b[2J\",\"kind\":\"file\"}]}}")
+    assert result.is_some()
+    if result is .Some(r) { assert read_files(r) == ["src/", "src/a.ts"] }
+}
+
+const ENDPOINTS: str = r#"{"id":"1","result":{"endpoints":[{"id":"lan","label":"Local network","httpBaseUrl":"http://10.0.0.2:3773","wsBaseUrl":"ws://10.0.0.2:3773","reachability":"lan","status":"available","compatibility":{"hostedHttpsApp":"mixed-content-blocked","desktopApp":"compatible"}}]}}"#
+
+test "the Connections view shows the server's endpoints, and why there are none" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        app.approval = .None
+        calls(mut app)
+        app.open_main_view(.Connections)
+        app.refresh_endpoints()
+        assert calls(mut app).any({ body => body.contains("server.getAdvertisedEndpoints") })
+        feed(mut app, .Answer { tag: CallTag { kind: .Endpoints }, answer: .Err("no such method") })
+        assert render_text(mut app, 120, 60).contains("Endpoint discovery failed")
+        feed(mut app, .Answer { tag: CallTag { kind: .Endpoints }, answer: .Ok(ENDPOINTS.clone()) })
+        let screen = render_text(mut app, 120, 60)
+        for part in ["Local backend access", "Local network", "ws://10.0.0.2:3773", "Attach another TUI"] { assert screen.contains(part) }
+        assert !screen.contains("s3cret")
+    }
+}
+
+test "a server's question is answered with its own ids" {
+    provide { std.sys.Clock.Fixed } {
+        let app = connected()
+        let asked = SNAPSHOT_ANSWER.replace("\"kind\":\"approval.requested\"", "\"kind\":\"user-input.requested\"").replace("\"requestKind\":\"command\"", "\"questions\":[{\"id\":\"q1\",\"header\":\"Way\",\"question\":\"Which way?\",\"options\":[{\"label\":\"Left\",\"description\":\"\"},{\"label\":\"Right\",\"description\":\"\"}]}]")
+        feed_snapshot(mut app, asked, [])
+        assert app.work.questions.len() == 1 && app.work.questions[0].is_remote()
+        assert render_text(mut app, 120, 40).contains("Which way?")
+        let open = app.remote.link.questions[0]
+        let body = wire_answers(open, [provider.Answer { id: "q1", text: "Left" }], "c1", 0)
+        for part in ["\"type\":\"thread.user-input.respond\"", "\"threadId\":\"t1\"", "\"requestId\":\"r1\"", "\"answers\":{\"q1\":\"Left\"}"] { assert body.contains(part) }
+        feed_snapshot(mut app, SNAPSHOT_ANSWER.replace("approval.requested", "other"), [])
+        assert app.work.questions.is_empty()
+    }
+}
+
+test "a prompt's images go to the server with their bytes and without our folders" {
+    let sent = wire_images([Attachment { path: "/home/me/pics/a.png", media_type: "image/png", data: "AAEC", bytes: 3 }])
+    for part in ["\"name\":\"a.png\"", "\"mimeType\":\"image/png\"", "\"sizeBytes\":3", "\"dataUrl\":\"data:image/png;base64,AAEC\""] { assert sent.contains(part) }
+    assert !sent.contains("/home/me")
+}

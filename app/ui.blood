@@ -9,13 +9,9 @@ namespace app
 const ALPHA_BADGE: str = " ALPHA "
 const COMPOSER_PLACEHOLDER: str = "Ask anything or @tag files/folders"
 const FOLDER_GLYPH: str = "\u{f024b}"
-const TOOLBAR_GLYPHS: str = "\u{f02a2}  \u{f0992}  "
 const SEND_GLYPH: str = "↑"
 const STOP_GLYPH: str = "■"
 const CARET: str = "▏"
-const DEFAULT_STATUS: str = "Ctrl+K palette · Ctrl+N new · Ctrl+J terminal · Ctrl+Shift+M model · Tab focus · Ctrl+C quit"
-
-const SIDEBAR_STATUS: str = "↑/↓ select · Space mark · ←/→ expand · M menu · Del delete · Enter composer · Tab focus"
 
 const HEADER_ROWS: u64 = 3
 
@@ -55,21 +51,30 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
     let height = rows.to_u64()
     if width == 0 || height == 0 { return }
     app.viewport_columns = cols
+    app.sync_thread()
     let palette = app.palette
     let now = now_ms()
 
-    // Body + 1-line status bar.
-    let body_rows = height - 1
-    let layout = present.resolve_responsive_layout(cols.to_i32(), false)
+    let body_rows = height
+    let layout = app.layout()
     let sidebar_width: u64 = if layout.show_sidebar { layout.sidebar_width.to_u64() } else { 0 }
     let main_width = width - sidebar_width
-    app.scroll_sidebar(body_rows)
-    let sidebar = if sidebar_width > 0 { sidebar_lines(app, sidebar_width, body_rows, now) } else { [] }
+    // A narrow window shows the sidebar over the main area instead.
+    if layout.show_sidebar { app.sidebar.look.floating = false }
+    let floating = app.sidebar.look.floating
+    let shown_width = if floating { std.num.min(present.TUI_SIDEBAR_WIDTH.to_u64(), width) } else { sidebar_width }
+    app.scroll_sidebar(shown_width, body_rows, now)
+    let sidebar = if shown_width > 0 { sidebar_lines(app, shown_width, body_rows, now) } else { [] }
 
     app.settle_main_view()
     app.settle_terminal()
     let in_view = app.in_view()
-    let composer_rows = if in_view { 0 } else { std.num.min(composer_height(app, main_width), body_rows) }
+    let plan_width = if in_view { 0 } else { app.plan_panel_width(main_width) }
+    let talk_width = main_width - plan_width
+    // A low window keeps a few rows of the timeline, but always a usable composer.
+    let composer_rows = if in_view { 0 } else {
+        std.num.min(std.num.min(composer_height(app, talk_width), std.num.max(sub_sat(body_rows, HEADER_ROWS + 3), 5)), body_rows)
+    }
     let terminal_rows = if app.terminal_open && !in_view { drawer_rows(body_rows - composer_rows) } else { 0 }
     let header_rows = std.num.min(HEADER_ROWS, body_rows - composer_rows - terminal_rows)
     let timeline_rows = body_rows - composer_rows - terminal_rows - header_rows
@@ -79,9 +84,16 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
         main = view_lines(mut app, main_width, body_rows)
     } else {
         main = header_lines(app, main_width, header_rows)
-        main.append_cloned(if app.diff.open { diff_block(mut app, main_width, timeline_rows) } else { timeline_block(mut app, main_width, timeline_rows, now) })
-        if terminal_rows > 0 { main.append_cloned(terminal_lines(mut app, main_width, terminal_rows, sidebar_width, header_rows + timeline_rows)) }
-        main.append_cloned(composer_lines(app, main_width, composer_rows))
+        main.append_cloned(if app.diff.open { diff_block(mut app, talk_width, timeline_rows) } else { timeline_block(mut app, talk_width, timeline_rows, now) })
+        if terminal_rows > 0 {
+            let drawer = terminal_lines(mut app, sub_sat(talk_width, 2 * FRAME_INSET), terminal_rows, sidebar_width + FRAME_INSET, header_rows + timeline_rows)
+            main.append_cloned(inset_lines(drawer, talk_width, palette.main))
+        }
+        main.append_cloned(composer_lines(mut app, talk_width, composer_rows))
+        if plan_width > 0 {
+            let panel = plan_panel_block(mut app, plan_width, body_rows - header_rows, now)
+            for row in 0..panel.len() { for s in panel[row].spans { main[header_rows + row].spans.push(s.clone()) } }
+        }
     }
 
     app.hits = HitMap {}
@@ -89,9 +101,18 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
     app.hits.add_area(sidebar_width, header_rows, main_width, timeline_rows, if in_view { .View(.Pane) } else if app.diff.open { .Diff(.Pane) } else { .Timeline })
     app.hits.add_area(sidebar_width, header_rows + timeline_rows, main_width, terminal_rows, .Terminal)
     app.hits.add_area(sidebar_width, body_rows - composer_rows, main_width, composer_rows, .Composer)
-    app.hits.add_lines(sidebar, 0, 0)
+    app.hits.add_area(sidebar_width + talk_width, header_rows, plan_width, body_rows - header_rows, .PlanPane)
     app.hits.add_lines(main, sidebar_width, 0)
+    if floating {
+        app.hits.add_area(0, 0, width, body_rows, .SidebarControl(.Scrim))
+        app.hits.add_area(0, 0, shown_width, body_rows, .Sidebar)
+    }
+    app.hits.add_lines(sidebar, 0, 0)
 
+    // A dialog darkens what is behind it.
+    let dialog = app.shows_dialog()
+    if dialog || floating { main = dimmed(main) }
+    if dialog { sidebar = dimmed(sidebar) }
     v.col(tui.Box { width: .Fill, height: .Fill, background: palette.canvas }) { mut v =>
         v.row(tui.Box { width: .Fill, height: tui.Sizing.fixed(body_rows.to_u16()) }) { mut v =>
             if sidebar_width > 0 {
@@ -103,23 +124,49 @@ pub fn draw(mut app: AppState, mut v: tui.View<backend.ProviderEvent>) needs { s
                 draw_lines(mut v, main, main_width.to_u16())
             }
         }
-        draw_lines(mut v, [status_line(app, width)], cols)
     }
+    if floating { draw_popup(mut v, "sidebar", sidebar, 0, 0, shown_width) }
 
-    if !in_view {
-        draw_slash_menu(mut app, mut v, sidebar_width, body_rows - composer_rows, main_width)
-        draw_file_menu(mut app, mut v, sidebar_width, body_rows - composer_rows, main_width)
+    if !in_view && !floating {
+        draw_slash_menu(mut app, mut v, sidebar_width, body_rows - composer_rows, talk_width)
+        draw_file_menu(mut app, mut v, sidebar_width, body_rows - composer_rows, talk_width)
     }
+    // Below the menus: it would hide a model picker opened at the top right.
+    draw_toast(mut app, mut v, sidebar_width, main_width, now)
     match app.overlay {
         .CommandPalette => draw_command_palette(mut app, mut v, width, height)
-        .ModelPicker => draw_model_picker(mut app, mut v, width, height)
+        .ModelPicker => draw_model_picker(mut app, mut v, width)
+        .Effort => draw_effort_menu(mut app, mut v, width)
         .ProjectEntry => draw_project_entry(mut app, mut v, width, height)
-        .Settings => draw_settings(mut app, mut v, width, height)
-        .Connections => draw_connections(mut app, mut v, width, height)
+        .Workspace => draw_workspace(mut app, mut v, sidebar_width, width, height)
         .None => ()
     }
     draw_sidebar_popup(mut app, mut v, width, height)
-    draw_approval(mut app, mut v, width, height)
+    draw_approval(mut app, mut v, sidebar_width, main_width, body_rows - composer_rows, height)
+}
+
+/// Cells between the main area's edge and the boxes in it.
+const FRAME_INSET: u64 = 2
+
+/// `lines` moved to the middle of `width` cells, `FRAME_INSET` from the left.
+fn inset_lines(lines: Vec<Line>, width: u64, bg: ui.tokens.PackedColor) -> Vec<Line> {
+    let moved: Vec<Line> = []
+    for line in lines {
+        let spans: Vec<Span> = [Span { text: std.text.repeat(" ", FRAME_INSET), bg }]
+        for s in line.spans { spans.push(s.clone()) }
+        moved.push(fit_line(Line { spans, hit: line.hit.clone() }, width, bg))
+    }
+    moved
+}
+
+/// Whether a dialog with a scrim behind it is open.
+fn AppState.shows_dialog(app: AppState) -> bool {
+    if app.overlay == .CommandPalette || app.overlay == .ProjectEntry { return true }
+    if app.overlay == .Workspace && app.workspace.menu == .Remove { return true }
+    match app.sidebar.popup {
+        .Confirm { .. } | .Rename { .. } | .Archived { .. } => true
+        .None | .Menu { .. } | .Sort { .. } => false
+    }
 }
 
 /// Paint `lines` over the frame with their top-left corner at `x`, `y`.
@@ -136,169 +183,25 @@ fn draw_popup(mut v: tui.View<backend.ProviderEvent>, key: str, lines: Vec<Line>
     v.overlay(key, options) { mut v => draw_lines(mut v, lines, width.to_u16()) }
 }
 
-// --- Sidebar ---
-
-fn sidebar_lines(app: AppState, width: u64, height: u64, now: u64) -> Vec<Line> {
-    let palette = app.palette
-    let inner = width - 1
-    let lines: Vec<Line> = []
-
-    // Header: macOS window dots + title + ALPHA badge.
-    lines.push(Line {
-        spans: [
-            span("● ", palette.mac_red),
-            span("● ", palette.mac_yellow),
-            span("●  ", palette.mac_green),
-            Span { text: "B1 Code", fg: palette.text, bold: true },
-            span(" ", palette.text),
-            Span { text: ALPHA_BADGE.clone(), fg: palette.muted, bg: palette.control_hover },
-        ],
-    })
-    lines.push(blank_line())
-
-    let model = app.engine.model()
-    let rows = sidebar_rows(app)
-    if rows.is_empty() { lines.push(line_of(span("No projects yet.", palette.subtle))) }
-    for i in app.sidebar.scroll..rows.len() {
-        match rows[i] {
-            .Item(item) => match item {
-                .Project(id) => if model.project(id) is .Some(project) { lines.push(project_row(app, project, inner)) }
-                .Thread(id) => if model.thread(id) is .Some(thread) { lines.push(thread_row(app, thread, inner, now)) }
-                .Threads(_) => ()
-            }
-            .NoThreads => lines.push(line_of(span("    no threads", palette.subtle)))
-            .Archived(count) => lines.push(Line { spans: [span("▸ Archived ($count)", palette.subtle)], hit: .ArchivedLink })
-        }
-    }
-
-    let footer = footer_rows(height)
-    let filled = fit_block(lines, inner, height - footer, palette.sidebar)
-    filled.append_cloned(fit_block(footer_lines(app), inner, footer, palette.sidebar))
-
-    // The right border.
-    let block: Vec<Line> = []
-    for line in filled {
-        let spans: Vec<Span> = []
-        for s in line.spans { spans.push(s.clone()) }
-        spans.push(span("│", palette.divider))
-        block.push(fit_line(Line { spans }, width, palette.sidebar))
-    }
-    block
-}
-
-fn project_row(app: AppState, project: orchestration.Project, width: u64) -> Line {
-    let palette = app.palette
-    let active = if app.selected_project is .Some(id) { id == project.id } else { false }
-    Line {
-        spans: [
-            span(if app.expanded_projects.contains(project.id) { "▾ " } else { "▸ " }, palette.subtle),
-            span("$FOLDER_GLYPH ", palette.muted),
-            Span {
-                text: plain(present.truncate_title(project.title, sub_sat(width, 6))),
-                fg: if active { palette.text } else { palette.muted },
-                bold: active,
-            },
-        ],
-        hit: .Item(.Project(project.id.clone())),
-    }
-}
-
-fn thread_row(app: AppState, thread: orchestration.Thread, width: u64, now: u64) -> Line {
-    let palette = app.palette
-    let selected = if app.selected_thread is .Some(id) { id == thread.id } else { false }
-    let marked = app.sidebar.selection.ids.contains(thread.id)
-    let unread = is_unread(app, thread.id) && !thread.is_running()
-    let (dot, dot_color) = if unread { ("●", palette.success) } else { thread_status_dot(thread, palette) }
-    let timestamp = relative_time(thread.updated_at, now)
-
-    // Room for the title after "  ● " and before " 12s".
-    let time_room = if timestamp.is_empty() { 0 } else { timestamp.len() + 1 }
-    let title_room = std.num.max(sub_sat(width, 4 + time_room), 4)
-    let title = take_cells(plain(present.truncate_title(thread.title, title_room)), title_room)
-    let pad = sub_sat(width, 4 + cells(title) + time_room) + if timestamp.is_empty() { 0 } else { 1 }
-
-    let row = Line {
-        spans: [
-            span(if marked { "✓ " } else { "  " }, if selected { palette.selected_text } else { palette.accent }),
-            span("$dot ", dot_color),
-            Span {
-                text: title,
-                fg: if selected { palette.selected_text } else if unread || marked { palette.text } else { palette.muted },
-                bold: selected || unread,
-            },
-            span(std.text.repeat(" ", pad), palette.muted),
-            span(timestamp, if selected { palette.selected_text } else { palette.subtle }),
-        ],
-        hit: .Item(.Thread(thread.id.clone())),
-    }
-    // The selection background fills the row.
-    fit_line(row, width, if selected { palette.selection } else if marked { palette.control_active } else { palette.sidebar })
-}
-
-fn thread_status_dot(thread: orchestration.Thread, palette: present.Palette) -> (str, ui.tokens.PackedColor) {
-    if thread.is_running() { return ("●", palette.status_working) }
-    if thread.session is .Some(session) {
-        match session.status {
-            .Error => return ("●", palette.composer_stop)
-            .Ready | .Running => return ("●", palette.status_awaiting_input)
-            _ => ()
-        }
-    }
-    ("·", palette.subtle)
-}
-
-// --- Main panel ---
-
-fn session_label(status: orchestration.SessionStatus) -> str {
-    match status {
-        .Idle => "idle"
-        .Starting => "starting"
-        .Running => "working"
-        .Ready => "ready"
-        .Interrupted => "interrupted"
-        .Stopped => "stopped"
-        .Error => "error"
-    }
-}
-
-fn header_lines(app: AppState, width: u64, height: u64) -> Vec<Line> {
-    let palette = app.palette
-    let (title, subtitle, toolbar) = match app.active_thread() {
-        .Some(thread) => {
-            let status = if thread.session is .Some(s) { session_label(s.status) } else { "idle" }
-            (
-                plain(present.truncate_title(thread.title, sub_sat(width, 20))),
-                "${provider_icon(thread.provider)} ${plain(app.instance_title(thread.instance))} · ${thread.model} · ${app.shown_runtime(thread).label()} · $status",
-                TOOLBAR_GLYPHS.clone(),
-            )
-        }
-        .None => ("b1code", "Select or create a thread to begin", "")
-    }
-    let diff_button = Span {
-        text: if app.active_thread().is_some() { "$DIFF_GLYPH  " } else { "" },
-        fg: if app.diff.open { palette.text } else { palette.muted },
-        hit: .Diff(.Toggle),
-    }
-    let lines: Vec<Line> = [
-        Line { spans: [Span { text: title, fg: palette.text, bold: true }, span("  ", palette.muted), span(toolbar, palette.muted), diff_button] },
-        line_of(span(subtitle, palette.muted)),
-        line_of(span(std.text.repeat("─", width), palette.divider)),
-    ]
-    fit_block(lines, width, height, palette.main)
-}
+// --- Timeline ---
 
 fn message_line(at: u64, now: u64, palette: present.Palette, right: bool) -> Line {
     Line { spans: [span(relative_time(at, now), palette.subtle)], right }
 }
 
 fn user_message_lines(message: orchestration.Message, width: u64, now: u64, palette: present.Palette, mut lines: Vec<Line>) {
-    let bubble_width = std.num.max(width * 82 / 100, 8)
+    let bubble_width = std.num.max(width * 80 / 100, 8)
     sent_image_lines(message, bubble_width, palette, mut lines)
-    let paragraphs: Vec<str> = if message.text.is_empty() { [] } else { plain(message.text).split("\n") }
-    for paragraph in paragraphs {
-        for row in wrap_cells(paragraph, bubble_width) {
-            lines.push(Line { spans: [Span { text: " $row ", fg: palette.text, bg: palette.surface_user }], right: true })
-        }
+    let rows: Vec<Line> = []
+    if !message.text.is_empty() { markdown_lines(message.text, palette.text, sub_sat(bubble_width, 2), palette, mut rows) }
+    // The bubble is as wide as its longest row.
+    let widest: u64 = 0
+    for row in rows { widest = std.num.max(widest, row.spans.fold(0) { n: u64, s => n + cells(s.text) }) }
+    for row in rows {
+        let spans: Vec<Span> = [Span { text: " ", bg: palette.surface_user }]
+        for s in fit_line(row, widest, palette.surface_user).spans { spans.push(s.clone()) }
+        spans.push(Span { text: " ", bg: palette.surface_user })
+        lines.push(Line { spans, right: true })
     }
     lines.push(message_line(message.created_at, now, palette, true))
     lines.push(blank_line())
@@ -306,70 +209,44 @@ fn user_message_lines(message: orchestration.Message, width: u64, now: u64, pale
 
 fn assistant_message_lines(
     message: orchestration.Message,
-    kind: provider.ProviderKind,
     width: u64,
     now: u64,
     palette: present.Palette,
     mut lines: Vec<Line>,
 ) {
-    let caret = if message.streaming { "  ▌" } else { "" }
-    lines.push(line_of(Span {
-        text: "${provider_icon(kind)} ${kind.display_name()}$caret",
-        fg: provider_color(kind, palette),
-        bold: true,
-    }))
-    for segment in present.parse_message_markdown_segments(plain(message.text)) {
-        match segment {
-            .Markdown { content } => {
-                for raw in content.lines() {
-                    for row in wrap_cells(raw, width) { lines.push(line_of(span(row, palette.text))) }
-                }
-            }
-            .Code { content, language } => {
-                lines.push(line_of(Span {
-                    text: " ${language.clone() ?? "code"} ",
-                    fg: palette.code_block_language,
-                    bg: palette.code_block_bg,
-                }))
-                code_lines(content, language, width, palette, mut lines)
-            }
-        }
-    }
+    markdown_lines(message.text, palette.text, width, palette, mut lines)
     lines.push(message_line(message.created_at, now, palette, false))
     lines.push(blank_line())
 }
 
-fn activity_lines(activity: orchestration.Activity, width: u64, palette: present.Palette, mut lines: Vec<Line>) {
-    let entry = present.WorkLogEntry { label: activity.summary.clone(), tone: .Some(activity.tone.clone()) }
-    let color = if activity.tone == "error" { palette.work_entry_error_accent } else { palette.muted }
-    let icon = present.resolve_work_entry_icon(entry)
-    for paragraph in plain(activity.summary).split("\n") {
-        for row in wrap_cells(paragraph, sub_sat(width, 2)) {
-            lines.push(Line { spans: [span("$icon ", color), span(row, palette.muted)] })
-            icon = " "
-        }
-    }
-}
-
 /// A timeline entry: which list it is in, and where.
 @derive(Copy)
-enum TimelineItem { Message(u64), Activity(u64) }
+enum TimelineItem { Message(u64), Plan(u64), Activity(u64) }
 
-/// Messages and activities of a thread, interleaved by creation time.
+/// Messages, plans and tool calls of a thread, interleaved by creation time.
 fn build_timeline_lines(thread: orchestration.Thread, width: u64, now: u64, palette: present.Palette) -> Vec<Line> {
     let items: Vec<(u64, TimelineItem)> = []
     for i in 0..thread.messages.len() { items.push((thread.messages[i].created_at, .Message(i))) }
-    for i in 0..thread.activities.len() { items.push((thread.activities[i].created_at, .Activity(i))) }
+    for i in 0..thread.plans.len() { items.push((thread.plans[i].created_at, .Plan(i))) }
+    for i in 0..thread.activities.len() {
+        if shows_activity(thread, thread.activities[i]) { items.push((thread.activities[i].created_at, .Activity(i))) }
+    }
     items.sort_by_key { item => item.0 }
 
     let lines: Vec<Line> = []
+    let after_activity = false
     for item in items {
+        // Tool calls stand together, a row apart from what follows.
+        let is_activity = item.1 is .Activity(_)
+        if after_activity && !is_activity { lines.push(blank_line()) }
+        after_activity = is_activity
         match item.1 {
+            .Plan(i) => plan_lines(thread.plans[i], width, now, palette, mut lines)
             .Message(i) => {
                 let message = thread.messages[i]
                 match message.role {
                     .User => user_message_lines(message, width, now, palette, mut lines)
-                    .Assistant => assistant_message_lines(message, thread.provider, width, now, palette, mut lines)
+                    .Assistant => assistant_message_lines(message, width, now, palette, mut lines)
                     .System => {
                         for paragraph in plain(message.text).split("\n") {
                             for row in wrap_cells(paragraph, width) { lines.push(line_of(span(row, palette.subtle))) }
@@ -377,109 +254,157 @@ fn build_timeline_lines(thread: orchestration.Thread, width: u64, now: u64, pale
                     }
                 }
             }
-            .Activity(i) => activity_lines(thread.activities[i], width, palette, mut lines)
+            .Activity(i) => lines.push(activity_line(thread.activities[i], width, palette))
         }
     }
     lines
 }
 
-/// The splash when the pane has room for it, otherwise just the caption.
-fn empty_lines(caption: str, width: u64, height: u64, palette: present.Palette) -> Vec<Line> {
-    let splash = splash_lines(width, height, caption, palette)
-    if splash.is_empty() { [line_of(span(caption, palette.subtle))] } else { splash }
-}
-
-/// The visible part of the timeline, `height` rows with a one-cell margin on each side. Clamps
-/// the scroll offset to the content.
+/// The visible part of the timeline, `height` rows with its margins (frame.blood). Clamps the scroll
+/// offset to the content. An empty thread shows nothing, as in t1code.
 fn timeline_block(mut app: AppState, width: u64, height: u64, now: u64) -> Vec<Line> {
     let palette = app.palette
-    let inner = sub_sat(width, 2)
+    let inner = pane_cells(width)
     let lines: Vec<Line> = match app.active_thread() {
         .Some(thread) => {
-            if thread.messages.is_empty() && thread.activities.is_empty() {
-                empty_lines("Ask anything to get started.", inner, height, palette)
-            } else {
-                build_timeline_lines(thread, inner, now, palette)
-            }
+            let rows = waiting_lines(app, inner)
+            rows.append_move(build_timeline_lines(thread, inner, now, palette))
+            rows
         }
-        .None => empty_lines("No thread selected.", inner, height, palette)
+        .None => []
     }
-    let bottom = sub_sat(lines.len(), height)
+    // The blank row after the last message is the pane's own margin.
+    while !lines.is_empty() && lines[lines.len() - 1].spans.is_empty() { let _ = lines.pop() catch { _ => break } }
+    let bottom = sub_sat(lines.len(), pane_rows(height))
     let following = app.timeline_scroll >= app.timeline_bottom
     app.timeline_scroll = if following { bottom } else { std.num.min(app.timeline_scroll, bottom) }
     app.timeline_bottom = bottom
-
-    let block: Vec<Line> = []
-    for row in 0..height {
-        let at = app.timeline_scroll + row
-        let spans: Vec<Span> = [span(" ", palette.text)]
-        if at < lines.len() {
-            for s in fit_line(lines[at], inner, palette.main).spans { spans.push(s.clone()) }
-        }
-        block.push(fit_line(Line { spans }, width, palette.main))
-    }
-    block
+    scrolled_pane(lines, app.timeline_scroll, width, height, palette)
 }
 
 // --- Composer ---
 
-fn composer_height(app: AppState, width: u64) -> u64 {
-    4 + image_chips(app, sub_sat(width, 2)).len() + std.num.min(std.num.max(app.composer.lines().len(), 1), 6)
+/// Rows of text without and with a long draft, and the cells between the box and its content.
+const COMPOSER_MIN_ROWS: u64 = 3
+const COMPOSER_MAX_ROWS: u64 = 6
+const COMPOSER_PADDING: u64 = 2
+/// Two borders, three blank rows, the controls and the margin below.
+const COMPOSER_FRAME_ROWS: u64 = 7
+
+/// Cells of the composer's content in a main area of `width`.
+fn composer_cells(width: u64) -> u64 { sub_sat(width, 2 * (FRAME_INSET + 1 + COMPOSER_PADDING)) }
+
+fn composer_text_rows(app: AppState, width: u64) -> u64 {
+    std.num.clamp(draft_rows(app.composer, sub_sat(composer_cells(width), 1)).len(), COMPOSER_MIN_ROWS, COMPOSER_MAX_ROWS)
 }
 
-fn composer_lines(app: AppState, width: u64, height: u64) -> Vec<Line> {
+/// The rows of the composer with its margin; a low window takes some away.
+fn composer_height(app: AppState, width: u64) -> u64 {
+    COMPOSER_FRAME_ROWS + composer_top(app, composer_cells(width)).len() + composer_text_rows(app, width)
+}
+
+/// What stands over the composer's text: a question, or the plan's hint and the attached images.
+fn composer_top(app: AppState, width: u64) -> Vec<Line> {
+    if app.question_index().is_some() { return question_lines(app, width) }
+    let rows: Vec<Line> = []
+    if app.asks_about_plan() {
+        rows.push(line_of(span(" $PLAN_READY", app.palette.text)))
+        rows.push(blank_line())
+    }
+    rows.append_move(image_chips(app, width))
+    rows
+}
+
+fn composer_placeholder(app: AppState) -> str {
+    if app.question_index().is_some() { "Type your own answer, or leave this blank to use the selected option" }
+    else if app.asks_about_plan() { "Add feedback to refine the plan, or leave this blank to implement it" }
+    else { COMPOSER_PLACEHOLDER.clone() }
+}
+
+fn composer_lines(mut app: AppState, width: u64, height: u64) -> Vec<Line> {
     let palette = app.palette
     let focused = app.focus == .Composer
     let border = if focused { palette.composer_border } else { palette.composer_border_muted }
-    let inner = sub_sat(width, 2)
-    let chips = image_chips(app, inner)
-    // A low window still shows one row of text.
-    let chip_rows = std.num.min(chips.len(), sub_sat(height, 4))
-    let text_rows = sub_sat(height, 3 + chip_rows)
+    let inner = composer_cells(width)
+    let chips = composer_top(app, inner)
+    let frame = composer_frame(height, composer_height(app, width), composer_text_rows(app, width))
+    let box_rows = height - (if frame.margin { 1 } else { 0 })
+    // Two borders, the controls and the blank rows.
+    let fixed = 3 + (if frame.over { 1 } else { 0 }) + (if frame.between { 1 } else { 0 }) + (if frame.under { 1 } else { 0 })
+    let chip_rows = std.num.min(chips.len(), sub_sat(box_rows, fixed + frame.text_rows))
+    let text_rows = sub_sat(box_rows, fixed + chip_rows)
 
     let text: Vec<Line> = []
     if app.composer.is_empty() {
-        text.push(line_of(span(COMPOSER_PLACEHOLDER, palette.subtle)))
+        for row in wrap_cells(composer_placeholder(app), std.num.max(inner, 1)) { text.push(line_of(span(row, palette.subtle))) }
     } else {
-        let shown = if focused { "${plain(app.composer)}$CARET" } else { plain(app.composer) }
-        for paragraph in shown.split("\n") {
-            for row in wrap_cells(paragraph, inner) { text.push(line_of(span(row, palette.text))) }
-        }
+        text = draft_lines(mut app, inner, text_rows)
     }
-    // Keep the end of the draft, where the caret is, in view.
-    let skip = sub_sat(text.len(), text_rows)
     let body: Vec<Line> = []
+    if frame.over { body.push(blank_line()) }
     for row in 0..chip_rows { body.push(chips[row].clone()) }
     for row in 0..text_rows {
-        body.push(if skip + row < text.len() { text[skip + row].clone() } else { blank_line() })
+        body.push(if row < text.len() { text[row].clone() } else { blank_line() })
     }
+    if frame.between { body.push(blank_line()) }
     body.push(composer_controls(app, inner))
-    boxed(.None, body, width, height, border, palette.composer_panel)
+    if frame.under { body.push(blank_line()) }
+
+    let box_width = sub_sat(width, 2 * FRAME_INSET)
+    let padded = body.map { line =>
+        let spans: Vec<Span> = [Span { text: std.text.repeat(" ", COMPOSER_PADDING) }]
+        for s in line.spans { spans.push(s.clone()) }
+        Line { spans, hit: line.hit.clone() }
+    }
+    let rows = boxed(.None, padded, box_width, box_rows, border, palette.composer_panel)
+    let bottom_row = workspace_border(app, box_width, border, palette.composer_panel)
+    if bottom_row is .Some(row) && box_rows > 1 { rows[box_rows - 1] = row.clone() }
+    let lines = inset_lines(rows, width, palette.main)
+    if frame.margin { lines.push(fit_line(blank_line(), width, palette.main)) }
+    lines
+}
+
+/// A control of the composer's bottom row, as in t1code: an icon, and a label while there is room.
+fn control(icon: str, label: str, labelled: bool, color: ui.tokens.PackedColor, move hit: Hit) -> Span {
+    Span { text: if labelled { " $icon $label " } else { " $icon " }, fg: color, hit }
 }
 
 fn composer_controls(app: AppState, width: u64) -> Line {
     let palette = app.palette
-    let spans: Vec<Span> = [
-        span("${provider_icon(app.draft_provider)} ", provider_color(app.draft_provider, palette)),
-        Span { text: app.draft_model.clone(), fg: palette.muted, hit: .Model },
-    ]
+    let layout = app.layout()
+    let named = layout.show_composer_model_label
+    let icon = span(" ${provider_icon(app.draft_provider)}", provider_color(app.draft_provider, palette))
+    icon.hit = .Model
     // The icon tells the provider; a name of the instance's own tells more.
     let instance = app.instance_title(app.draft_instance)
-    if instance != app.draft_provider.display_name() {
-        spans[1] = Span { text: "${take_cells(plain(instance), 20)} · ${app.draft_model}", fg: palette.muted, hit: .Model }
+    let model = if instance == app.draft_provider.display_name() { app.draft_model_name() } else { "${take_cells(plain(instance), 20)} · ${app.draft_model_name()}" }
+    let spans: Vec<Span> = [icon, Span { text: if named { " $model " } else { " " }, fg: palette.muted, hit: .Model }]
+    let divider = span(" │ ", palette.border)
+    let effort = app.shown_effort()
+    if !effort.is_empty() {
+        if layout.show_composer_dividers { spans.push(divider.clone()) }
+        let glyph = if app.draft_provider == .ClaudeAgent { "\u{f06a9}" } else { "\u{f051f}" }
+        spans.push(control(glyph, effort_label(effort), layout.show_composer_traits_label, palette.muted, .Effort))
     }
-    if app.draft_interaction == .Plan {
-        spans.push(span(" │ ", palette.border))
-        spans.push(span("Plan", palette.status_plan_ready))
-    }
-    spans.push(span(" │ ", palette.border))
+    let labels = layout.show_composer_mode_labels
+    if layout.show_composer_dividers { spans.push(divider.clone()) }
+    spans.push(match app.draft_interaction {
+        .Default => control("\u{f0369}", "Chat", labels, palette.muted, .Interaction)
+        .Plan => control("\u{f0a16}", "Plan", labels, palette.text, .Interaction)
+    })
+    if layout.show_composer_dividers { spans.push(divider) }
     spans.push(match app.draft_runtime {
-        .FullAccess => Span { text: "Full access", fg: palette.muted, hit: .Runtime }
-        .ApprovalRequired => Span { text: "Approval", fg: palette.warning, hit: .Runtime }
+        .FullAccess => control("\u{f033e}", "Full access", labels, palette.muted, .Runtime)
+        .ApprovalRequired => control("\u{f033d}", "Approval", labels, palette.text, .Runtime)
     })
 
+    if app.question_index() is .Some(i) {
+        let controls = fit_line(Line { spans }, sub_sat(width, 6), palette.composer_panel)
+        for s in question_buttons(app, i) { controls.spans.push(s.clone()) }
+        return controls
+    }
     // Send / stop button.
-    let (glyph, bg) = if app.is_streaming() { (STOP_GLYPH, palette.composer_stop) } else { (SEND_GLYPH, palette.composer_send) }
+    let (glyph, bg) = if app.sends_stop() { (STOP_GLYPH, palette.composer_stop) } else { (SEND_GLYPH, palette.composer_send) }
     let left = fit_line(Line { spans }, sub_sat(width, 3), palette.composer_panel)
     left.spans.push(Span { text: " $glyph ", fg: palette.selected_text, bg, bold: true, hit: .Send })
     left
@@ -487,7 +412,7 @@ fn composer_controls(app: AppState, width: u64) -> Line {
 
 /// The slash-command menu floating above the composer.
 fn draw_slash_menu(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, main_x: u64, composer_y: u64, main_width: u64) {
-    let .Some(menu) = input.resolve_slash_command_menu(app.composer, true, app.is_streaming(), .None) else { return }
+    let .Some(menu) = input.resolve_slash_command_menu(app.composer, true, app.approval.is_some(), .None) else { return }
     if menu.items.is_empty() { return }
     let palette = app.palette
     let height = std.num.min(menu.items.len() + 2, composer_y)
@@ -517,111 +442,13 @@ fn draw_slash_menu(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, ma
     draw_popup(mut v, "slash-menu", popup, main_x + 2, composer_y - height, width)
 }
 
-// --- Status bar + overlays ---
+// --- Overlays ---
 
-fn status_line(app: AppState, width: u64) -> Line {
-    let palette = app.palette
-    let focus = match app.focus {
-        .Projects => "projects"
-        .Threads => "threads"
-        .Composer => "composer"
-        .Timeline => "timeline"
-        .Diff => "diff"
-        .Terminal => "terminal"
-        .View => "view"
-    }
-    let source = if app.provider_is_real() { "live" } else { "demo" }
-    // A failure reason can span lines; the bar has one row.
-    let left = plain(app.status.clone() ?? (if app.focus == .Projects || app.focus == .Threads { SIDEBAR_STATUS } else if app.focus == .Diff { DIFF_STATUS } else if app.focus == .View { VIEW_STATUS } else { DEFAULT_STATUS })).replace("\n", " ")
-    let login = app.instance_login(app.draft_instance)
-    let right = if app.remote.describe() is .Some(server) { "  server $server · $focus " } else { "  $login · $source · $focus " }
-    // The hint or message gives way to the provider part, but keeps at least half of the bar.
-    let left_width = std.num.max(sub_sat(width, cells(right)), width / 2)
-    let line = Line { spans: [span(take_cells(" $left", left_width), palette.muted), span(right, palette.subtle)] }
-    fit_line(line, width, palette.footer)
-}
-
-/// The top-left corner that centers a popup, a third of the way down.
+/// The top-left corner that centers a dialog.
 fn popup_origin(popup_width: u64, popup_height: u64, width: u64, height: u64) -> (u64, u64) {
-    (sub_sat(width, popup_width) / 2, sub_sat(height, popup_height) / 3)
-}
-
-fn draw_command_palette(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
-    let palette = app.palette
-    let actions = filtered_palette_for(app.command_palette_query)
-    let width = std.num.min(60, screen_width)
-    let height = std.num.min(actions.len() + 4, screen_height)
-
-    let lines: Vec<Line> = [
-        Line {
-            spans: [
-                span("❯ ", palette.accent),
-                span(plain(app.command_palette_query), palette.text),
-                span(CARET, palette.cursor),
-            ],
-        },
-        blank_line(),
-    ]
-    // Keep the selected action on screen: the border and the input take four rows.
-    let room = sub_sat(height, 4)
-    let first = sub_sat(app.command_palette_index + 1, room)
-    for i in first..actions.len() {
-        let text = "  ${actions[i].label}"
-        let row = line_of(if i == app.command_palette_index {
-            Span { text, fg: palette.selected_text, bg: palette.selection, bold: true }
-        } else {
-            span(text, palette.muted)
-        })
-        row.hit = .PaletteItem(i)
-        lines.push(row)
-    }
-    if actions.is_empty() { lines.push(line_of(span("  no matching commands", palette.subtle))) }
-
-    let popup = boxed(.Some(span(" Command Palette ", palette.accent)), lines, width, height, palette.accent, palette.popup)
-    let (x, y) = popup_origin(width, height, screen_width, screen_height)
-    app.hits.add_popup(popup, x, y)
-    draw_popup(mut v, "command-palette", popup, x, y, width)
+    (sub_sat(width, popup_width) / 2, sub_sat(height, popup_height) / 2)
 }
 
 // Fits the longest label, "OpenCode not installed", with its icon.
 const PICKER_PROVIDER_COLUMNS: u64 = 27
 
-fn draw_model_picker(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
-    let palette = app.palette
-    let catalog = app.catalog()
-    let width = std.num.min(64, screen_width)
-    let height = std.num.min(14, screen_height)
-    // A narrow popup cuts the login short rather than the model names.
-    let provider_columns: u64 = if width < 64 { 18 } else { PICKER_PROVIDER_COLUMNS }
-
-    let models = if app.model_picker_provider < catalog.len() { catalog[app.model_picker_provider].models.clone() } else { [] }
-    let lines: Vec<Line> = []
-    for i in 0..std.num.max(catalog.len(), models.len()) {
-        let left = blank_line()
-        if i < catalog.len() {
-            let kind = catalog[i].kind
-            let text = " ${provider_icon(kind)} ${plain(app.instance_login(catalog[i].instance))} "
-            left = line_of(if i == app.model_picker_provider {
-                Span { text, fg: palette.selected_text, bg: palette.selection, bold: true }
-            } else {
-                span(text, palette.muted)
-            })
-            left.hit = .PickerProvider(i)
-        }
-        let row = fit_line(left, provider_columns, palette.popup)
-        if i < models.len() {
-            row.spans.push(if i == app.model_picker_model {
-                Span { text: "❯ ${models[i].name}", fg: palette.accent, bold: true, hit: .PickerModel(i) }
-            } else {
-                Span { text: "  ${models[i].name}", fg: palette.muted, hit: .PickerModel(i) }
-            })
-        }
-        lines.push(row)
-    }
-
-    let title = span(" Model Picker  ←/→ provider · ↑/↓ model · Enter ", palette.accent)
-    let popup = boxed(.Some(title), lines, width, height, palette.accent, palette.popup)
-    let (x, y) = popup_origin(width, height, screen_width, screen_height)
-    app.hits.add_popup(popup, x, y)
-    draw_popup(mut v, "model-picker", popup, x, y, width)
-}

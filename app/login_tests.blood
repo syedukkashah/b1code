@@ -1,17 +1,15 @@
 namespace app
 
-test "a detected login shows in the status bar and the model picker" {
+test "a detected login shows in the model picker" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
         assert app.login("codex") == .Unknown
-        assert render_text(mut app, 120, 40).contains(" Codex · demo · composer")
         app.apply_provider_event(.LoginDetected { instance: "codex", status: .LoggedIn { plan: .Some("Free") } })
         app.apply_provider_event(.LoginDetected { instance: "claudeAgent", status: .LoggedOut })
         app.apply_provider_event(.LoginDetected { instance: "opencode", status: .NotInstalled })
-        assert render_text(mut app, 120, 40).contains(" Codex Free · demo · composer")
         app.run_command("modelPicker.toggle")
         let picker = render_text(mut app, 120, 40)
-        assert picker.contains("Claude not logged in")
+        assert picker.contains("Codex Free") && picker.contains("Claude not logged in")
         // Providers without an installed CLI are not offered.
         assert !picker.contains("OpenCode") && !picker.contains("Cursor")
     }

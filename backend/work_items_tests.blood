@@ -1,0 +1,33 @@
+namespace backend
+
+test "shell wrappers are taken off log rows" {
+    assert unwrap_shell("/bin/zsh -lc 'git status --short'") == "git status --short"
+    assert unwrap_shell("bash -c ls") == "ls"
+    assert unwrap_shell(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -Command "Get-Item a""#) == "Get-Item a"
+    assert unwrap_shell("cmd.exe /c dir") == "dir"
+    assert unwrap_shell("cargo test") == "cargo test"
+    assert unwrap_shell("bash") == "bash"
+    assert unwrap_shell("\"open") == "\"open"
+    assert unwrap_shell("  ") == ""
+}
+
+test "claude tools get t1code's titles and kinds" {
+    let bash = claude_work_item("Bash", std.json.Value.parse(r#"{"command":"ls -la"}"#)?)
+    assert bash == provider.WorkItem { title: "Command run", item_type: "command_execution", command: "ls -la", detail: "Bash: ls -la" }
+    let read = claude_work_item("Read", std.json.Value.parse(r#"{"file_path":"a"}"#)?)
+    assert read == provider.WorkItem { title: "Tool call", item_type: "dynamic_tool_call", detail: r#"Read: {"file_path":"a"}"# }
+    assert claude_item_type("Edit") == "file_change"
+    assert claude_item_type("mcp__x__y") == "mcp_tool_call"
+    assert claude_item_type("Task") == "collab_agent_tool_call"
+    assert claude_item_type("WebSearch") == "web_search"
+    assert claude_request_kind("Read") == "file-read"
+    assert claude_request_kind("Write") == "file-change"
+    assert claude_request_kind("Bash") == "command"
+    assert claude_request_kind("mcp__x__y") == "command"
+}
+
+test "codex items get t1code's titles" {
+    let change = std.json.Value.parse(r#"{"type":"fileChange","changes":[{"path":"a.ts"},{"path":"b.ts"},{"path":"a.ts"}]}"#)?
+    assert codex_work_item(change) == .Some(provider.WorkItem { title: "File change", item_type: "file_change", files: ["a.ts", "b.ts"] })
+    assert codex_work_item(std.json.Value.parse(r#"{"type":"reasoning","summary":["x"]}"#)?).is_none()
+}

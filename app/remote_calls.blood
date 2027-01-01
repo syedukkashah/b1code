@@ -1,0 +1,247 @@
+// What server mode asks a T3 Code server besides its state and diffs: files for the `@` menu, its
+// endpoints, a fresh provider check. Also the questions its agents ask, and images for a turn. The
+// requests are in t1code `packages/contracts/src/{ws,project,remoteAccess,environment}.ts`.
+namespace app
+
+const MAX_SERVER_FILES: u64 = 20
+/// The server takes no longer search text.
+const MAX_SERVER_QUERY_BYTES: u64 = 256
+
+/// What an answer is for.
+@derive(Copy, Eq, Show)
+enum CallKind { Files, Endpoints, Providers, ShellOpen, Shell }
+
+@derive(Copy, Eq, Show)
+struct CallTag { kind: CallKind, id: u64 = 0 }
+
+/// A way to reach the server. Ported from `AdvertisedEndpoint`.
+@derive(Eq, Show)
+struct RemoteEndpoint { label: str, http: str, ws: str, reach: str, status: str, hosted: str, desktop: str }
+
+/// What the server says it is. Ported from `ExecutionEnvironmentDescriptor`.
+@derive(Eq, Show)
+struct RemoteEnvironment { id: str, label: str, platform: str, version: str, worktrees: bool }
+
+@derive(Eq, Show)
+struct RemoteQuestions { thread_id: str, request_id: str, questions: Vec<provider.Question> }
+
+fn AppState.call_server(mut app: AppState, tag: CallTag, body: str) {
+    app.remote.jobs.push(.Call { session: app.remote.session, tag, body: body.clone() })
+}
+
+/// Ask what the Connections view shows.
+fn AppState.refresh_endpoints(mut app: AppState) {
+    if !app.remote.is_on() || app.remote.link.phase != .Online { return }
+    app.remote.link.endpoints_loading = true
+    app.call_server(CallTag { kind: .Endpoints }, "{\"_tag\":\"server.getAdvertisedEndpoints\"}")
+}
+
+/// Ask the server to look at its provider CLIs again. It then announces the result to every client.
+fn AppState.refresh_server_providers(mut app: AppState) {
+    if app.remote.link.phase == .Online { app.call_server(CallTag { kind: .Providers }, "{\"_tag\":\"server.refreshProviders\"}") }
+}
+
+/// Look for files of the server's project. Returns false when it cannot be asked.
+fn AppState.search_server_files(mut app: AppState, id: u64, root: str, query: str) -> bool {
+    // The server wants some text; `.` is in nearly every path.
+    let text = if query.trim().is_empty() { "." } else { query.trim().clone() }
+    if app.remote.link.phase != .Online || root.is_empty() || text.len() > MAX_SERVER_QUERY_BYTES { return false }
+    app.call_server(CallTag { kind: .Files, id },
+        "{\"_tag\":\"projects.searchEntries\",\"cwd\":${std.json.encode(root)},\"query\":${std.json.encode(text)},\"limit\":$MAX_SERVER_FILES}")
+    true
+}
+
+/// The `result` of a server's answer.
+fn call_result(text: str) -> Option<std.json.Value> {
+    let root = std.json.Value.parse(text) catch { _ => return .None }
+    if root.get_view("result") is .Some(result) { .Some(result.to_owned()) } else { .None }
+}
+
+/// Paths for the menu; folders end with a slash, as the local search gives them.
+fn read_files(result: std.json.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(list) = result.get_view("entries") else { return found }
+    let i: u64 = 0
+    while list.at_view(i) is .Some(entry) {
+        i += 1
+        let path = payload_text(entry, "path")
+        // Text that would not survive the terminal is not a path to offer.
+        if path.is_empty() || plain(path) != path || path.contains("\n") { continue }
+        found.push(if payload_text(entry, "kind") == "directory" && !path.ends_with("/") { "$path/" } else { path })
+    }
+    found
+}
+
+fn read_endpoints(result: std.json.Value) -> Vec<RemoteEndpoint> {
+    let found: Vec<RemoteEndpoint> = []
+    let .Some(list) = result.get_view("endpoints") else { return found }
+    let i: u64 = 0
+    while list.at_view(i) is .Some(entry) {
+        i += 1
+        let (hosted, desktop) = if entry.get_view("compatibility") is .Some(c) {
+            (payload_text(c, "hostedHttpsApp"), payload_text(c, "desktopApp"))
+        } else { ("unknown", "unknown") }
+        found.push(RemoteEndpoint {
+            label: plain(payload_text(entry, "label")),
+            http: plain(payload_text(entry, "httpBaseUrl")),
+            ws: plain(payload_text(entry, "wsBaseUrl")),
+            reach: plain(payload_text(entry, "reachability")), status: plain(payload_text(entry, "status")), hosted: plain(hosted), desktop: plain(desktop),
+        })
+    }
+    found
+}
+
+/// The environment in the answer to `server.getConfig`.
+fn read_environment(text: str) -> Option<RemoteEnvironment> {
+    let .Some(result) = call_result(text) else { return .None }
+    let .Some(e) = result.get_view("environment") else { return .None }
+    let platform = if e.get_view("platform") is .Some(p) { "${payload_text(p, "os")}/${payload_text(p, "arch")}" } else { "unknown" }
+    let worktrees = if e.get_view("capabilities") is .Some(c) { flag(c, "repositoryIdentity") } else { false }
+    .Some(RemoteEnvironment {
+        id: plain(payload_text(e, "environmentId")), label: plain(payload_text(e, "label")),
+        platform: plain(platform), version: plain(payload_text(e, "serverVersion")), worktrees,
+    })
+}
+
+fn AppState.take_call_answer(mut app: AppState, tag: CallTag, answer: Result<str, str>) {
+    if tag.kind is .ShellOpen | .Shell { return app.take_shell_answer(tag.kind, tag.id, answer) }
+    let result: Option<std.json.Value> = if answer is .Ok(text) { call_result(text) } else { .None }
+    let problem: str = if answer is .Err(reason) { reason.clone() } else { "The server's answer was not understood." }
+    match tag.kind {
+        // A failed search ends the menu's "searching", and finds nothing.
+        .Files => app.apply_found_files(tag.id, if result is .Some(r) { read_files(r) } else { [] })
+        .Endpoints => {
+            app.remote.link.endpoints_loading = false
+            app.remote.link.endpoints_error = if result.is_some() { Option<str>.None } else { .Some(problem) }
+            if result is .Some(r) { app.remote.link.endpoints = read_endpoints(r) }
+        }
+        .ShellOpen | .Shell => ()
+        .Providers => if result.is_none() { app.status = .Some("⚠ ${app.remote.link.label}: $problem") }
+    }
+}
+
+// --- Questions ---
+
+/// The questions in the payload of a `user-input.requested` activity, or nothing if none can be shown.
+fn read_wire_questions(payload: std.json.Value) -> Vec<provider.Question> {
+    let found: Vec<provider.Question> = []
+    let .Some(list) = payload.get_view("questions") else { return found }
+    let i: u64 = 0
+    while list.at_view(i) is .Some(entry) {
+        i += 1
+        let options: Vec<provider.QuestionOption> = []
+        if entry.get_view("options") is .Some(offered) {
+            let o: u64 = 0
+            while offered.at_view(o) is .Some(option) {
+                o += 1
+                let label = payload_text(option, "label")
+                // An answer must be what the server offered: one that cannot be shown as it is, is left out.
+                if label.is_empty() || plain(label) != label { continue }
+                options.push(provider.QuestionOption { label, description: plain(payload_text(option, "description")) })
+            }
+        }
+        let id = payload_text(entry, "id")
+        if id.is_empty() || options.is_empty() { continue }
+        found.push(provider.Question {
+            id, header: plain(payload_text(entry, "header")), text: plain(payload_text(entry, "question")), options,
+        })
+    }
+    found
+}
+
+/// The open questions of a thread, oldest first. Ported from `derivePendingUserInputs`.
+fn open_questions_of(thread: WireThread) -> Vec<RemoteQuestions> {
+    let open: Vec<RemoteQuestions> = []
+    for activity in thread.activities {
+        let id = payload_text(activity.payload, "requestId")
+        if id.is_empty() { continue }
+        match activity.kind {
+            "user-input.requested" => {
+                let questions = read_wire_questions(activity.payload)
+                if questions.is_empty() { continue }
+                open.retain { q => q.request_id != id }
+                open.push(RemoteQuestions { thread_id: thread.id.clone(), request_id: id.clone(), questions })
+            }
+            "user-input.resolved" => open.retain { q => q.request_id != id }
+            "provider.user-input.respond.failed" => {
+                let reason = payload_text(activity.payload, "detail").lower()
+                if reason.contains("stale pending") || reason.contains("unknown pending") { open.retain { q => q.request_id != id } }
+            }
+            _ => ()
+        }
+    }
+    open
+}
+
+/// Whether questions come from a server: only local ones belong to a turn of this app.
+fn PendingQuestions.is_remote(q: PendingQuestions) -> bool { q.turn_id.is_empty() }
+
+/// Show the server's open questions, and close those that are settled.
+fn AppState.sync_remote_questions(mut app: AppState) {
+    let open = if app.remote.is_on() { app.remote.link.questions.clone() } else { [] }
+    let i: u64 = 0
+    while i < app.work.questions.len() {
+        let q = app.work.questions[i]
+        if q.is_remote() && !open.any({ o => o.request_id == q.id }) { app.close_questions(i) } else { i += 1 }
+    }
+    for o in open {
+        if app.remote.link.answered.contains(o.request_id) || app.work.questions.any({ q => q.id == o.request_id }) { continue }
+        app.ask_questions(o.thread_id, "", o.request_id, o.questions)
+    }
+}
+
+/// Send the answers given to a server's questions. Local ones stay for the turns.
+fn AppState.answer_remote_questions(mut app: AppState) needs { std.sys.Clock } {
+    for answer in std.mem.replace(mut app.work.question_answers, []) {
+        if !answer.turn_id.is_empty() {
+            app.work.question_answers.push(answer.clone())
+            continue
+        }
+        let .Some(i) = app.remote.link.questions.find_index({ q => q.request_id == answer.id }) else { continue }
+        if app.remote.link.phase != .Online {
+            app.status = .Some("⚠ Not connected: the answers were not sent")
+            continue
+        }
+        let command_id = "b1-${app.remote.client_id}-${app.remote.next_id()}"
+        app.remote.link.queued.push(wire_answers(app.remote.link.questions[i], answer.answers, command_id, now_ms()))
+        app.remote.link.answered.push(answer.id.clone())
+    }
+}
+
+fn wire_answers(asked: RemoteQuestions, answers: Vec<provider.Answer>, command_id: str, now: u64) -> str {
+    let given = WireObject {}
+    for a in answers { given.put(a.id, a.text) }
+    let o = WireObject {}
+    o.put("commandId", command_id)
+    o.put("type", "thread.user-input.respond")
+    o.put("threadId", asked.thread_id)
+    o.put("requestId", asked.request_id)
+    o.raw("answers", given.done())
+    o.put("createdAt", iso_time(now))
+    o.done()
+}
+
+// --- Images ---
+
+/// The images of a message as the server takes them: with their bytes, as it cannot read our files.
+fn wire_images(images: Vec<Attachment>) -> str {
+    let list: Vec<str> = []
+    for i in 0..images.len() {
+        let image = images[i]
+        let o = WireObject {}
+        o.put("type", "image")
+        o.put("name", image_file_name(image, i + 1))
+        o.put("mimeType", image.media_type)
+        o.raw("sizeBytes", "${image.bytes}")
+        o.put("dataUrl", "data:${image.media_type};base64,${image.data}")
+        list.push(o.done())
+    }
+    "[${std.text.join(list, ",")}]"
+}
+
+/// The file's name without our folders, or a made-up one.
+fn image_file_name(image: Attachment, number: u64) -> str {
+    let parts = image.path.replace("\\", "/").split("/")
+    let name = plain(parts[parts.len() - 1]).trim().clone()
+    if name.is_empty() || name.len() > 200 { "image-$number.png" } else { name }
+}

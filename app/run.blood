@@ -23,35 +23,6 @@ fn demo_app(move registry: backend.AdapterRegistry) -> AppState needs { std.sys.
     AppState.with_demo_data(move registry, cwd)
 }
 
-/// Runs queued turns one at a time until `turns` closes, streaming their events into `events`.
-fn run_turns(
-    turns: std.sync.Channel<PendingTurn>,
-    events: std.sync.Channel<backend.ProviderEvent>,
-    snapshots: SnapshotSetup,
-    diffs: std.sync.Channel<DiffReport>,
-) needs { backend.AgentProcess, backend.Approvals, backend.FallbackProvider, std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let recorder = TurnRecorder { setup: snapshots.clone() }
-    let sink = events.sink()
-    loop {
-        let turn = turns.recv() catch { _ => break }
-        let before = recorder.before(turn)
-        turn.adapter.start(turn.request, sink)
-        recorder.after(turn, before, diffs)
-    }
-    std.sync.Sink.release(move sink)
-}
-
-/// `run_turns` with the user behind `answers` to approve actions.
-fn run_asking_turns(
-    turns: std.sync.Channel<PendingTurn>,
-    events: std.sync.Channel<backend.ProviderEvent>,
-    answers: std.sync.Channel<ApprovalAnswer>,
-    snapshots: SnapshotSetup,
-    diffs: std.sync.Channel<DiffReport>,
-) needs { backend.AgentProcess, backend.FallbackProvider, std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    provide { UserApprovals(answers) } { run_turns(turns, events, snapshots, diffs) }
-}
-
 /// Send each detected login to the UI as it arrives, again for each registry in `changed`.
 fn report_logins(
     registry: backend.AdapterRegistry,
@@ -77,8 +48,8 @@ fn report_logins(
 ///
 /// The turns run on a worker task and their events come back through a channel that `tui.run`
 /// drains, so the UI keeps drawing and taking keys during a turn. Logins are detected on another
-/// task the same way. The terminal drawer's
-/// commands run on a third, and folder lookups and clones on two more. Quitting cancels all of them.
+/// task the same way, and folder lookups and clones run on two more. Quitting cancels all of them and
+/// ends the terminal drawer's shells.
 pub fn run_interactive() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
     terminal.HostSys, terminal.TermWakeCtlSys, backend.AgentProcess, backend.Approvals, backend.FallbackProvider, HeldKeys, Pty, PtyNews, terminal.TermWakeSys,
@@ -90,6 +61,8 @@ pub fn run_interactive() -> u8 needs {
     app.attach_settings(settings)
     app.attach_servers(input.resolve_tui_paths_from_process().home_dir, unique_id())
     app.attach_unread(input.resolve_tui_paths_from_process().home_dir)
+    app.attach_keybindings(input.resolve_tui_paths_from_process().home_dir)
+    app.attach_preferences(input.resolve_tui_paths_from_process().home_dir)
     // Capturing the mouse takes text selection from the terminal, which then needs Shift held (Option
     // in iTerm2, Fn in Terminal.app). `B1CODE_MOUSE=0` gives it back.
     let config = tui.RunConfig { title: "b1code", mouse: env_or("B1CODE_MOUSE", "1") != "0", tick_ms: TICK_MS }
@@ -100,8 +73,8 @@ pub fn run_interactive() -> u8 needs {
     defer std.sync.Channel.release(move events)
     let turns = std.sync.Channel.new<PendingTurn>(0)
     defer std.sync.Channel.release(move turns)
-    let answers = std.sync.Channel.new<ApprovalAnswer>(0)
-    defer std.sync.Channel.release(move answers)
+    let desk = std.sync.Mutex.new(DeskState {})
+    defer { let _ = std.sync.Mutex.into_inner(move desk) }
     app.attach_shells()
     let lookups = std.sync.Channel.new<LookupJob>(0)
     defer std.sync.Channel.release(move lookups)
@@ -138,9 +111,26 @@ pub fn run_interactive() -> u8 needs {
     defer std.sync.Channel.release(move copied)
     let copiers = copy_helpers(std.os.target(), images.system_root)
 
+    let branch_jobs = std.sync.Channel.new<BranchJob>(0)
+    defer std.sync.Channel.release(move branch_jobs)
+    let branch_names = std.sync.Channel.new<BranchNameJob>(0)
+    defer std.sync.Channel.release(move branch_names)
+    let branch_reports = std.sync.Channel.new<BranchReport>(0)
+    defer std.sync.Channel.release(move branch_reports)
+
+    let update_jobs = std.sync.Channel.new<UpdateJob>(0)
+    defer std.sync.Channel.release(move update_jobs)
+    let update_reports = std.sync.Channel.new<UpdateReport>(0)
+    defer std.sync.Channel.release(move update_reports)
+    let path_list = env_or("PATH", "")
+    let editor_jobs = std.sync.Channel.new<EditorJob>(0)
+    defer std.sync.Channel.release(move editor_jobs)
+    let editor_reports = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move editor_reports)
+
     let waker = wake.waker()
     let status = scope {
-        let worker = fork { run_asking_turns(turns, events, answers, snapshots, diff_reports) }
+        let worker = fork { run_turns(turns, desk, events, snapshots, diff_reports) }
         let logins = fork { report_logins(registry, changed, events) }
         let shells = fork { watch_terminals(waker, events) }
         let lookup = fork { run_lookups(projects, lookups, found) }
@@ -149,6 +139,10 @@ pub fn run_interactive() -> u8 needs {
         let remote = fork { run_remote(remote_jobs, remote_reports) }
         let differ = fork { run_diffs(snapshots, diff_jobs, diff_reports) }
         let copier = fork { run_copies(copiers, copy_jobs, copied) }
+        let brancher = fork { run_branch_jobs(snapshots, branch_jobs, branch_reports) }
+        let namer = fork { run_branch_names(snapshots, branch_names, branch_reports) }
+        let updater = fork { provide { http.ClientFetch(http.ClientFetchConfig.default()), NpmRegistry } { run_provider_updates(path_list, update_jobs, update_reports) } }
+        let opener = fork { run_editor_jobs(path_list, editor_jobs, editor_reports) }
         let status = tui.run(
             mut rt, mut app, config, wake, events,
             { mut app, mut v =>
@@ -156,21 +150,31 @@ pub fn run_interactive() -> u8 needs {
                 if app.drain_projects(found) { app.save() }
                 app.drain_images(loaded)
                 app.drain_remote(remote_reports)
+                app.pump_server_terminals()
+                app.send_remote_requests(remote_jobs)
                 app.sync_diff(diff_jobs, diff_reports, remote_jobs)
+                app.reload_keybindings()
+                app.sync_provider_updates(update_jobs, update_reports)
                 app.drain_copies(copied)
+                app.sync_editor(editor_jobs, editor_reports)
+                if app.sync_workspace(branch_jobs, branch_names, branch_reports) {
+                    app.save()
+                    app.send_turn_requests(turns, desk)
+                }
                 draw(mut app, mut v)
             },
             { mut app, move event =>
                 if is_terminal_news(event) { return .Redraw }
                 app.apply_provider_event(event)
                 app.save()
-                send_approval_answer(mut app, answers)
+                app.send_turn_requests(turns, desk)
                 .Redraw
             },
             { mut app, event, bytes =>
-                let action = on_terminal_event(mut app, event, bytes, turns, answers)
+                let action = on_terminal_event(mut app, event, bytes, turns, desk)
                 app.save()
                 app.save_settings()
+                app.save_preferences()
                 app.send_recheck(changed)
                 app.send_project_requests(lookups, clones, stop_clone)
                 app.send_image_requests(image_jobs)
@@ -183,7 +187,7 @@ pub fn run_interactive() -> u8 needs {
             },
         )
         // A worker waiting for an answer gets a no.
-        std.sync.Channel.close(answers)
+        desk_close(desk)
         std.sync.Channel.close(changed)
         std.sync.Channel.close(turns)
         std.sync.Channel.close(events)
@@ -199,6 +203,13 @@ pub fn run_interactive() -> u8 needs {
         std.sync.Channel.close(remote_reports)
         std.sync.Channel.close(copy_jobs)
         std.sync.Channel.close(copied)
+        std.sync.Channel.close(branch_jobs)
+        std.sync.Channel.close(branch_names)
+        std.sync.Channel.close(branch_reports)
+        std.sync.Channel.close(update_jobs)
+        std.sync.Channel.close(update_reports)
+        std.sync.Channel.close(editor_jobs)
+        std.sync.Channel.close(editor_reports)
         std.tasks.Task.cancel(move worker)
         std.tasks.Task.cancel(move logins)
         std.tasks.Task.cancel(move shells)
@@ -208,6 +219,10 @@ pub fn run_interactive() -> u8 needs {
         std.tasks.Task.cancel(move remote)
         std.tasks.Task.cancel(move differ)
         std.tasks.Task.cancel(move copier)
+        std.tasks.Task.cancel(move brancher)
+        std.tasks.Task.cancel(move namer)
+        std.tasks.Task.cancel(move updater)
+        std.tasks.Task.cancel(move opener)
         status
     }
     // Nothing refers to the copies of images that were not sent.
@@ -230,10 +245,17 @@ fn AppState.send_recheck(mut app: AppState, changed: std.sync.Channel<backend.Ad
     let _ = changed.try_send(app.registry.clone())
 }
 
-fn send_approval_answer(mut app: AppState, answers: std.sync.Channel<ApprovalAnswer>) needs { std.sys.Clock } {
-    if app.remote.is_on() { return app.answer_remote_approval() }
+/// Pass on what the last event asked of the turns: stops first, then answers, then a new turn.
+fn AppState.send_turn_requests(mut app: AppState, turns: std.sync.Channel<PendingTurn>, desk: view std.sync.Mutex<DeskState>) needs { std.sys.Clock } {
+    for turn_id in std.mem.replace(mut app.work.stops, []) { desk_stop(desk, turn_id) }
+    // An answer without a turn id is for a server's request. Local turns go on while one is shown.
+    let local = if app.approval_answer is .Some(answer) { !answer.turn_id.is_empty() } else { false }
+    if local && app.take_approval_answer() is .Some(answer) { desk_answer(desk, answer) }
+    if app.remote.is_on() { app.answer_remote_questions() }
+    for answer in std.mem.replace(mut app.work.question_answers, []) { desk_answer_questions(desk, answer) }
+    if app.remote.is_on() { app.answer_remote_approval() }
     // The channel is unbounded and closes only after the loop ends.
-    if app.take_approval_answer() is .Some(answer) { let _ = answers.try_send(answer) }
+    if app.take_pending() is .Some(turn) { let _ = turns.try_send(turn.clone()) }
 }
 
 fn on_terminal_event(
@@ -241,7 +263,7 @@ fn on_terminal_event(
     event: terminal.Event,
     bytes: [u8],
     turns: std.sync.Channel<PendingTurn>,
-    answers: std.sync.Channel<ApprovalAnswer>,
+    desk: view std.sync.Mutex<DeskState>,
 ) -> tui.Action needs { std.sys.Clock, HeldKeys } {
     if key_from_event(event) is .Some(key) {
         let (shift, ctrl, alt) = held_modifiers()
@@ -256,11 +278,7 @@ fn on_terminal_event(
     } else {
         return .None
     }
-    send_approval_answer(mut app, answers)
-    if app.take_pending() is .Some(turn) {
-        // The channel is unbounded and closes only after the loop ends.
-        let _ = turns.try_send(turn.clone())
-    }
+    app.send_turn_requests(turns, desk)
     if app.should_quit { .Quit } else { .Redraw }
 }
 

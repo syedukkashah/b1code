@@ -130,7 +130,7 @@ struct RemoteCheckpoint { thread_id: str, turn_id: str, count: u64 }
 
 /// The server's state, as b1code shows it.
 @derive(Eq, Show)
-struct RemoteSnapshot { model: orchestration.ReadModel, approvals: Vec<RemoteApproval>, checkpoints: Vec<RemoteCheckpoint> = [] }
+struct RemoteSnapshot { model: orchestration.ReadModel, approvals: Vec<RemoteApproval>, questions: Vec<RemoteQuestions> = [], checkpoints: Vec<RemoteCheckpoint> = [] }
 
 @derive(std.Json)
 struct WireDiff { diff: str }
@@ -296,6 +296,7 @@ fn read_snapshot(text: str) -> RemoteSnapshot fails { std.json.Bad } {
     let answer: SnapshotAnswer = std.json.decode(text)?
     let model = orchestration.ReadModel { snapshot_sequence: answer.result.snapshotSequence }
     let approvals: Vec<RemoteApproval> = []
+    let questions: Vec<RemoteQuestions> = []
     let checkpoints: Vec<RemoteCheckpoint> = []
     for project in answer.result.projects {
         if project.deletedAt.is_some() { continue }
@@ -311,6 +312,7 @@ fn read_snapshot(text: str) -> RemoteSnapshot fails { std.json.Bad } {
         if thread.deletedAt.is_some() { continue }
         model.threads.push(read_thread(thread))
         for approval in open_approvals(thread) { approvals.push(approval.clone()) }
+        for asked in open_questions_of(thread) { questions.push(asked.clone()) }
         let from = checkpoints.len()
         for point in thread.checkpoints {
             // A stand-in until the server has taken the checkpoint, which then has the same count.
@@ -319,7 +321,7 @@ fn read_snapshot(text: str) -> RemoteSnapshot fails { std.json.Bad } {
         }
         std.sort.sort_by_key(mut checkpoints[from..checkpoints.len()], { point => point.count })
     }
-    RemoteSnapshot { model, approvals, checkpoints }
+    RemoteSnapshot { model, approvals, questions, checkpoints }
 }
 
 /// The first line of a server error, without the class name and stack trace the server adds.
@@ -355,7 +357,7 @@ fn wire_command_request(id: u64, command: str) -> str {
 }
 
 /// `command` for the server, or `.None` if the server has no such command.
-fn wire_command(command: orchestration.Command, command_id: str, now: u64) -> Option<str> {
+fn wire_command(command: orchestration.Command, command_id: str, now: u64, images: Vec<Attachment> = []) -> Option<str> {
     let o = WireObject {}
     o.put("commandId", command_id)
     match command {
@@ -423,7 +425,7 @@ fn wire_command(command: orchestration.Command, command_id: str, now: u64) -> Op
             message.put("messageId", message_id)
             message.put("role", "user")
             message.put("text", text)
-            message.raw("attachments", "[]")
+            message.raw("attachments", wire_images(images))
             o.put("type", "thread.turn.start")
             o.put("threadId", thread_id)
             o.raw("message", message.done())

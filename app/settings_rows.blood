@@ -1,0 +1,127 @@
+// The building blocks of the settings views. Ported from t1code `SettingsSection`, `SettingsRow`,
+// `ToolbarButton`, `TogglePill` and `SettingResetButton`.
+namespace app
+
+/// How a button looks. `Inset` has a background of its own while it rests.
+@derive(Copy, Eq, Show)
+enum ButtonLook { Plain, Inset, Active, Disabled, InsetDisabled }
+
+/// A button with its label. A disabled one cannot be clicked. The caller adds the gap after it.
+fn settings_button(label: str, look: ButtonLook, palette: present.Palette, hit: Hit) -> Span {
+    let disabled = look == .Disabled || look == .InsetDisabled
+    let bg = match look {
+        .Inset | .InsetDisabled => palette.control_inset
+        .Active => palette.control_active
+        .Plain | .Disabled => palette.main
+    }
+    Span {
+        text: " $label ",
+        fg: if disabled { palette.subtle } else if look == .Active { palette.text } else { palette.muted },
+        bg,
+        hit: if disabled { .None } else { hit.clone() },
+    }
+}
+
+/// A four-cell switch.
+fn toggle_pill(checked: bool, palette: present.Palette, hit: Hit) -> Vec<Span> {
+    let bg = if checked { palette.composer_send } else { palette.control_active }
+    let edge = "▐"
+    [
+        Span { text: edge, fg: bg, bg, hit: hit.clone() },
+        Span { text: if checked { " ■" } else { "■ " }, fg: palette.control_knob, bg, hit: hit.clone() },
+        Span { text: "▌", fg: bg, bg, hit: hit.clone() },
+    ]
+}
+
+/// One setting. `control` sits at the right edge of the title's row, `children` below the texts.
+struct SettingsItem {
+    title: str,
+    description: str,
+    /// Lines below the description, each with its color.
+    status: Vec<(str, ui.tokens.PackedColor)> = [],
+    /// What the `↺` beside the title does; `.None` hides it.
+    reset: Hit = .None,
+    control: Vec<Span> = [],
+    children: Vec<Line> = [],
+}
+
+fn spans_width(spans: Vec<Span>) -> u64 {
+    let width: u64 = 0
+    for s in spans { width += cells(s.text) }
+    width
+}
+
+fn settings_section(title: str, palette: present.Palette, mut lines: Vec<Line>) {
+    lines.push(line_of(span(plain(title), palette.subtle)))
+    lines.push(blank_line())
+}
+
+/// The gap below a section's last row.
+fn end_settings_section(mut lines: Vec<Line>) {
+    lines.push(blank_line())
+    lines.push(blank_line())
+}
+
+/// Draw `item` as rows of `width` cells: a rule, the texts, the children, and a blank row around them.
+fn settings_row(item: SettingsItem, width: u64, palette: present.Palette, mut lines: Vec<Line>) {
+    lines.push(line_of(span(std.text.repeat("─", width), palette.border)))
+    lines.push(blank_line())
+    let inner = sub_sat(width, 2)
+    let control_width = spans_width(item.control)
+    let text_width = std.num.max(if control_width > 0 { sub_sat(inner, control_width + 2) } else { inner }, 1)
+
+    let head: Vec<Span> = [span(" ", palette.text)]
+    let title = take_cells(plain(item.title), if item.reset == Hit.None { text_width } else { sub_sat(text_width, 4) })
+    let used = cells(title)
+    head.push(span(title, palette.text))
+    if item.reset != Hit.None {
+        head.push(span(" ", palette.text))
+        head.push(Span { text: " ↺ ", fg: palette.muted, hit: item.reset.clone() })
+        used += 4
+    }
+    if control_width > 0 {
+        head.push(span(std.text.repeat(" ", sub_sat(inner, used + control_width)), palette.text))
+        for s in item.control { head.push(s.clone()) }
+    }
+    lines.push(Line { spans: head })
+    for row in wrap_cells(plain(item.description), text_width) { lines.push(line_of(span(" $row", palette.muted))) }
+    for entry in item.status {
+        for row in wrap_cells(plain(entry.0), text_width) { lines.push(line_of(span(" $row", entry.1))) }
+    }
+    if !item.children.is_empty() {
+        lines.push(blank_line())
+        for child in item.children {
+            let spans: Vec<Span> = [span(" ", palette.text)]
+            for s in child.spans { spans.push(s.clone()) }
+            lines.push(Line { spans, hit: child.hit.clone() })
+        }
+    }
+    lines.push(blank_line())
+}
+
+/// A three-row text input, `width` cells wide.
+fn settings_input(text: str, placeholder: str, focused: bool, width: u64, palette: present.Palette, hit: Hit) -> Vec<Line> {
+    let room = sub_sat(width, 2)
+    let shown = plain(text)
+    let caret = if focused { CARET } else { "" }
+    // Keep the end, where the caret is, in view.
+    while cells(shown) + cells(caret) > room && !shown.is_empty() {
+        let rest = ""
+        let first = true
+        for c in shown.chars() {
+            if !first { rest.push_char(c) }
+            first = false
+        }
+        shown = rest
+    }
+    let typed = if shown.is_empty() && !focused { span(placeholder, palette.subtle) } else { span("$shown$caret", palette.text) }
+    let empty = fit_line(blank_line(), width, palette.input)
+    let middle = fit_line(Line { spans: [span(" ", palette.text), move typed] }, width, palette.input)
+    let rows: Vec<Line> = []
+    for line in [empty.clone(), middle, empty] {
+        let row = line.clone()
+        row.hit = hit.clone()
+        rows.push(move row)
+    }
+    rows
+}

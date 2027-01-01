@@ -1,0 +1,80 @@
+namespace backend
+
+fn listed(slugs: Vec<str>) -> Vec<provider.ProviderModel> {
+    slugs.map { s => provider.ProviderModel { slug: s.clone(), name: s.clone() } }
+}
+
+fn order(c: CliConfig, models: Vec<provider.ProviderModel>) -> Vec<str> { c.ordered_models(models).map { m => m.slug.clone() } }
+
+test "the extra settings survive a round trip" {
+    let settings = CliSettings.default()
+    let claude = CliConfig.default()
+    claude.extra.accent_color = "#7c3aed"
+    assert claude.set_field(.LaunchArgs, "--chrome --x \"a b\"").is_none()
+    claude.set_variable(EnvVariable { name: "API_KEY", value: "s\"1", sensitive: true })
+    claude.toggle_favorite("m")
+    claude.toggle_hidden("n")
+    settings.set("claudeAgent", claude)
+    let opencode = CliConfig.default()
+    assert opencode.set_field(.ServerUrl, "http://127.0.0.1:4096").is_none()
+    assert opencode.set_field(.ServerPassword, "pw").is_none()
+    settings.set("opencode", opencode)
+    let decoded = decode_settings(settings.encode())
+    assert decoded.intact
+    assert decoded.settings == settings
+    assert !settings.get("cursor").enabled
+}
+
+test "the extra settings reach the command" {
+    provide { StatusProcess(.Subscribed) } {
+        let settings = CliSettings.default()
+        let claude = CliConfig.default()
+        assert claude.set_field(.LaunchArgs, "--chrome 'a b'").is_none()
+        claude.set_variable(EnvVariable { name: "PATH", value: "mine", sensitive: false })
+        settings.set("claudeAgent", claude)
+        let opencode = CliConfig.default()
+        assert opencode.set_field(.ServerUrl, "http://h:1").is_none()
+        settings.set("opencode", opencode)
+        let r = AdapterRegistry.configured(settings, [("PATH", "p"), ("A", "1")])
+        let setup = r.setup("claudeAgent", "m")
+        assert setup.env == .Some(["A=1", "PATH=mine"])
+        let request = sample_request(.FullAccess)
+        request.setup = .Some(setup)
+        assert configured(claude_command(request), request, .ClaudeAgent).args.slice(0, 2) == ["--chrome", "a b"]
+        request.setup = .Some(r.setup("opencode", "m"))
+        assert configured(opencode_command(request), request, .OpenCode).args.slice(0, 3) == ["run", "--attach", "http://h:1"]
+    }
+}
+
+test "bad field values are refused" {
+    let c = CliConfig.default()
+    assert c.set_field(.Home, "relative").is_some()
+    assert c.set_field(.LaunchArgs, "\"open").is_some()
+    assert c.set_field(.ServerUrl, "localhost").is_some()
+    assert c.set_field(.Binary, "a\nb").is_some()
+    assert c == CliConfig.default()
+    assert is_accent_color("#7C3aed")
+    assert !is_accent_color("#7c3ae")
+    assert !is_accent_color("7c3aedd")
+    assert is_env_name("_A1")
+    assert !is_env_name("1A")
+    assert !is_env_name("A=B")
+}
+
+test "models are ordered by favorites and moves" {
+    let models = listed(["a", "b", "c"])
+    let c = CliConfig.default()
+    c.toggle_favorite("c")
+    assert order(c, models) == ["c", "a", "b"]
+    // A favorite does not swap with one that is not.
+    assert !c.can_move(models, "c", false)
+    assert !c.can_move(models, "a", true)
+    c.move_model(models, "b", true)
+    assert order(c, models) == ["c", "b", "a"]
+    c.toggle_hidden("b")
+    assert c.hides("b")
+    c.custom_models = ["b"]
+    assert !c.hides("b")
+    c.reset_model_preferences()
+    assert order(c, models) == ["a", "b", "c"]
+}

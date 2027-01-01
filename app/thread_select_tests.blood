@@ -63,7 +63,7 @@ test "space selects threads that are not neighbors" {
         press(mut app, .Down)
         press(mut app, .Char(' '))
         assert selected_titles(app) == "Alpha,Gamma"
-        assert render_text(mut app, COLS, ROWS).contains("✓ ")
+        assert render_text(mut app, COLS, ROWS).contains("2 threads selected")
         press(mut app, .Char(' '))
         assert selected_titles(app) == "Alpha"
         // In the composer it is a space.
@@ -82,7 +82,7 @@ test "ctrl click toggles, shift click adds a range, a plain click ends it" {
         assert active_title(app) == "Alpha"
         click_with(mut app, 16, "Beta")
         assert selected_titles(app) == ""
-        click_with(mut app, 0, "· Alpha")
+        click_with(mut app, 0, "   Alpha")
         click_with(mut app, 4, "Gamma")
         assert selected_titles(app) == "Alpha,Beta,Gamma"
         click_with(mut app, 0, "Beta")
@@ -122,7 +122,7 @@ test "deleting the selection asks once and names the count" {
         press(mut app, .Delete)
         let text = render_text(mut app, COLS, ROWS)
         assert text.contains("Delete 2 threads?")
-        assert text.contains("· Alpha")
+        assert text.contains("   Alpha")
         assert text.contains("· Beta")
         // Cancel is the default answer.
         press(mut app, .Enter)

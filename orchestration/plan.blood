@@ -1,0 +1,42 @@
+// The plans of a thread: what the agent proposed in plan mode, and its task list.
+// Ported from t1code `client-core/sessionLogic.ts` (findLatestProposedPlan, deriveActivePlanState).
+namespace orchestration
+
+/// A plan the agent proposed, as markdown.
+@derive(Eq, Show)
+pub struct ProposedPlan {
+    pub id: str,
+    pub turn_id: str,
+    pub markdown: str,
+    /// Whether the user had it carried out.
+    pub implemented: bool,
+    pub created_at: u64,
+}
+
+/// The task list of the turn `turn_id`, as it last was.
+@derive(Eq, Show)
+pub struct TaskList {
+    pub turn_id: str,
+    pub explanation: str,
+    pub steps: Vec<provider.PlanStep>,
+    pub updated_at: u64,
+}
+
+/// The index in `plans` of the plan of the latest turn, or else of the last one.
+pub fn Thread.latest_plan(t: Thread) -> Option<u64> {
+    if t.plans.is_empty() { return .None }
+    if t.latest_turn is .Some(turn) {
+        for i in 0..t.plans.len() {
+            let at = t.plans.len() - 1 - i
+            if t.plans[at].turn_id == turn.turn_id { return .Some(at) }
+        }
+    }
+    .Some(t.plans.len() - 1)
+}
+
+/// The task list of the latest turn, if it has any steps.
+pub fn Thread.active_tasks(t: Thread) -> Option<TaskList> {
+    let .Some(turn) = t.latest_turn else { return .None }
+    let .Some(tasks) = t.tasks else { return .None }
+    if tasks.turn_id == turn.turn_id && !tasks.steps.is_empty() { .Some(tasks.clone()) } else { .None }
+}

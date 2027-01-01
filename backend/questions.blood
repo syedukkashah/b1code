@@ -1,0 +1,95 @@
+// The questions an agent asks during a turn, and plans it proposes. Claude asks with the tool
+// `AskUserQuestion` and proposes with `ExitPlanMode`, both as `can_use_tool` requests; Codex asks
+// with `item/tool/requestUserInput` and proposes with an item of type `plan`.
+// Ported from t1code's `ClaudeAdapter.ts` and `CodexAdapter.ts`.
+namespace backend
+
+/// Put questions to the user. `.None` when they were not answered.
+fn put_questions(id: str, questions: Vec<provider.Question>, emit: |ProviderEvent| -> ()) -> Option<Vec<provider.Answer>> needs { Approvals } {
+    emit(.QuestionsAsked { id: id.clone(), questions: questions.clone() })
+    emit(.Activity { tone: "info", summary: "User input requested" })
+    let answers = Approvals.answers(id)
+    emit(.Activity { tone: "info", summary: "User input submitted" })
+    let given = answers?
+    // Each question gets exactly one answer, whatever the other side of the service did.
+    let out: Vec<provider.Answer> = []
+    for question in questions {
+        let at = given.find_index({ answer => answer.id == question.id && !answer.text.trim().is_empty() })?
+        out.push(given[at].clone())
+    }
+    .Some(out)
+}
+
+/// The questions of a request. Codex names each with an `id`; Claude looks answers up by the
+/// question's text, so there that is the id. `.None` when one of them cannot be shown.
+fn read_questions(holder: std.json.Value, id_key: str) -> Option<Vec<provider.Question>> {
+    let list = holder.get_view("questions")?
+    if !list.is_array() || list.len() == 0 { return .None }
+    let out: Vec<provider.Question> = []
+    for i in 0..list.len() {
+        let entry = list.at_view(i)?
+        let id = str_field(entry, id_key)?
+        if id.is_empty() || out.any({ q => q.id == id }) { return .None }
+        let options: Vec<provider.QuestionOption> = []
+        if entry.get_view("options") is .Some(found) {
+            if found.is_array() {
+                for at in 0..found.len() {
+                    let option = found.at_view(at)?
+                    let label = str_field(option, "label")?
+                    if label.trim().is_empty() { return .None }
+                    options.push(provider.QuestionOption { label, description: str_field(option, "description") ?? "" })
+                }
+            }
+        }
+        out.push(provider.Question {
+            id,
+            header: str_field(entry, "header") ?? "Question ${i + 1}",
+            text: str_field(entry, "question") ?? "",
+            options,
+        })
+    }
+    .Some(out)
+}
+
+/// The reply line to Claude's `AskUserQuestion`.
+fn claude_ask(id: str, input: std.json.Value, emit: |ProviderEvent| -> ()) -> str needs { Approvals } {
+    let .Some(questions) = read_questions(input, "question") else {
+        note_refusal("questions that cannot be shown", emit)
+        return claude_deny(id, "The questions could not be shown. Ask in your reply instead.")
+    }
+    let .Some(answers) = put_questions(id, questions, emit) else { return claude_deny(id, "User cancelled tool execution.") }
+    let pairs: Vec<str> = answers.map { answer => "${json_str(answer.id)}:${json_str(answer.text)}" }
+    let asked = if input.get_view("questions") is .Some(list) { list.encode() } else { "[]" }
+    claude_reply(id, "{\"behavior\":\"allow\",\"updatedInput\":{\"questions\":$asked,\"answers\":{${std.text.join(pairs, ",")}}}}")
+}
+
+/// The `result` member that answers Codex's `item/tool/requestUserInput`.
+fn codex_ask(id: str, params: Option<view std.json.Value>, emit: |ProviderEvent| -> ()) -> str needs { Approvals } {
+    let questions: Option<Vec<provider.Question>> = if params is .Some(p) { read_questions(p, "id") } else { .None }
+    let answers: Vec<provider.Answer> = []
+    if questions is .Some(list) {
+        answers = put_questions(id, list, emit) ?? []
+    } else {
+        note_refusal("questions that cannot be shown", emit)
+    }
+    let pairs: Vec<str> = answers.map { answer => "${json_str(answer.id)}:{\"answers\":[${json_str(answer.text)}]}" }
+    "\"result\":{\"answers\":{${std.text.join(pairs, ",")}}}"
+}
+
+/// The steps of Codex's `turn/plan/updated`.
+fn read_plan_steps(params: std.json.Value) -> Vec<provider.PlanStep> {
+    let steps: Vec<provider.PlanStep> = []
+    let .Some(plan) = params.get_view("plan") else { return steps }
+    if !plan.is_array() { return steps }
+    for i in 0..plan.len() {
+        let .Some(entry) = plan.at_view(i) else { continue }
+        let .Some(text) = str_field(entry, "step") else { continue }
+        let status: provider.StepStatus = match str_field(entry, "status") ?? "" {
+            "completed" => .Completed
+            "inProgress" => .InProgress
+            _ => .Pending
+        }
+        steps.push(provider.PlanStep { text, status })
+    }
+    steps
+}

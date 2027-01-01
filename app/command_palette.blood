@@ -1,0 +1,314 @@
+// The command palette: actions, views, projects, threads and, for a typed path, folders to open.
+// Ported from t1code `commandPaletteStaticItems`, `commandPaletteTextMatches`, `runCommandPaletteItem`
+// and `commandPaletteProjects.ts`.
+namespace app
+
+/// How many entries the palette shows; a search narrows the rest.
+const PALETTE_LIMIT: u64 = 12
+const SEARCH_GLYPH: str = "\u{f0349}"
+const PALETTE_FOLDER_GLYPH: str = "\u{f024b}"
+const PALETTE_THREAD_GLYPH: str = "\u{f0b79}"
+const PALETTE_MODEL_GLYPH: str = "\u{f16a3}"
+const PALETTE_CLONE_GLYPH: str = "\u{f02a2}"
+const CLONE_HINT: str = "Enter owner/repo or clone URL, then optionally a folder"
+
+/// What Enter does with an entry.
+@derive(Eq, Show)
+pub enum PaletteTarget {
+    Command(str),
+    Project(str),
+    Thread(str),
+    /// Open this folder as a project.
+    Folder(str),
+}
+
+pub struct PaletteEntry {
+    pub section: str,
+    pub icon: str,
+    pub label: str,
+    pub description: str = "",
+    /// Shown at the right: a shortcut or an age.
+    pub note: str = "",
+    pub keywords: str = "",
+    pub disabled: bool = false,
+    pub target: PaletteTarget,
+}
+
+fn PaletteEntry.matches(e: PaletteEntry, query: str) -> bool {
+    let text = "${e.section} ${e.label} ${e.description} ${e.note} ${e.keywords}".lower()
+    for word in query.lower().split_whitespace() { if !text.contains(word) { return false } }
+    true
+}
+
+/// What t1code's palette lists before projects and threads.
+fn AppState.static_palette_entries(app: AppState) -> Vec<PaletteEntry> {
+    let project = match app.selected_project { .Some(id) => app.engine.model().project(id), .None => app.engine.model().project("") }
+    let entries: Vec<PaletteEntry> = [
+        PaletteEntry {
+            section: "Actions", icon: "+", label: "New thread", note: "mod+n", keywords: "chat conversation draft local",
+            description: if project is .Some(p) { "Create a draft in ${p.title}" } else { "Select a project first" },
+            disabled: project.is_none(), target: .Command("chat.new"),
+        },
+        PaletteEntry {
+            section: "Actions", icon: PALETTE_FOLDER_GLYPH, label: "Add project", description: "Add a local workspace path",
+            keywords: "workspace folder path", target: .Command("project.add"),
+        },
+        PaletteEntry {
+            section: "Actions", icon: PALETTE_CLONE_GLYPH, label: "Clone repository", description: "Prefill /clone owner/repo or URL",
+            keywords: "add project clone remote repository repo git github gitlab bitbucket azure devops url", target: .Command("project.clone"),
+        },
+        PaletteEntry {
+            section: "Actions", icon: PALETTE_MODEL_GLYPH, label: "Switch model", description: "Open provider and model picker",
+            note: "mod+shift+m", keywords: "provider codex claude cursor opencode", target: .Command("modelPicker.toggle"),
+        },
+        PaletteEntry {
+            section: "Navigate", icon: PALETTE_THREAD_GLYPH, label: "Current thread", description: "Return to the conversation",
+            keywords: "chat conversation timeline", target: .Command("view.thread"),
+        },
+    ]
+    for view in MAIN_VIEWS {
+        entries.push(PaletteEntry {
+            section: "Navigate", icon: view.icon.clone(), label: view.label.clone(), description: "Open ${view.title}",
+            keywords: "${view.title} settings panel", target: .Command(view.command.clone()),
+        })
+    }
+    entries
+}
+
+/// The entry that opens `path`, which may be a project already.
+fn AppState.folder_entry(app: AppState, section: str, path: str, new_label: str) -> PaletteEntry {
+    let flavor = std.path.host_flavor()
+    let label = new_label.clone()
+    for project in app.engine.model().projects {
+        if !project.archived && same_directory(flavor, project.workspace_root, path) { label = "Open ${project.title}" }
+    }
+    PaletteEntry {
+        section: section.clone(), icon: PALETTE_FOLDER_GLYPH, label, description: path.clone(), note: "Enter",
+        disabled: app.project_entry.checking, target: .Folder(path.clone()),
+    }
+}
+
+/// The entries for the typed text, in the order shown.
+fn AppState.palette_entries(app: AppState, now: u64) -> Vec<PaletteEntry> {
+    let query = app.command_palette_query.trim()
+    let found: Vec<PaletteEntry> = []
+    if is_path_query(query) {
+        let flavor = std.path.host_flavor()
+        for folder in app.project_entry.suggestions {
+            if same_directory(flavor, folder, query) { continue }
+            let name = std.path.file_name_in(flavor, std.path.normalize_in(flavor, folder)) catch { _ => folder.clone() }
+            found.push(app.folder_entry("Folders", folder, "Add $name"))
+        }
+        found.push(app.folder_entry("Projects", query, "Add project from path"))
+    }
+    for entry in app.static_palette_entries() { if entry.matches(query) { found.push(entry.clone()) } }
+    // The commands t1code has on a key or a button only: found by a search, not listed.
+    if !query.is_empty() {
+        for action in palette_actions() {
+            let entry = PaletteEntry {
+                section: "Actions", icon: "›", label: action.label.clone(), keywords: action.keywords.clone(), target: .Command(action.command.clone()),
+            }
+            if entry.matches(query) { found.push(move entry) }
+        }
+    }
+    let model = app.engine.model()
+    for id in app.sorted_projects() {
+        let .Some(project) = model.project(id) else { continue }
+        let entry = PaletteEntry {
+            section: "Projects", icon: PALETTE_FOLDER_GLYPH, label: plain(project.title), description: plain(project.workspace_root),
+            keywords: "project workspace", target: .Project(id.clone()),
+        }
+        if entry.matches(query) { found.push(move entry) }
+    }
+    for thread in model.threads {
+        if thread.archived { continue }
+        let .Some(project) = model.project(thread.project_id) else { continue }
+        if project.archived { continue }
+        let entry = PaletteEntry {
+            section: "Threads", icon: PALETTE_THREAD_GLYPH, label: plain(thread.title), description: plain(project.title),
+            note: relative_time(thread.updated_at, now), keywords: "thread conversation ${project.workspace_root}", target: .Thread(thread.id.clone()),
+        }
+        if entry.matches(query) { found.push(move entry) }
+    }
+    found.truncate(PALETTE_LIMIT)
+    found
+}
+
+// --- Input ---
+
+/// The typed text changed: start at the first entry, and look for folders when it is a path.
+fn AppState.palette_typed(mut app: AppState) {
+    app.command_palette_index = 0
+    if is_path_query(app.command_palette_query) && !app.remote.is_on() {
+        app.project_entry.step = .Folder
+        app.set_entry_text(app.command_palette_query.trim().clone())
+    } else {
+        app.project_entry.suggestions = []
+        app.project_entry.error = .None
+        app.project_entry.checking = false
+    }
+}
+
+fn handle_command_palette(mut app: AppState, key: Key) needs { std.sys.Clock } {
+    match key.code {
+        .Esc => { app.overlay = .None }
+        .Up => { app.command_palette_index = sub_sat(app.command_palette_index, 1) }
+        .Down => {
+            let count = app.palette_entries(now_ms()).len()
+            if count > 0 { app.command_palette_index = std.num.min(app.command_palette_index + 1, count - 1) }
+        }
+        .Enter => {
+            let entries = app.palette_entries(now_ms())
+            let at = app.command_palette_index
+            if at < entries.len() && !entries[at].disabled { app.run_palette_entry(entries[at].target) }
+        }
+        .Backspace => {
+            app.command_palette_query = without_last_char(app.command_palette_query)
+            app.palette_typed()
+        }
+        .Char(c) => {
+            push_scalar(mut app.command_palette_query, c)
+            app.palette_typed()
+        }
+        _ => ()
+    }
+}
+
+fn AppState.run_palette_entry(mut app: AppState, target: PaletteTarget) needs { std.sys.Clock } {
+    match target {
+        // The palette stays open until the folder turns out to be one.
+        .Folder(path) => {
+            if app.remote.is_on() {
+                app.project_entry.error = .Some("Projects of a server cannot be added here: /disconnect first")
+                return
+            }
+            let id = app.next_job_id()
+            app.project_entry.error = .None
+            app.project_entry.checking = true
+            app.project_entry.lookups.push(.Open { id, text: path.clone() })
+        }
+        .Command(command) => {
+            app.overlay = .None
+            app.run_command(command)
+        }
+        .Project(id) => {
+            app.overlay = .None
+            app.open_project_chat(id)
+        }
+        .Thread(id) => {
+            app.overlay = .None
+            app.select_thread(id)
+        }
+    }
+}
+
+/// Show a project's latest thread, or a new one when it has none.
+fn AppState.open_project_chat(mut app: AppState, project_id: str) needs { std.sys.Clock } {
+    let threads = app.sorted_threads(project_id)
+    if !threads.is_empty() { return app.select_thread(threads[0]) }
+    app.show_thread_view()
+    app.expanded_projects.insert(project_id.clone())
+    app.selected_project = .Some(project_id.clone())
+    let _ = app.create_thread(project_id)
+    app.focus = .Composer
+}
+
+/// "Clone repository": the composer takes the address. A clone that still runs is shown instead.
+fn AppState.prefill_clone(mut app: AppState) {
+    if app.project_entry.cloning.is_some() { return app.open_project_entry(.CloneUrl, "") }
+    app.show_thread_view()
+    app.composer = ""
+    app.insert_text("/clone ")
+    app.focus = .Composer
+    app.status = .Some(CLONE_HINT)
+}
+
+// --- Drawing ---
+
+/// `text` in at most `width` cells, with a mark where it was cut.
+fn shortened(text: str, width: u64) -> str {
+    if cells(text) <= width { text.clone() } else { "${take_cells(text, sub_sat(width, 1))}…" }
+}
+
+/// One entry: its icon, label and note over `width` cells.
+fn palette_row(entry: PaletteEntry, active: bool, width: u64, palette: present.Palette, move hit: Hit) -> Line {
+    let lit = active && !entry.disabled
+    let color = if entry.disabled { palette.subtle } else if lit { palette.text } else { palette.muted }
+    let bg = if lit { palette.control_active } else { palette.popup }
+    let note = if entry.note.is_empty() { "" } else { " ${entry.note} " }
+    let left = fit_line(line_of(span(" ${entry.icon} ${entry.label}", color)), sub_sat(width, cells(note)), bg)
+    left.spans.push(Span { text: note, fg: palette.subtle, bg })
+    left.hit = hit
+    left
+}
+
+fn draw_command_palette(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) needs { std.sys.Clock } {
+    let p = app.palette
+    let entries = app.palette_entries(now_ms())
+    if app.command_palette_index >= entries.len() { app.command_palette_index = sub_sat(entries.len(), 1) }
+    let width = std.num.min(std.num.min(std.num.max(54, screen_width * 58 / 100), 72), screen_width)
+    let inner = sub_sat(width, 4)
+
+    let list: Vec<Line> = []
+    // The rows of the selected entry, which stay on screen.
+    let from: u64 = 0
+    let to: u64 = 0
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let active = i == app.command_palette_index
+        if active { from = list.len() }
+        if i == 0 || entries[i - 1].section != entry.section {
+            if i > 0 { list.push(blank_line()) }
+            list.push(line_of(span(" ${entry.section}", p.subtle)))
+        }
+        list.push(palette_row(entry, active, inner, p, .PaletteItem(i)))
+        if !entry.description.is_empty() {
+            let text = "    ${shortened(entry.description, sub_sat(width, 10))}"
+            list.push(Line { spans: [span(text, if active { p.text } else { p.subtle })], hit: .PaletteItem(i) })
+        }
+        if active { to = list.len() }
+    }
+    if entries.is_empty() { list.push(line_of(span(" No matching commands", p.subtle))) }
+
+    let problem: Vec<Line> = []
+    if is_path_query(app.command_palette_query) && app.project_entry.error is .Some(text) {
+        problem.push(blank_line())
+        for row in wrap_cells(plain(text), sub_sat(inner, 1)) { problem.push(line_of(span(" $row", p.warning))) }
+    }
+    // t1code places the box by its entries, two rows each and at most ten, and lets it run off the
+    // screen; here the list scrolls instead.
+    let guess = std.num.clamp(entries.len(), 1, 10) * 2 + 6
+    let top = std.num.max(2, sub_sat(screen_height, guess) / 3)
+    // The border, the padding, the input with its gap and the hint with its gap take eight rows.
+    let room = std.num.min(list.len(), sub_sat(screen_height, top + 8 + problem.len()))
+    let first = std.num.min(sub_sat(to, room), from)
+
+    let typed = plain(app.command_palette_query)
+    // The cursor stands on the first character of the placeholder.
+    let field: Vec<Span> = if typed.is_empty() {
+        [Span { text: "S", fg: p.input, bg: p.cursor }, span("earch actions, projects, threads...", p.subtle)]
+    } else {
+        [Span { text: take_cells(tail_cells(typed, sub_sat(inner, 3)), sub_sat(inner, 3)), fg: p.text }, span(CARET, p.cursor)]
+    }
+    let input: Vec<Span> = [span("$SEARCH_GLYPH ", p.accent)]
+    for s in fit_line(Line { spans: field }, sub_sat(inner, 2), p.input).spans { input.push(s.clone()) }
+    let body: Vec<Line> = [blank_line(), Line { spans: input }, blank_line()]
+    for i in first..std.num.min(first + room, list.len()) { body.push(list[i].clone()) }
+    for line in problem { body.push(line.clone()) }
+    body.push(blank_line())
+    body.push(line_of(span(" ↑↓ navigate · Enter run · Esc close", p.subtle)))
+    body.push(blank_line())
+
+    let rows: Vec<Line> = []
+    for line in body {
+        let spans: Vec<Span> = [Span { text: " " }]
+        for s in fit_line(line, inner, p.popup).spans { spans.push(s.clone()) }
+        rows.push(Line { spans })
+    }
+    let height = std.num.min(rows.len() + 2, screen_height)
+    let popup = boxed(.None, rows, width, height, p.border, p.popup)
+    let x = (screen_width - width) / 2
+    let y = std.num.min(top, sub_sat(screen_height, height))
+    app.hits.add_popup(popup, x, y)
+    draw_popup(mut v, "command-palette", popup, x, y, width)
+}

@@ -17,9 +17,10 @@ pub fn project(mut model: ReadModel, event: Event) {
                 updated_at: at,
             })
         }
-        .ProjectMetaUpdated { project_id, title, workspace_root } => {
+        .ProjectMetaUpdated { project_id, title, workspace_root, scripts } => {
             for project in mut model.projects {
                 if project.id == project_id {
+                    if scripts is .Some(list) { project.scripts = list.clone() }
                     if title is .Some(value) { project.title = value.clone() }
                     if workspace_root is .Some(root) { project.workspace_root = root.clone() }
                     project.updated_at = at
@@ -66,6 +67,15 @@ pub fn project(mut model: ReadModel, event: Event) {
             with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
                 if title is .Some(value) { thread.title = value.clone() }
                 if model_slug is .Some(slug) { thread.model = slug.clone() }
+            }
+        }
+        .ThreadWorkspaceSet { thread_id, branch, worktree_path, new_worktree } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                // A provider session belongs to the folder it was started in.
+                if thread.worktree_path != worktree_path { thread.session = .None }
+                thread.branch = branch.clone()
+                thread.worktree_path = worktree_path.clone()
+                thread.new_worktree = new_worktree
             }
         }
         .ThreadRuntimeModeSet { thread_id, runtime_mode } => {
@@ -160,7 +170,33 @@ pub fn project(mut model: ReadModel, event: Event) {
                 }
             }
         }
-        .ThreadActivityAppended { thread_id, activity_id, tone, summary, turn_id } => {
+        .ThreadPlanProposed { thread_id, plan_id, turn_id, markdown } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                thread.plans.push(ProposedPlan {
+                    id: plan_id.clone(),
+                    turn_id: turn_id.clone(),
+                    markdown: markdown.clone(),
+                    implemented: false,
+                    created_at: at,
+                })
+            }
+        }
+        .ThreadPlanImplemented { thread_id, plan_id } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                for plan in mut thread.plans { if plan.id == plan_id { plan.implemented = true } }
+            }
+        }
+        .ThreadTasksUpdated { thread_id, turn_id, explanation, steps } => {
+            with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
+                thread.tasks = .Some(TaskList {
+                    turn_id: turn_id.clone(),
+                    explanation: explanation.clone(),
+                    steps: steps.clone(),
+                    updated_at: at,
+                })
+            }
+        }
+        .ThreadActivityAppended { thread_id, activity_id, tone, summary, turn_id, work } => {
             with_thread(mut model, thread_id, at) { (mut thread: Thread) -> () =>
                 thread.activities.push(Activity {
                     id: activity_id.clone(),
@@ -168,6 +204,7 @@ pub fn project(mut model: ReadModel, event: Event) {
                     summary: summary.clone(),
                     turn_id: turn_id.clone(),
                     created_at: at,
+                    work: work.clone(),
                 })
             }
         }

@@ -1,32 +1,715 @@
-// The Providers view. A stub: main_view.blood routes to these functions, the contents are still to come.
+// The Providers view: models, and how each provider's CLI is installed. Ported from the `providers`
+// branches of t1code's main view (`ui.tsx`). Changes apply from the next turn on and are saved at once
+// (settings_file.blood). The model options, such as the reasoning effort, are b1code's own.
 namespace app
+
+const MODEL_ROWS: u64 = 8
+const CUSTOM_MODEL_ROWS: u64 = 5
+/// The models the text generation can use: it runs Codex.
+fn text_models() -> Vec<str> { ["gpt-5.4-mini", "gpt-5.4"] }
+
+/// What a text input holds. The text is an instance id.
+@derive(Eq, Show)
+pub enum ProviderInput { CustomModel, Name(str), Color(str), Field(str, backend.FieldKey), EnvName(str), EnvValue(str) }
+
+@derive(Copy, Eq, Show)
+pub enum ProviderMenu { TextModel, PreferencesInstance, CustomInstance }
 
 pub struct ProvidersView {
     /// The first body row shown.
     pub scroll: u64 = 0,
+    controls: ViewControls = ViewControls {},
+    updates: ProviderUpdates = ProviderUpdates {},
+    menu: Option<ProviderMenu> = .None,
+    editing: Option<(ProviderInput, str)> = .None,
+    /// Why the input above it was refused.
+    error: Option<str> = .None,
+    /// The provider editors that are open.
+    open: Vec<provider.ProviderKind> = [],
+    preferences_of: str = "codex",
+    custom_of: str = "codex",
+    all_models: bool = false,
+    all_custom: bool = false,
+    /// A new environment variable: its instance, name and whether it is a secret.
+    env_instance: str = "",
+    env_name: str = "",
+    env_sensitive: bool = true,
+    /// The instance whose "Remove" was pressed once.
+    removing: str = "",
 }
 
 /// What a cell of this view stands for; draw it as `hit: .View(.Providers(..))`.
 @derive(Eq, Show)
-pub enum ProvidersViewHit { Row(u64) }
+pub enum ProvidersViewHit {
+    OpenFromNotice, DismissNotice, Refresh, ResetInstalls,
+    Menu(ProviderMenu), Choose(u64), ResetTextModel,
+    ResetPreferences, Star(str), Move(str, bool), HideModel(str), Option(str, str), MoreModels,
+    Input(ProviderInput), AddCustom, ResetCustom, RemoveCustom(str, str), MoreCustom,
+    Toggle(str), Update(str), Add(provider.ProviderKind), Edit(provider.ProviderKind), Remove(str),
+    EnvSensitive(str), EnvAdd(str), EnvRemove(str, str),
+}
+
+fn on(hit: ProvidersViewHit) -> Hit { .View(.Providers(hit.clone())) }
 
 /// Called each time the view opens.
-fn AppState.open_providers_view(mut app: AppState) needs { std.sys.Clock } { app.views.providers.scroll = 0 }
+fn AppState.open_providers_view(mut app: AppState) needs { std.sys.Clock } {
+    app.views.providers.scroll = 0
+    app.views.providers.controls = ViewControls {}
+    app.views.providers.menu = .None
+    app.views.providers.editing = .None
+    app.views.providers.error = .None
+    app.views.providers.removing = ""
+    if !app.remote.is_on() {
+        app.views.providers.preferences_of = app.draft_instance.clone()
+        app.views.providers.custom_of = app.draft_instance.clone()
+    }
+}
+
+fn AppState.config_of(app: AppState, instance: str) -> backend.CliConfig { app.registry.settings.get(instance) }
+
+/// The instance a select shows; the default Codex one once it was removed.
+fn AppState.shown_instance(app: AppState, instance: str) -> str {
+    if app.registry.settings.find(instance).is_some() { instance.clone() } else { "codex" }
+}
+
+fn AppState.menu_choices(app: AppState, menu: ProviderMenu) -> Vec<(str, str)> {
+    if menu == .TextModel { return text_models().map { m => (m.clone(), m.clone()) } }
+    app.registry.settings.instances().map { i => (i.id.clone(), app.registry.settings.label(i.id)) }
+}
+
+fn AppState.text_model(app: AppState) -> str {
+    let chosen = app.config_of("codex").extra.text_model
+    if chosen.is_empty() { backend.TEXT_GENERATION_MODEL.clone() } else { chosen }
+}
+
+// --- Drawing ---
+
+/// A select's button, and its choices below it while it is open.
+fn AppState.select(app: AppState, menu: ProviderMenu, label: str) -> Vec<Line> {
+    let p = app.palette
+    let open = app.views.providers.menu == .Some(menu)
+    let lines: Vec<Line> = [line_of(settings_button("$label ▾", if open { .Active } else { .Inset }, p, on(.Menu(menu))))]
+    if open {
+        let choices = app.menu_choices(menu)
+        for i in 0..choices.len() {
+            let chosen = choices[i].1 == label
+            lines.push(line_of(Span {
+                text: " ${if chosen { "✓" } else { " " }} ${plain(choices[i].1)} ", fg: if chosen { p.text } else { p.muted }, bg: p.popup, hit: on(.Choose(i)),
+            }))
+        }
+    }
+    lines
+}
+
+fn AppState.input_lines(app: AppState, target: ProviderInput, value: str, placeholder: str, width: u64) -> Vec<Line> {
+    let (shown, focused) = if app.views.providers.editing is .Some(edit) && edit.0 == target { (edit.1.clone(), true) } else { (value.clone(), false) }
+    let lines = settings_input(shown, placeholder, focused, width, app.palette, on(.Input(target.clone())))
+    if focused && app.views.providers.error is .Some(problem) { lines.push(line_of(span(problem, app.palette.warning))) }
+    lines
+}
+
+/// `left`, and `right` at the end of a row of `width` cells on a card.
+fn card_row(move left: Vec<Span>, right: Vec<Span>, width: u64, palette: present.Palette) -> Line {
+    let room = sub_sat(width, spans_width(right) + 2)
+    let row: Vec<Span> = [span(" ", palette.text)]
+    for s in fit_line(Line { spans: left }, room, palette.surface_alt).spans { row.push(s.clone()) }
+    for s in right { row.push(s.clone()) }
+    fit_line(Line { spans: row }, width, palette.surface_alt)
+}
+
+fn push_all(mut lines: Vec<Line>, more: Vec<Line>) { for line in more { lines.push(line.clone()) } }
+
+fn text_rows(text: str, color: ui.tokens.PackedColor, width: u64) -> Vec<Line> {
+    wrap_cells(plain(text), std.num.max(width, 1)).map { row => line_of(span(row, color)) }
+}
+
+/// The options of a model that its CLI takes.
+fn AppState.model_options(app: AppState, instance: str, model: provider.ProviderModel) -> Vec<backend.OptionDescriptor> {
+    let efforts = model.efforts.clone()
+    if efforts.is_empty() {
+        // A custom model is not in the account's list: offer every level that list knows.
+        for known in app.entry(instance).models {
+            for effort in known.efforts { if !efforts.contains(effort) { efforts.push(effort.clone()) } }
+        }
+    }
+    backend.option_descriptors(app.registry.settings.kind_of(instance), efforts)
+}
+
+fn AppState.preference_lines(app: AppState, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let instance = app.shown_instance(app.views.providers.preferences_of)
+    let config = app.config_of(instance)
+    let offered = app.entry(instance).models
+    let models = config.ordered_models(offered)
+    let lines = app.select(.PreferencesInstance, app.registry.settings.label(instance))
+    lines.push(blank_line())
+    let count = if app.views.providers.all_models { models.len() } else { std.num.min(models.len(), MODEL_ROWS) }
+    for i in 0..count {
+        let m = models[i]
+        let custom = config.custom_models.contains(m.slug)
+        let favorite = config.extra.favorite_models.contains(m.slug)
+        let hidden = config.hides(m.slug)
+        let note = if custom { " · custom" } else if hidden { " · hidden" } else { "" }
+        let name = "${if favorite { "* " } else { "" }}${plain(m.name)}$note"
+        let buttons: Vec<Span> = [
+            settings_button(if favorite { "Unstar" } else { "Star" }, .Plain, p, on(.Star(m.slug.clone()))),
+            settings_button("Up", if config.can_move(offered, m.slug, true) { .Plain } else { .Disabled }, p, on(.Move(m.slug.clone(), true))),
+            settings_button("Down", if config.can_move(offered, m.slug, false) { .Plain } else { .Disabled }, p, on(.Move(m.slug.clone(), false))),
+        ]
+        if !custom { buttons.push(settings_button(if hidden { "Show" } else { "Hide" }, .Plain, p, on(.HideModel(m.slug.clone())))) }
+        lines.push(card_row([span(name, if hidden { p.muted } else { p.text })], buttons, width, p))
+        let options: Vec<Span> = []
+        for option in app.model_options(instance, m) {
+            let value = config.option(m.slug, option.id) ?? "default"
+            options.push(settings_button("${option.label}: $value", .Inset, p, on(.Option(m.slug.clone(), option.id.clone()))))
+            options.push(span(" ", p.text))
+        }
+        if m.name != m.slug || !options.is_empty() {
+            lines.push(card_row([span(if m.name == m.slug { "" } else { plain(m.slug) }, p.subtle)], options, width, p))
+        }
+        lines.push(blank_line())
+    }
+    if models.len() > MODEL_ROWS {
+        lines.push(line_of(settings_button(if app.views.providers.all_models { "Show less" } else { "Show more" }, .Plain, p, on(.MoreModels))))
+    }
+    lines
+}
+
+fn AppState.custom_model_lines(app: AppState, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let instance = app.shown_instance(app.views.providers.custom_of)
+    let lines = app.select(.CustomInstance, app.registry.settings.label(instance))
+    lines.push(blank_line())
+    push_all(mut lines, app.input_lines(.CustomModel, "", "Model id", width))
+    lines.push(blank_line())
+    lines.push(line_of(settings_button("Add model", .Inset, p, on(.AddCustom))))
+    let saved: Vec<(str, str)> = []
+    for i in app.registry.settings.instances() { for slug in i.config.custom_models { saved.push((i.id.clone(), slug.clone())) } }
+    let count = if app.views.providers.all_custom { saved.len() } else { std.num.min(saved.len(), CUSTOM_MODEL_ROWS) }
+    for i in 0..count {
+        let (owner, slug) = saved[i].clone()
+        lines.push(blank_line())
+        lines.push(card_row(
+            [span("${plain(app.registry.settings.label(owner))} · ${plain(slug)}", p.text)],
+            [settings_button("Remove", .Plain, p, on(.RemoveCustom(owner, slug)))], width, p,
+        ))
+    }
+    if saved.len() > CUSTOM_MODEL_ROWS {
+        lines.push(blank_line())
+        lines.push(line_of(settings_button(if app.views.providers.all_custom { "Show less" } else { "Show more" }, .Plain, p, on(.MoreCustom))))
+    }
+    lines
+}
+
+/// The "Update" button, while there is one to press or watch.
+fn AppState.update_button(app: AppState, instance: str) -> Vec<Span> {
+    let .Some(v) = app.version_of(instance) else { return [] }
+    if v.update.is_none() || !(v.behind() || v.updating()) { return [] }
+    let label = match v.status {
+        .Queued => "Queued"
+        .Running => "Updating..."
+        _ => "Update"
+    }
+    [settings_button(label, if v.can_update() && !app.remote.is_on() { .Inset } else { .InsetDisabled }, app.palette, on(.Update(instance.clone())))]
+}
+
+fn AppState.environment_lines(app: AppState, instance: str, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let view = app.views.providers
+    let lines: Vec<Line> = [line_of(span("Environment variables", p.text))]
+    let variables = app.config_of(instance).extra.environment
+    if variables.is_empty() { push_all(mut lines, text_rows("Add API keys, base URLs, or other per-instance CLI settings.", p.subtle, width)) }
+    for v in variables {
+        // A secret is never drawn, not even its length.
+        let value = if v.sensitive { "••••••••" } else { plain(v.value) }
+        lines.push(card_row(
+            [span("${v.name}${if v.sensitive { " · sensitive" } else { "" }}", p.text), span("  $value", p.subtle)],
+            [settings_button("Remove", .Plain, p, on(.EnvRemove(instance.clone(), v.name.clone())))], width, p,
+        ))
+    }
+    let ours = view.env_instance == instance
+    push_all(mut lines, app.input_lines(.EnvName(instance.clone()), if ours { view.env_name } else { "" }, "NAME", width))
+    push_all(mut lines, app.input_lines(.EnvValue(instance.clone()), "", "Value", width))
+    let sensitive = !ours || view.env_sensitive
+    lines.push(Line { spans: [
+        settings_button("Add", .Inset, p, on(.EnvAdd(instance.clone()))), span(" ", p.text),
+        settings_button(if sensitive { "Sensitive" } else { "Plain" }, .Inset, p, on(.EnvSensitive(instance.clone()))),
+    ] })
+    push_all(mut lines, text_rows("All values are stored in plain text on disk. Sensitive ones are not shown here.", p.subtle, width))
+    lines.push(blank_line())
+    lines
+}
+
+/// The name, color, paths and variables of one instance.
+fn AppState.instance_lines(app: AppState, instance: backend.Instance, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let id = instance.id
+    let lines: Vec<Line> = [line_of(span("Display name", p.text))]
+    push_all(mut lines, app.input_lines(.Name(id.clone()), instance.name, instance.kind.display_name(), width))
+    push_all(mut lines, text_rows("Optional label shown in provider and model pickers.", p.subtle, width))
+    lines.push(blank_line())
+    let color = instance.config.extra.accent_color
+    lines.push(line_of(span("Accent color", p.text)))
+    push_all(mut lines, app.input_lines(.Color(id.clone()), color, "#7c3aed", width))
+    push_all(mut lines, text_rows("Use a six-digit hex color such as #7c3aed.", p.subtle, width))
+    lines.push(blank_line())
+    for f in backend.config_fields(instance.kind) {
+        let value = instance.config.field(f.key)
+        // Shown only while it is typed.
+        if f.key == .ServerPassword && !value.is_empty() { value = "••••••••" }
+        lines.push(line_of(span(f.label, p.text)))
+        push_all(mut lines, app.input_lines(.Field(id.clone(), f.key), value, f.placeholder, width))
+        push_all(mut lines, text_rows(f.description, p.subtle, width))
+        lines.push(blank_line())
+    }
+    push_all(mut lines, app.environment_lines(id, width))
+    lines
+}
+
+fn AppState.install_lines(app: AppState, width: u64) -> Vec<Line> {
+    let p = app.palette
+    let lines: Vec<Line> = []
+    for kind in backend.configurable_providers() {
+        let id = kind.id()
+        let .Some(main) = app.registry.settings.find(id) else { continue }
+        let others = app.registry.settings.instances().filter { i => i.kind == kind && i.id != id }
+        let open = app.views.providers.open.contains(kind)
+        let changed = main.config != backend.CliSettings.default().get(id) || !main.name.is_empty() || !others.is_empty()
+        let title: Vec<Span> = [span("${provider_icon(kind)} ", provider_color(kind, p)), span(kind.display_name(), p.text)]
+        if kind == .Cursor { title.push(span("  Early Access", p.warning)) }
+        if changed { title.push(span("  Custom", p.subtle)) }
+        if app.version_of(id) is .Some(v) { title.push(span("  ${plain(v.describe())}", if v.behind() { p.warning } else { p.subtle })) }
+        let controls = app.update_button(id)
+        controls.push(span(" ", p.text))
+        for s in toggle_pill(main.config.enabled, p, on(.Toggle(id.clone()))) { controls.push(s.clone()) }
+        controls.push(span(" ", p.text))
+        controls.push(settings_button("Add", .Plain, p, on(.Add(kind))))
+        controls.push(settings_button(if open { "Hide" } else { "Edit" }, .Plain, p, on(.Edit(kind))))
+        lines.push(card_row(title, controls, width, p))
+        if main.config.enabled { lines.push(card_row([span(plain(app.login(id).describe(app.registry.settings.label(id))), p.subtle)], [], width, p)) }
+        lines.push(blank_line())
+        if !open { continue }
+        push_all(mut lines, app.instance_lines(main, width))
+        lines.push(card_row([span("Additional instances", p.text)], [settings_button("Add", .Plain, p, on(.Add(kind)))], width, p))
+        if others.is_empty() {
+            push_all(mut lines, text_rows("Add another instance when the same provider needs separate paths, auth, or model preferences.", p.subtle, width))
+        }
+        for i in others {
+            lines.push(blank_line())
+            let asked = app.views.providers.removing == i.id
+            let buttons = app.update_button(i.id)
+            buttons.push(span(" ", p.text))
+            for s in toggle_pill(i.config.enabled, p, on(.Toggle(i.id.clone()))) { buttons.push(s.clone()) }
+            buttons.push(span(" ", p.text))
+            buttons.push(settings_button(if asked { "Confirm remove" } else { "Remove" }, .Plain, p, on(.Remove(i.id.clone()))))
+            lines.push(card_row([span("${plain(app.registry.settings.label(i.id))} · ${i.id} · ${if i.config.enabled { "enabled" } else { "disabled" }}", p.text)], buttons, width, p))
+            let status = if app.version_of(i.id) is .Some(v) { v.describe() } else { "Copied install settings can be edited independently." }
+            push_all(mut lines, text_rows(status, p.subtle, width))
+            lines.push(blank_line())
+            push_all(mut lines, app.instance_lines(i, width))
+        }
+        lines.push(blank_line())
+    }
+    for (icon, name) in [("◌", "GitHub Copilot"), ("◌", "Gemini"), ("◌", "ACP Registry"), ("◌", "Pi Agent")] {
+        lines.push(card_row([span("$icon $name", p.subtle)], [span("Soon ", p.subtle)], width, p))
+        lines.push(blank_line())
+    }
+    lines
+}
+
+fn AppState.providers_rows(app: AppState, width: u64) -> Vec<Line> needs { std.sys.Clock } {
+    let p = app.palette
+    let inner = sub_sat(width, 2)
+    let rows: Vec<Line> = []
+    if app.remote.is_on() {
+        push_all(mut rows, text_rows("These are the settings of local mode. ${app.remote.link.label} has its own.", p.warning, width))
+        rows.push(blank_line())
+    }
+    settings_section("Models", p, mut rows)
+    settings_row(SettingsItem {
+        title: "Text generation model",
+        description: "Used for generated commit messages, PR titles, and branch names. Runs Codex.",
+        reset: if app.config_of("codex").extra.text_model.is_empty() { .None } else { on(.ResetTextModel) },
+        children: app.select(.TextModel, app.text_model()),
+    }, width, p, mut rows)
+    let (favorite, hidden, moved, custom): (u64, u64, bool, u64) = (0, 0, false, 0)
+    for i in app.registry.settings.instances() {
+        favorite += i.config.extra.favorite_models.len()
+        hidden += i.config.extra.hidden_models.len()
+        moved = moved || i.config.has_model_preferences()
+        custom += i.config.custom_models.len()
+    }
+    settings_row(SettingsItem {
+        title: "Model preferences",
+        description: "Favorite, hide, and reorder provider models in the model picker, and choose their options.",
+        status: if moved { [("$favorite favorite · $hidden hidden", p.subtle)] } else { [] },
+        reset: if moved { on(.ResetPreferences) } else { .None },
+        children: app.preference_lines(inner),
+    }, width, p, mut rows)
+    settings_row(SettingsItem {
+        title: "Custom models",
+        description: "Add custom model slugs for supported providers.",
+        status: if custom > 0 { [("$custom saved model slug(s)", p.subtle)] } else { [] },
+        reset: if custom > 0 { on(.ResetCustom) } else { .None },
+        children: app.custom_model_lines(inner),
+    }, width, p, mut rows)
+    end_settings_section(mut rows)
+    settings_section("Provider Installs", p, mut rows)
+    let u = app.views.providers.updates
+    let checked = if u.checking { "Checking provider status..." } else if u.checked_at == 0 { "Provider status has not been checked yet." } else {
+        let ago = relative_time(u.checked_at, now_ms())
+        if ago == "now" { "Checked just now" } else { "Checked $ago ago" }
+    }
+    settings_row(SettingsItem {
+        title: "Provider installs",
+        description: "Override the CLI used for new sessions.",
+        status: [(checked, p.subtle)],
+        reset: if app.registry.settings == backend.CliSettings.default() { .None } else { on(.ResetInstalls) },
+        control: [settings_button(if u.checking { "Refreshing..." } else { "Refresh" }, if u.checking { .Disabled } else { .Plain }, p, on(.Refresh))],
+        children: app.install_lines(inner),
+    }, width, p, mut rows)
+    end_settings_section(mut rows)
+    rows
+}
 
 /// The view's rows; the router cuts or pads them to `width` by `height` cells.
 fn AppState.draw_providers_view(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
-    [line_of(span("Providers is not available yet.", app.palette.subtle))]
+    let rows = app.providers_rows(width)
+    app.views.providers.controls.show(rows, mut app.views.providers.scroll, height, app.palette)
 }
 
-/// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
-fn AppState.key_providers_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } { false }
+// --- Keys, clicks and text ---
 
-fn AppState.click_providers_view(mut app: AppState, hit: ProvidersViewHit) needs { std.sys.Clock } {}
+/// Returns whether the view used the key. Unused keys reach the global shortcuts, Esc and Tab.
+fn AppState.key_providers_view(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
+    if app.views.providers.editing.clone() is .Some(edit) {
+        let text = edit.1
+        match key.code {
+            .Esc => {
+                app.views.providers.editing = .None
+                app.views.providers.error = .None
+            }
+            .Enter => { let _ = app.commit_provider_input() }
+            .Backspace => app.type_provider_input(without_last_char(text))
+            .Char(c) => {
+                // AltGr characters arrive with Ctrl and Alt both set.
+                if key.ctrl && !key.alt { return false }
+                push_scalar(mut text, c)
+                app.type_provider_input(text)
+            }
+            .Tab | .BackTab | .Up | .Down => {
+                if app.commit_provider_input() {
+                    let next = Key { code: if key.code == .Up || key.code == .BackTab { .Up } else { .Down } }
+                    let _ = app.views.providers.controls.key(next, mut app.views.providers.scroll)
+                }
+            }
+            _ => ()
+        }
+        return true
+    }
+    if key.code == .Esc && app.views.providers.menu.is_some() {
+        app.views.providers.menu = .None
+        return true
+    }
+    match app.views.providers.controls.key(key, mut app.views.providers.scroll) {
+        .Unused => false
+        .Used => true
+        .Press(hit) => {
+            if hit is .View(.Providers(part)) { app.click_providers_view(part) }
+            true
+        }
+    }
+}
+
+fn AppState.type_provider_input(mut app: AppState, text: str) {
+    app.views.providers.error = .None
+    if app.views.providers.editing.clone() is .Some(edit) { app.views.providers.editing = .Some((edit.0, text.clone())) }
+}
+
+/// Pasted text without line breaks.
+fn AppState.paste_providers_view(mut app: AppState, text: str) {
+    if app.views.providers.editing.clone() is .Some(edit) { app.type_provider_input("${edit.1}$text") }
+}
 
 /// Drawing must clamp the position.
 fn AppState.wheel_providers_view(mut app: AppState, up: bool) {
     app.views.providers.scroll = if up { sub_sat(app.views.providers.scroll, WHEEL_ROWS) } else { app.views.providers.scroll + WHEEL_ROWS }
 }
 
-/// Pasted text without line breaks.
-fn AppState.paste_providers_view(mut app: AppState, text: str) {}
+/// What an input starts with.
+fn AppState.provider_input_value(app: AppState, target: ProviderInput) -> str {
+    match target {
+        .Name(id) => if app.registry.settings.find(id) is .Some(i) { i.name.clone() } else { "" }
+        .Color(id) => app.config_of(id).extra.accent_color.clone()
+        // A stored password is replaced, not shown.
+        .Field(id, key) => if key == .ServerPassword { "" } else { app.config_of(id).field(key) }
+        .EnvName(id) => if app.views.providers.env_instance == id { app.views.providers.env_name.clone() } else { "" }
+        .CustomModel | .EnvValue(_) => ""
+    }
+}
+
+/// Take the text being typed. False if it was refused, which keeps the input open.
+fn AppState.commit_provider_input(mut app: AppState) -> bool {
+    let .Some(edit) = app.views.providers.editing.clone() else { return true }
+    let (target, typed) = edit
+    // Windows' "Copy as path" puts quotes around a path.
+    let text = typed.trim().clone()
+    let path = target is .Field(_, .Binary) || target is .Field(_, .Home)
+    if path && text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") { text = text[1..text.len() - 1].clone() }
+    let problem: Option<str> = match target {
+        .CustomModel => app.add_custom_model(text)
+        .Name(id) => {
+            let kind = app.registry.settings.kind_of(id)
+            // Its provider's name is what a default instance is called without one of its own.
+            if id == kind.id() && text == kind.display_name() { text = "" }
+            let found: Option<str> = if id == kind.id() && text.is_empty() { .None } else { app.registry.settings.name_problem(id, text) }
+            if found.is_none() { app.registry.settings.rename(id, text) }
+            found
+        }
+        .Color(id) => {
+            if text.is_empty() || backend.is_accent_color(text) {
+                let config = app.config_of(id)
+                config.extra.accent_color = text
+                app.configure(id, config)
+                Option<str>.None
+            } else { .Some("Use a six-digit hex color such as #7c3aed.") }
+        }
+        .Field(id, key) => {
+            let config = app.config_of(id)
+            // Leaving the password input empty keeps the stored one.
+            if key == .ServerPassword && text.is_empty() { Option<str>.None } else {
+                let found = config.set_field(key, text)
+                if found.is_none() {
+                    app.configure(id, config)
+                    app.views.providers.updates.refresh = app.views.providers.updates.refresh || key == .Binary
+                }
+                found
+            }
+        }
+        .EnvName(id) => {
+            if text.is_empty() || backend.is_env_name(text) {
+                app.env_draft(id)
+                app.views.providers.env_name = text
+                Option<str>.None
+            } else { .Some("Use letters, digits and underscores, not starting with a digit") }
+        }
+        .EnvValue(id) => {
+            app.env_draft(id)
+            // Spaces can be part of a value.
+            if typed.is_empty() { Option<str>.None } else { app.add_variable(id, typed) }
+        }
+    }
+    app.views.providers.error = problem.clone()
+    if problem.is_some() { return false }
+    app.views.providers.editing = .None
+    true
+}
+
+/// Start a new variable for `instance`, unless one was begun.
+fn AppState.env_draft(mut app: AppState, instance: str) {
+    if app.views.providers.env_instance == instance { return }
+    app.views.providers.env_instance = instance.clone()
+    app.views.providers.env_name = ""
+    app.views.providers.env_sensitive = true
+}
+
+fn AppState.add_variable(mut app: AppState, instance: str, value: str) -> Option<str> {
+    let name = app.views.providers.env_name.clone()
+    if name.is_empty() { return .Some("Enter the variable's name first") }
+    let config = app.config_of(instance)
+    config.set_variable(backend.EnvVariable { name, value: value.clone(), sensitive: app.views.providers.env_sensitive })
+    app.configure(instance, config)
+    app.settings.recheck = true
+    app.views.providers.env_instance = ""
+    app.views.providers.env_name = ""
+    .None
+}
+
+fn AppState.add_custom_model(mut app: AppState, slug: str) -> Option<str> {
+    if slug.is_empty() { return .None }
+    let instance = app.shown_instance(app.views.providers.custom_of)
+    if !backend.is_custom_model_id(slug) { return .Some("Not a model id") }
+    if app.entry(instance).models.any({ m => m.slug == slug }) { return .Some("$slug is already in the list") }
+    let config = app.config_of(instance)
+    config.custom_models.push(slug.clone())
+    app.configure(instance, config)
+    .None
+}
+
+fn AppState.remove_custom_model(mut app: AppState, instance: str, slug: str) {
+    let config = app.config_of(instance)
+    config.custom_models.retain { m => m != slug }
+    config.model_options.retain { o => o.model != slug }
+    config.extra.favorite_models.retain { m => m != slug }
+    config.extra.model_order.retain { m => m != slug }
+    app.configure(instance, config)
+}
+
+/// Step a model option through the CLI's default and each choice.
+fn AppState.step_model_option(mut app: AppState, slug: str, id: str) {
+    let instance = app.shown_instance(app.views.providers.preferences_of)
+    let models = app.entry(instance).models
+    let .Some(at) = models.find_index({ m => m.slug == slug }) else { return }
+    for option in app.model_options(instance, models[at]) {
+        if option.id != id { continue }
+        let config = app.config_of(instance)
+        let next = if config.option(slug, id) is .Some(now) { (option.choices.find_index({ c => c == now }) ?? 0) + 1 } else { 0 }
+        config.set_option(slug, id, if next < option.choices.len() { .Some(option.choices[next].clone()) } else { Option<str>.None })
+        app.configure(instance, config)
+    }
+}
+
+fn AppState.choose_from_menu(mut app: AppState, index: u64) {
+    let .Some(menu) = app.views.providers.menu else { return }
+    let choices = app.menu_choices(menu)
+    app.views.providers.menu = .None
+    if index >= choices.len() { return }
+    let value = choices[index].0.clone()
+    match menu {
+        .TextModel => {
+            let config = app.config_of("codex")
+            config.extra.text_model = if value == backend.TEXT_GENERATION_MODEL { "" } else { value }
+            app.configure("codex", config)
+        }
+        .PreferencesInstance => { app.views.providers.preferences_of = value }
+        .CustomInstance => { app.views.providers.custom_of = value }
+    }
+}
+
+/// Remove an added instance, once asked twice.
+fn AppState.press_remove_instance(mut app: AppState, instance: str) {
+    if app.instance_is_busy(instance) {
+        app.status = .Some("Wait for its running turn")
+        return
+    }
+    if app.views.providers.removing != instance {
+        app.views.providers.removing = instance.clone()
+        return
+    }
+    app.views.providers.removing = ""
+    app.remove_instance(instance)
+    app.views.providers.updates.versions.retain { v => v.instance != instance }
+}
+
+fn AppState.click_providers_view(mut app: AppState, hit: ProvidersViewHit) needs { std.sys.Clock } {
+    // A click elsewhere takes what was typed, as leaving an input does in t1code.
+    if app.views.providers.editing is .Some(edit) {
+        if hit is .Input(target) && target == edit.0 { return }
+        if !app.commit_provider_input() { return }
+    }
+    app.views.providers.controls.selected = on(hit)
+    if !(hit is .Remove(_)) { app.views.providers.removing = "" }
+    if !(hit is .Menu(_) | .Choose(_)) { app.views.providers.menu = .None }
+    let shown = app.shown_instance(app.views.providers.preferences_of)
+    match hit {
+        .OpenFromNotice => app.open_main_view(.Providers)
+        .DismissNotice => {
+            if app.update_notice(now_ms()) is .Some(notice) { app.prefs.dismissedProviderUpdateNotificationKeys.push(notice.key.clone()) }
+        }
+        .Refresh => {
+            app.views.providers.updates.refresh = true
+            app.settings.recheck = true
+            app.refresh_server_providers()
+        }
+        .ResetInstalls => app.reset_installs()
+        .Menu(menu) => { app.views.providers.menu = if app.views.providers.menu == .Some(menu) { .None } else { .Some(menu) } }
+        .Choose(i) => app.choose_from_menu(i)
+        .ResetTextModel => {
+            let config = app.config_of("codex")
+            config.extra.text_model = ""
+            app.configure("codex", config)
+        }
+        .ResetPreferences => {
+            for i in app.registry.settings.instances() {
+                let config = i.config.clone()
+                config.reset_model_preferences()
+                app.configure(i.id, config)
+            }
+        }
+        .Star(slug) => {
+            let config = app.config_of(shown)
+            config.toggle_favorite(slug)
+            app.configure(shown, config)
+        }
+        .Move(slug, up) => {
+            let config = app.config_of(shown)
+            config.move_model(app.entry(shown).models, slug, up)
+            app.configure(shown, config)
+        }
+        .HideModel(slug) => {
+            let config = app.config_of(shown)
+            config.toggle_hidden(slug)
+            app.configure(shown, config)
+        }
+        .Option(slug, id) => app.step_model_option(slug, id)
+        .MoreModels => { app.views.providers.all_models = !app.views.providers.all_models }
+        .Input(target) => {
+            let value = app.provider_input_value(target)
+            app.views.providers.error = .None
+            app.views.providers.editing = .Some((target.clone(), value))
+        }
+        .AddCustom => { app.views.providers.editing = .Some((.CustomModel, "")) }
+        .ResetCustom => {
+            for i in app.registry.settings.instances() { for slug in i.config.custom_models { app.remove_custom_model(i.id, slug) } }
+        }
+        .RemoveCustom(instance, slug) => app.remove_custom_model(instance, slug)
+        .MoreCustom => { app.views.providers.all_custom = !app.views.providers.all_custom }
+        .Toggle(instance) => {
+            let config = app.config_of(instance)
+            config.enabled = !config.enabled
+            app.configure(instance, config)
+            app.views.providers.updates.refresh = true
+        }
+        .Update(instance) => app.request_update(instance)
+        .Add(kind) => {
+            let id = app.add_instance(kind)
+            if !app.views.providers.open.contains(kind) { app.views.providers.open.push(kind) }
+            app.views.providers.updates.refresh = true
+            // Its name is open to edit.
+            let target = ProviderInput.Name(id.clone())
+            app.views.providers.editing = .Some((target.clone(), app.provider_input_value(target)))
+            app.views.providers.controls.selected = on(.Input(target))
+            app.views.providers.controls.follow = true
+        }
+        .Edit(kind) => {
+            if app.views.providers.open.contains(kind) { app.views.providers.open.retain { k => k != kind } } else { app.views.providers.open.push(kind) }
+        }
+        .Remove(instance) => app.press_remove_instance(instance)
+        .EnvSensitive(instance) => {
+            app.env_draft(instance)
+            app.views.providers.env_sensitive = !app.views.providers.env_sensitive
+        }
+        .EnvAdd(instance) => {
+            app.env_draft(instance)
+            let target = if app.views.providers.env_name.is_empty() { ProviderInput.EnvName(instance.clone()) } else { ProviderInput.EnvValue(instance.clone()) }
+            app.views.providers.editing = .Some((target, app.views.providers.env_name.clone()))
+            if !app.views.providers.env_name.is_empty() { app.type_provider_input("") }
+        }
+        .EnvRemove(instance, name) => {
+            let config = app.config_of(instance)
+            config.extra.environment.retain { v => v.name != name }
+            app.configure(instance, config)
+            app.settings.recheck = true
+        }
+    }
+}
+
+/// Put every default instance back to its defaults. Added instances stay, as their threads need them.
+fn AppState.reset_installs(mut app: AppState) {
+    let defaults = backend.CliSettings.default()
+    for kind in backend.configurable_providers() {
+        let config = defaults.get(kind.id())
+        // Models have resets of their own.
+        let old = app.config_of(kind.id())
+        config.custom_models = old.custom_models.clone()
+        config.model_options = old.model_options.clone()
+        config.extra.favorite_models = old.extra.favorite_models.clone()
+        config.extra.hidden_models = old.extra.hidden_models.clone()
+        config.extra.model_order = old.extra.model_order.clone()
+        config.extra.text_model = old.extra.text_model.clone()
+        app.registry.settings.rename(kind.id(), "")
+        app.configure(kind.id(), config)
+    }
+    app.settings.recheck = true
+    app.views.providers.updates.refresh = true
+}

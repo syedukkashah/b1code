@@ -27,7 +27,13 @@ layer FakeCli(lines: Vec<str>, sent: view std.sync.Channel<str>, exits_ok: bool)
     }
 }
 
-layer AllowAll: Approvals { fn wait(id: str) -> bool { true } }
+/// Allows everything and answers `yes` to the questions in questions_tests.blood.
+layer AllowAll: Approvals {
+    fn wait(id: str) -> provider.Decision { .Accept }
+    fn answers(id: str) -> Option<Vec<provider.Answer>> {
+        .Some([provider.Answer { id: "db", text: "yes" }, provider.Answer { id: "Which one?", text: "yes" }])
+    }
+}
 
 struct Ran { events: Vec<ProviderEvent>, sent: Vec<str> }
 
@@ -186,10 +192,10 @@ test "approval turns resume the session and drop it when that fails" {
     assert claude.events[0] == ProviderEvent.SessionReady { session_id: .Some("") }
     assert claude.events.len() == 2
 
-    let args = claude_approval_command(asking(.Some("s-1"))).args
+    let args = claude_command(asking(.Some("s-1"))).args
     assert args[args.len() - 2] == "--resume" && args[args.len() - 1] == "s-1"
     // An id that reads as a flag starts a new session.
-    assert claude_approval_command(asking(.Some("--x"))).args == claude_approval_command(asking(.None)).args
+    assert claude_command(asking(.Some("--x"))).args == claude_command(asking(.None)).args
     assert codex_opening(asking(.Some("--x"))).contains("thread/start")
 }
 

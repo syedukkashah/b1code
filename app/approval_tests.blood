@@ -4,7 +4,7 @@ fn waiting_app(summary: str) -> AppState needs { std.sys.Clock } {
     let app = demo()
     app.composer = "go"
     app.submit_composer()
-    app.apply_provider_event(.ApprovalRequested { id: "r1", summary: summary.clone() })
+    app.apply_provider_event(.ApprovalRequested { id: "r1", summary: summary.clone(), kind: "command" })
     app
 }
 
@@ -13,7 +13,10 @@ fn rest() needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.t
 
 fn answer_to(mut app: AppState, code: KeyCode) -> Option<ApprovalAnswer> needs { std.sys.Clock } {
     handle_key(mut app, Key { code })
-    app.take_approval_answer()
+    let .Some(answer) = app.take_approval_answer() else { return .None }
+    // Turn ids are random; turns_tests.blood checks them.
+    answer.turn_id = ""
+    .Some(answer)
 }
 
 test "y allows once, n and escape deny, other keys do nothing" {
@@ -26,13 +29,13 @@ test "y allows once, n and escape deny, other keys do nothing" {
         rest()
         assert answer_to(mut yes, .Enter).is_none()
         rest()
-        assert answer_to(mut yes, .Char('y')) == .Some(ApprovalAnswer { id: "r1", allow: true })
+        assert answer_to(mut yes, .Char('y')) == .Some(ApprovalAnswer { id: "r1", decision: .Accept })
         assert yes.approval.is_none()
 
         let no = waiting_app("x")
-        assert answer_to(mut no, .Char('n')) == .Some(ApprovalAnswer { id: "r1", allow: false })
+        assert answer_to(mut no, .Char('n')) == .Some(ApprovalAnswer { id: "r1", decision: .Decline })
         let esc = waiting_app("x")
-        assert answer_to(mut esc, .Esc) == .Some(ApprovalAnswer { id: "r1", allow: false })
+        assert answer_to(mut esc, .Esc) == .Some(ApprovalAnswer { id: "r1", decision: .Decline })
     }
 }
 
@@ -62,7 +65,7 @@ test "a long request must be read to its end before it can be allowed" {
         }
         assert render(mut app, 80, 24).contains("LAST")
         rest()
-        assert answer_to(mut app, .Char('y')) == .Some(ApprovalAnswer { id: "r1", allow: true })
+        assert answer_to(mut app, .Char('y')) == .Some(ApprovalAnswer { id: "r1", decision: .Accept })
     }
 }
 
@@ -93,8 +96,8 @@ test "tiny screens draw but cannot allow" {
 test "a request without a running turn is denied, and the end of a turn closes its request" {
     provide { std.sys.Clock.Test } {
         let idle = demo()
-        idle.apply_provider_event(.ApprovalRequested { id: "r2", summary: "x" })
-        assert idle.take_approval_answer() == .Some(ApprovalAnswer { id: "r2", allow: false })
+        idle.apply_provider_event(.ApprovalRequested { id: "r2", summary: "x", kind: "command" })
+        assert idle.take_approval_answer() == .Some(ApprovalAnswer { id: "r2", decision: .Cancel })
         let app = waiting_app("x")
         app.apply_provider_event(.Failed("gone"))
         assert app.approval.is_none()
@@ -111,16 +114,4 @@ test "the palette switches the runtime mode" {
         app.run_command(found[0].command)
         assert app.draft_runtime == .FullAccess
     }
-}
-
-test "waiting ends with the matching answer, and with a no once the channel closes" {
-    let answers = std.sync.Channel.new<ApprovalAnswer>(0)
-    let _ = answers.try_send(ApprovalAnswer { id: "old", allow: true })
-    let _ = answers.try_send(ApprovalAnswer { id: "r1", allow: true })
-    provide { UserApprovals(answers) } {
-        assert backend.Approvals.wait("r1")
-        std.sync.Channel.close(answers)
-        assert !backend.Approvals.wait("r2")
-    }
-    std.sync.Channel.release(move answers)
 }

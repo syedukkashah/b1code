@@ -1,0 +1,431 @@
+// Where threads work: the project's folder or a git worktree, and on which branch. Ported from the
+// branch and environment controls of t1code `apps/tui/src/ui.tsx`, and from the worktree clean-up of
+// `apps/web/src/components/Sidebar.tsx`, which its TUI does not have.
+//
+// t1code keeps a draft until the first prompt; here the thread exists at once, so `Thread.new_worktree`
+// says that the first prompt makes the worktree. Git runs on a worker (branches.blood).
+namespace app
+
+const LOCAL_ICON: str = "\u{f024b}"
+const WORKTREE_ICON: str = "\u{f0645}"
+const BRANCH_ICON: str = "\u{f062c}"
+const LOCAL_BRANCH_ICON: str = "\u{f02a2}"
+const CHECK_ICON: str = "\u{f012c}"
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceMenu { Env, Branch, Remove }
+
+@derive(Copy, Eq, Show)
+pub enum WorkspaceHit { Env, Branch, Item(u64), Answer(bool) }
+
+/// Give a new worktree's branch a name that fits the prompt.
+struct BranchNameJob { thread_id: str, path: str, branch: str, prompt: str, setup: backend.CliSetup, model: str }
+
+pub struct WorkspaceState {
+    pub menu: WorkspaceMenu = .Env,
+    /// The highlighted row of an open menu.
+    index: u64 = 0,
+    /// Whether the removal question stands on Remove.
+    yes: bool = false,
+    removals: Vec<Removal> = [],
+    list: BranchList = BranchList {},
+    /// The folder `list` belongs to, and what it was asked for.
+    root: str = "",
+    asked: str = "",
+    id: u64 = 0,
+    jobs: Vec<BranchJob> = [],
+    names: Vec<BranchNameJob> = [],
+    /// First prompts that wait for their worktree.
+    waiting: Vec<TurnDraft> = [],
+    /// The folder where a checkout runs.
+    switching: Option<str> = .None,
+    /// Raised to read the branches again.
+    round: u64 = 0,
+}
+
+fn same_folder(a: str, b: str) -> bool { same_directory(std.path.host_flavor(), a, b) }
+
+/// The project whose branches are shown: its id and folder.
+fn AppState.workspace_project(app: AppState) -> Option<(str, str)> {
+    let id = if app.active_thread() is .Some(thread) { thread.project_id.clone() } else { app.selected_project.clone() ?? "" }
+    if app.engine.model().project(id) is .Some(project) { .Some((id, project.workspace_root.clone())) } else { .None }
+}
+
+fn AppState.active_worktree(app: AppState) -> Option<str> {
+    if app.active_thread() is .Some(thread) { thread.worktree_path.clone() } else { .None }
+}
+
+/// Whether the next prompt makes a worktree.
+fn AppState.makes_worktree(app: AppState) -> bool {
+    match app.active_thread() {
+        .Some(thread) => thread.new_worktree && thread.worktree_path.is_none() && thread.messages.is_empty()
+        .None => app.prefs.new_worktree()
+    }
+}
+
+/// Whether the active thread has started, so that it cannot move to a new worktree.
+fn AppState.workspace_locked(app: AppState) -> bool {
+    if app.active_thread() is .Some(thread) { !thread.messages.is_empty() || thread.session.is_some() } else { false }
+}
+
+/// The controls are for local projects in a git repository.
+fn AppState.has_workspace_controls(app: AppState) -> bool {
+    !app.remote.is_on() && app.workspace.list.is_repo && app.workspace_project().is_some() && same_folder(app.workspace.root, app.active_root())
+}
+
+/// The branch the controls show.
+fn AppState.shown_branch(app: AppState) -> Option<str> {
+    let chosen: Option<str> = if app.active_thread() is .Some(thread) { thread.branch.clone() } else { .None }
+    let head = app.workspace.list.head.clone()
+    if app.makes_worktree() { return if chosen.is_some() { chosen } else { head } }
+    if head.is_some() { head } else { chosen }
+}
+
+fn AppState.branch_label(app: AppState) -> str {
+    match app.shown_branch() {
+        .None => "Select branch"
+        .Some(name) => if app.makes_worktree() { "From ${plain(name)}" } else { plain(name) }
+    }
+}
+
+/// Read the branches again, after something outside this file may have changed them.
+fn AppState.refresh_branches(mut app: AppState) { app.workspace.round += 1 }
+
+// --- New threads ---
+
+/// What `chat.new` does: a new thread that keeps the branch and worktree of the active one.
+/// `chat.newLocal` starts from the settings instead, as `create_thread` does.
+fn AppState.create_thread_like_active(mut app: AppState, project_id: str) needs { std.sys.Clock } {
+    let branch: Option<str> = .None
+    let worktree: Option<str> = .None
+    let new_worktree = app.prefs.new_worktree()
+    if app.active_thread() is .Some(thread) {
+        if thread.project_id == project_id {
+            branch = thread.branch.clone()
+            worktree = thread.worktree_path.clone()
+            new_worktree = thread.new_worktree && worktree.is_none() && thread.messages.is_empty()
+        }
+    }
+    let .Some(id) = app.create_thread(project_id) else { return }
+    if app.remote.is_on() { return }
+    if branch.is_some() || worktree.is_some() || new_worktree != app.prefs.new_worktree() {
+        let _ = app.dispatch(.ThreadWorkspaceSet { thread_id: id, branch, worktree_path: worktree, new_worktree })
+    }
+}
+
+/// Give a thread that was just created the mode of the settings.
+fn AppState.use_default_workspace(mut app: AppState, thread_id: str) needs { std.sys.Clock } {
+    if app.remote.is_on() || !app.prefs.new_worktree() { return }
+    let _ = app.dispatch(.ThreadWorkspaceSet { thread_id: thread_id.clone(), branch: .None, worktree_path: .None, new_worktree: true })
+}
+
+// --- Sending ---
+
+fn AppState.is_waiting(app: AppState, thread_id: str) -> bool {
+    app.workspace.waiting.find_index({ d => d.thread_id == thread_id }).is_some()
+}
+
+/// Keep a prompt back when it cannot start in its folder yet. It stays in the composer until it does.
+fn AppState.hold_turn(mut app: AppState, draft: TurnDraft) -> bool needs { std.sys.Clock } {
+    if app.is_waiting(draft.thread_id) {
+        app.status = .Some("The worktree is still being created")
+        return true
+    }
+    if app.workspace.switching.is_some() {
+        app.status = .Some("Wait until the branch has changed")
+        return true
+    }
+    let base: str = ""
+    if app.engine.model().thread(draft.thread_id) is .Some(thread) {
+        if !thread.new_worktree || thread.worktree_path.is_some() || !thread.messages.is_empty() { return false }
+        base = thread.branch.clone() ?? ""
+    } else { return false }
+    let .Some((_, root)) = app.workspace_project() else { return false }
+    // t1code takes 8 digits of a random id. Another try gets another name.
+    let hash = std.hash.blake3(std.bytes.of_str("$root ${draft.thread_id} ${now_ms()}"))
+    let key = ""
+    std.enc.push_hex(mut key, hash, 4)
+    app.workspace.jobs.push(.Create { thread_id: draft.thread_id.clone(), root, base, branch: "$WORKTREE_BRANCH_PREFIX/$key" })
+    app.workspace.waiting.push(draft.clone())
+    app.status = .Some("Creating worktree…")
+    true
+}
+
+/// Start the prompt that waited for `thread_id`, and take it out of the composer if it is still there.
+fn AppState.release_turn(mut app: AppState, thread_id: str) -> Option<TurnDraft> needs { std.sys.Clock } {
+    let .Some(at) = app.workspace.waiting.find_index { d => d.thread_id == thread_id } else { return .None }
+    let draft = app.workspace.waiting[at].clone()
+    app.workspace.waiting.retain { d => d.thread_id != thread_id }
+    if !app.begin_turn(draft) { return .None }
+    if app.is_selected(thread_id) {
+        if app.composer.trim() == draft.text {
+            app.composer = ""
+            app.images.list = []
+        }
+    } else {
+        app.work.drafts.retain { d => d.thread_id != thread_id || d.text.trim() != draft.text }
+    }
+    .Some(draft)
+}
+
+// --- Choosing ---
+
+fn AppState.toggle_workspace_menu(mut app: AppState, menu: WorkspaceMenu) {
+    if app.overlay == .Workspace && app.workspace.menu == menu {
+        app.overlay = .None
+        return
+    }
+    if !app.has_workspace_controls() { return }
+    if menu == .Branch {
+        app.refresh_branches()
+        if app.workspace.list.branches.is_empty() { return }
+    }
+    app.workspace.menu = menu
+    app.workspace.index = if menu == .Env && app.shows_worktree() { 1 } else { 0 }
+    app.overlay = .Workspace
+}
+
+/// Whether the mode control says "New worktree".
+fn AppState.shows_worktree(app: AppState) -> bool { app.active_worktree().is_some() || app.makes_worktree() }
+
+fn AppState.choose_env(mut app: AppState, worktree: bool) needs { std.sys.Clock } {
+    app.overlay = .None
+    app.focus = .Composer
+    if app.workspace_locked() || app.active_worktree().is_some() {
+        app.status = .Some("This thread already has its folder. Start a new thread to change it")
+        return
+    }
+    let .Some(thread_id) = app.ensure_thread() else { return }
+    if app.is_waiting(thread_id) { return }
+    let branch: Option<str> = if app.active_thread() is .Some(thread) { thread.branch.clone() } else { .None }
+    if branch.is_none() { branch = app.workspace.list.head.clone() }
+    let events = app.dispatch(.ThreadWorkspaceSet { thread_id, branch, worktree_path: .None, new_worktree: worktree })
+    if !events.is_empty() { app.status = .Some(if worktree { "New worktree mode" } else { "Local mode" }) }
+}
+
+/// Whether a turn runs in `folder`, whichever thread it belongs to.
+fn AppState.folder_is_busy(app: AppState, folder: str) -> bool {
+    for thread in app.engine.model().threads {
+        if thread.is_running() && same_folder(app.thread_cwd(thread.id), folder) { return true }
+    }
+    false
+}
+
+fn AppState.choose_branch(mut app: AppState, branch: Branch) needs { std.sys.Clock } {
+    app.overlay = .None
+    app.focus = .Composer
+    if app.workspace.switching.is_some() { return }
+    let .Some((_, root)) = app.workspace_project() else { return }
+    let base_only = app.makes_worktree()
+    let worktree = app.active_worktree()
+    let .Some(thread_id) = app.ensure_thread() else { return }
+    if app.is_waiting(thread_id) {
+        app.status = .Some("The worktree is still being created")
+        return
+    }
+    if base_only { return app.use_branch(thread_id, .Some(branch.name.clone()), .None, true) }
+    // A branch is checked out in one place only, so the thread goes there.
+    if branch.worktree is .Some(path) {
+        return app.use_branch(thread_id, .Some(branch.name.clone()), if same_folder(path, root) { .None } else { .Some(path.clone()) }, false)
+    }
+    let next: Option<str> = if branch.is_default { .None } else { worktree.clone() }
+    let folder = next.clone() ?? root
+    let running = if app.active_thread() is .Some(thread) { thread.is_running() } else { false }
+    if running || app.folder_is_busy(folder) {
+        app.status = .Some("⚠ A turn is running in this folder. Change the branch when it has finished")
+        return
+    }
+    app.workspace.switching = .Some(folder.clone())
+    app.workspace.jobs.push(.Checkout { thread_id, folder, branch: branch.name.clone(), worktree: next })
+    app.status = .Some("Switching to ${plain(branch.name)}…")
+}
+
+fn AppState.use_branch(mut app: AppState, thread_id: str, branch: Option<str>, worktree: Option<str>, new_worktree: bool) needs { std.sys.Clock } {
+    let events = app.dispatch(.ThreadWorkspaceSet { thread_id: thread_id.clone(), branch: branch.clone(), worktree_path: worktree.clone(), new_worktree })
+    // No event: dispatch failed and already set the status.
+    if events.is_empty() { return }
+    app.status = .Some(if branch is .Some(name) { "Branch ${plain(name)}" } else { "Branch updated" })
+}
+
+// --- Removing worktrees ---
+
+/// The worktrees of what is about to be deleted.
+fn AppState.worktrees_of(app: AppState, item: SidebarItem) -> Vec<Removal> {
+    let found: Vec<Removal> = []
+    if app.remote.is_on() { return found }
+    let model = app.engine.model()
+    for thread in model.threads {
+        let included = match item {
+            .Project(id) => thread.project_id == id
+            .Thread(id) => thread.id == id
+            .Threads(ids) => ids.contains(thread.id)
+        }
+        let .Some(path) = thread.worktree_path else { continue }
+        if !included || found.find_index({ r => same_folder(r.path, path) }).is_some() { continue }
+        let root = if model.project(thread.project_id) is .Some(project) { project.workspace_root.clone() } else { "." }
+        found.push(Removal { root, path: path.clone() })
+    }
+    found
+}
+
+/// Ask about those of `before` that no thread and no project uses any more.
+fn AppState.offer_worktree_removal(mut app: AppState, before: Vec<Removal>) {
+    let unused: Vec<Removal> = []
+    let model = app.engine.model()
+    for removal in before {
+        let used = model.threads.find_index({ t => if t.worktree_path is .Some(path) { same_folder(path, removal.path) } else { false } }).is_some()
+            || model.projects.find_index({ p => same_folder(p.workspace_root, removal.path) }).is_some()
+        if !used { unused.push(removal.clone()) }
+    }
+    if unused.is_empty() { return }
+    app.workspace.removals = unused
+    app.workspace.yes = false
+    app.workspace.menu = .Remove
+    app.overlay = .Workspace
+}
+
+fn AppState.answer_removal(mut app: AppState, yes: bool) {
+    app.overlay = .None
+    let removals = std.mem.take(mut app.workspace.removals)
+    if !yes { return }
+    app.workspace.jobs.push(.Remove(removals))
+    app.status = .Some("Removing worktree…")
+}
+
+// --- Keys and clicks ---
+
+fn handle_workspace(mut app: AppState, key: Key) needs { std.sys.Clock } {
+    if app.workspace.menu == .Remove {
+        match key.code {
+            .Esc | .Char('n') | .Char('N') => app.answer_removal(false)
+            .Char('y') | .Char('Y') => app.answer_removal(true)
+            .Left | .Right | .Tab | .BackTab => { app.workspace.yes = !app.workspace.yes }
+            .Enter => app.answer_removal(app.workspace.yes)
+            _ => ()
+        }
+        return
+    }
+    let count = if app.workspace.menu == .Env { 2 } else { app.workspace.list.branches.len() }
+    match key.code {
+        .Esc => {
+            app.overlay = .None
+            app.focus = .Composer
+        }
+        .Up => { app.workspace.index = sub_sat(app.workspace.index, 1) }
+        .Down => { app.workspace.index = std.num.min(app.workspace.index + 1, sub_sat(count, 1)) }
+        .Enter => app.pick_workspace_item(app.workspace.index)
+        _ => ()
+    }
+}
+
+fn AppState.pick_workspace_item(mut app: AppState, index: u64) needs { std.sys.Clock } {
+    if app.workspace.menu == .Env { return app.choose_env(index == 1) }
+    if index < app.workspace.list.branches.len() { app.choose_branch(app.workspace.list.branches[index].clone()) }
+}
+
+/// A click while a menu or the question is open. One outside closes it, which answers no.
+fn click_workspace(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
+    match hit {
+        .Popup => ()
+        .Workspace(.Item(i)) => app.pick_workspace_item(i)
+        .Workspace(.Answer(yes)) => app.answer_removal(yes)
+        .Workspace(.Env) => if app.workspace.menu == .Remove { app.answer_removal(false) } else { app.toggle_workspace_menu(.Env) }
+        .Workspace(.Branch) => if app.workspace.menu == .Remove { app.answer_removal(false) } else { app.toggle_workspace_menu(.Branch) }
+        _ => if app.workspace.menu == .Remove { app.answer_removal(false) } else { app.overlay = .None }
+    }
+}
+
+// --- The worker's reports ---
+
+fn AppState.apply_branch_report(mut app: AppState, report: BranchReport) needs { std.sys.Clock } {
+    match report {
+        .Listed { id, list } => if id == app.workspace.id {
+            // Keep the highlight on its branch.
+            let marked = if app.workspace.index < app.workspace.list.branches.len() { app.workspace.list.branches[app.workspace.index].name.clone() } else { "" }
+            app.workspace.list = list.clone()
+            if app.overlay == .Workspace && app.workspace.menu == .Branch {
+                app.workspace.index = list.branches.find_index({ b => b.name == marked }) ?? 0
+                if list.branches.is_empty() { app.overlay = .None }
+            }
+        }
+        .CheckedOut { thread_id, branch, worktree } => {
+            app.workspace.switching = .None
+            app.refresh_branches()
+            app.use_branch(thread_id, branch, worktree, false)
+        }
+        .CheckoutFailed(message) => {
+            app.workspace.switching = .None
+            app.refresh_branches()
+            app.status = .Some("⚠ $message")
+        }
+        .Created { thread_id, branch, path } => {
+            app.refresh_branches()
+            let events = app.dispatch(.ThreadWorkspaceSet {
+                thread_id: thread_id.clone(), branch: .Some(branch.clone()), worktree_path: .Some(path.clone()), new_worktree: false,
+            })
+            if events.is_empty() {
+                // The thread was deleted meanwhile.
+                app.workspace.waiting.retain { d => d.thread_id != thread_id }
+                app.status = .Some("The worktree ${plain(path)} was created, but its thread is gone")
+                return
+            }
+            let .Some(draft) = app.release_turn(thread_id) else { return }
+            app.workspace.names.push(BranchNameJob {
+                thread_id: thread_id.clone(), path: path.clone(), branch: branch.clone(), prompt: draft.text.clone(),
+                setup: app.registry.setup("codex", ""), model: app.text_model(),
+            })
+        }
+        .NoRepository { thread_id } => {
+            app.dispatch(.ThreadWorkspaceSet { thread_id: thread_id.clone(), branch: .None, worktree_path: .None, new_worktree: false })
+            let _ = app.release_turn(thread_id)
+        }
+        .CreateFailed { thread_id, message } => {
+            // The prompt is still in the composer.
+            app.workspace.waiting.retain { d => d.thread_id != thread_id }
+            app.status = .Some("⚠ $message")
+        }
+        .Renamed { thread_id, path, from, to } => {
+            app.refresh_branches()
+            let current = if app.engine.model().thread(thread_id) is .Some(thread) {
+                thread.worktree_path == Option.Some(path.clone()) && thread.branch == Option.Some(from.clone())
+            } else { false }
+            if current { let _ = app.dispatch(.ThreadWorkspaceSet { thread_id: thread_id.clone(), branch: .Some(to.clone()), worktree_path: .Some(path.clone()) }) }
+        }
+        .Removed { count, problems } => {
+            app.refresh_branches()
+            app.status = .Some(if !problems.is_empty() {
+                "⚠ Worktree kept. ${std.text.join(problems, "; ")}"
+            } else if count == 1 { "Worktree removed" } else { "$count worktrees removed" })
+        }
+    }
+}
+
+/// Ask for the branches when the folder changed or something may have changed them.
+fn AppState.ask_for_branches(mut app: AppState) {
+    if app.remote.is_on() || app.workspace_project().is_none() { return }
+    let root = app.active_root()
+    let running = if app.active_thread() is .Some(thread) { thread.is_running() } else { false }
+    let wanted = "$root|$running|${app.terminal.is_busy()}|${app.workspace.round}"
+    if wanted == app.workspace.asked { return }
+    if root != app.workspace.root { app.workspace.list = BranchList {} }
+    app.workspace.asked = wanted
+    app.workspace.root = root.clone()
+    app.workspace.id += 1
+    app.workspace.jobs.push(.List { id: app.workspace.id, root })
+}
+
+/// Take in the reports and hand out the jobs. Called for every frame. Returns whether anything came in.
+fn AppState.sync_workspace(
+    mut app: AppState, jobs: std.sync.Channel<BranchJob>, names: std.sync.Channel<BranchNameJob>, reports: std.sync.Channel<BranchReport>,
+) -> bool needs { std.sys.Clock } {
+    let any = false
+    while reports.try_recv() is .Ok(report) {
+        app.apply_branch_report(report)
+        any = true
+    }
+    app.ask_for_branches()
+    // The channels are unbounded and close only after the loop ends.
+    for job in std.mem.take(mut app.workspace.jobs) { let _ = jobs.try_send(job.clone()) }
+    for job in std.mem.take(mut app.workspace.names) { let _ = names.try_send(job.clone()) }
+    any
+}

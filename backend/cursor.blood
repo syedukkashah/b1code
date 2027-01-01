@@ -1,0 +1,437 @@
+// The conversation with Cursor: `agent acp`, the Agent Client Protocol (JSON-RPC lines both ways).
+// Ported from t1code `CursorAdapter.ts`, `acp/AcpSessionRuntime.ts`, `acp/AcpRuntimeModel.ts` and
+// `acp/CursorAcpExtension.ts`. The CLI asks before actions in either runtime mode; with full access
+// b1code allows them itself, as t1code does.
+//
+// Our requests are sent one at a time, each after the reply to the one before.
+namespace backend
+
+const CURSOR_BIN: str = "agent"
+
+pub fn cursor_command(request: TurnRequest) -> std.sys.Command {
+    let command = std.sys.command(CURSOR_BIN)
+    command.args = ["acp"]
+    command.cwd = request.cwd.clone()
+    command
+}
+
+/// What the reply being waited for answers.
+@derive(Copy, Eq, Show)
+enum CursorWait { Initialize, Authenticate, Load, New, Config, Prompt }
+
+struct CursorTool { id: str, title: str, kind: str, command: str, done: bool }
+
+struct CursorTurn {
+    waiting: CursorWait,
+    next_id: u64,
+    session: str = "",
+    /// `(configId, value)` still to set before the prompt.
+    config: Vec<(str, str)> = [],
+    tools: Vec<CursorTool> = [],
+}
+
+fn CursorTurn.request(mut t: CursorTurn, wait: CursorWait, method: str, params: str) -> Step {
+    let id = t.next_id
+    t.next_id += 1
+    t.waiting = wait
+    .Write("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n")
+}
+
+const CURSOR_INITIALIZE: str = r#"{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"_meta":{"parameterizedModelPicker":true}},"clientInfo":{"name":"b1code","version":"0"}}"#
+
+/// Run one Cursor turn, asking through `Approvals` before each action in approval-required mode.
+fn run_cursor(request: TurnRequest, emit: |ProviderEvent| -> ()) -> Option<StreamResult> needs { AgentProcess, Approvals } {
+    let turn = CursorTurn { waiting: .Initialize, next_id: 1 }
+    let opening = match turn.request(.Initialize, "initialize", CURSOR_INITIALIZE) {
+        .Write(line) => line
+        _ => ""
+    }
+    run_conversation(configured(cursor_command(request), request, .Cursor), opening) { value =>
+        let method = str_field(value, "method") ?? ""
+        if method.is_empty() {
+            cursor_reply(value, request, mut turn, emit)
+        } else if value.get_view("id") is .Some(id) {
+            Step.Write("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},${cursor_answer(method, id.encode(), value, request, emit)}}\n")
+        } else {
+            cursor_notice(method, value, mut turn, emit)
+            Step.Continue
+        }
+    }
+}
+
+fn cursor_fail(message: str, emit: |ProviderEvent| -> ()) -> Step {
+    emit(.Failed(message.clone()))
+    .Finish
+}
+
+/// The reply to our last request.
+fn cursor_reply(value: std.json.Value, request: TurnRequest, mut turn: CursorTurn, emit: |ProviderEvent| -> ()) -> Step {
+    let id: Option<u64> = if value.get_view("id") is .Some(found) { found.as_u64() } else { .None }
+    if id != .Some(turn.next_id - 1) { return .Continue }
+    let create = "{\"cwd\":${json_str(request.cwd)},\"mcpServers\":[]}"
+    if value.get_view("error") is .Some(error) {
+        // A session that is gone is replaced by a new one, as in t1code.
+        if turn.waiting == .Load { return turn.request(.New, "session/new", create) }
+        // So is a setting the account does not have: the turn runs with Cursor's own.
+        if turn.waiting == .Config { return turn.advance(request) }
+        return cursor_fail(str_field(error, "message") ?? "Cursor refused the request", emit)
+    }
+    let result = value.get_view("result")
+    match turn.waiting {
+        .Initialize => turn.request(.Authenticate, "authenticate", "{\"methodId\":\"cursor_login\"}")
+        .Authenticate => {
+            if request.resume_id() is .Some(session) {
+                turn.session = session.clone()
+                return turn.request(.Load, "session/load", "{\"sessionId\":${json_str(session)},\"cwd\":${json_str(request.cwd)},\"mcpServers\":[]}")
+            }
+            turn.request(.New, "session/new", create)
+        }
+        .New | .Load => {
+            if turn.waiting == .New {
+                let found: Option<str> = if result is .Some(r) { str_field(r, "sessionId") } else { .None }
+                let .Some(session) = found else { return cursor_fail("Cursor returned no session", emit) }
+                turn.session = session.clone()
+            }
+            emit(.SessionReady { session_id: .Some(turn.session.clone()) })
+            if result is .Some(setup) { turn.config = cursor_config(setup, request) }
+            turn.advance(request)
+        }
+        .Config => turn.advance(request)
+        .Prompt => {
+            let reason: str = if result is .Some(r) { str_field(r, "stopReason") ?? "" } else { "" }
+            if reason == "refusal" { return cursor_fail("Cursor refused to continue", emit) }
+            emit(.Completed)
+            .Finish
+        }
+    }
+}
+
+/// Set the next option, or send the prompt when none is left.
+fn CursorTurn.advance(mut t: CursorTurn, request: TurnRequest) -> Step {
+    let session = json_str(t.session)
+    if !t.config.is_empty() {
+        let (option, value) = t.config[0].clone()
+        t.config = t.config.slice(1, t.config.len())
+        return t.request(.Config, "session/set_config_option", "{\"sessionId\":$session,\"configId\":${json_str(option)},\"value\":${json_str(value)}}")
+    }
+    let blocks: Vec<str> = []
+    if !request.prompt.trim().is_empty() { blocks.push("{\"type\":\"text\",\"text\":${json_str(request.prompt)}}") }
+    for image in request.images {
+        blocks.push("{\"type\":\"image\",\"data\":${json_str(image.data)},\"mimeType\":${json_str(image.media_type)}}")
+    }
+    t.request(.Prompt, "session/prompt", "{\"sessionId\":$session,\"prompt\":[${std.text.join(blocks, ",")}]}")
+}
+
+/// The model and mode to set, from what the new session offers.
+fn cursor_config(setup: std.json.Value, request: TurnRequest) -> Vec<(str, str)> {
+    let wanted: Vec<(str, str)> = []
+    let model = cursor_base_model(request.model)
+    let model_option = "model"
+    if setup.get_view("configOptions") is .Some(options) {
+        let i: u64 = 0
+        while options.at_view(i) is .Some(option) {
+            i += 1
+            if str_field(option, "category") == .Some("model") { model_option = str_field(option, "id") ?? model_option }
+        }
+    }
+    wanted.push((model_option, model))
+    if cursor_mode(setup, request) is .Some(mode) { wanted.push(("mode", mode)) }
+    wanted
+}
+
+/// A model id without its parameters in brackets.
+fn cursor_base_model(model: str) -> str {
+    let base = model.split("[")[0]
+    if base.trim().is_empty() { "default" } else { base.clone() }
+}
+
+/// The session's mode for planning, asking or working; `.None` when it is set already.
+fn cursor_mode(setup: std.json.Value, request: TurnRequest) -> Option<str> {
+    let .Some(modes) = setup.get_view("modes") else { return .None }
+    let .Some(list) = modes.get_view("availableModes") else { return .None }
+    let work: Vec<str> = ["code", "agent", "default", "chat", "implement"]
+    let names: Vec<str> = if request.interaction_mode == .Plan {
+        ["plan", "architect"]
+    } else if request.runtime_mode == .FullAccess {
+        work
+    } else {
+        ["ask", "code", "agent", "default", "chat", "implement"]
+    }
+    for exact in [true, false] {
+        for name in names {
+            let i: u64 = 0
+            while list.at_view(i) is .Some(mode) {
+                i += 1
+                let id = str_field(mode, "id") ?? ""
+                let title = (str_field(mode, "name") ?? "").lower()
+                let about = "${id.lower()} $title ${(str_field(mode, "description") ?? "").lower()}"
+                let hit = if exact { id.lower() == name || title == name } else { about.contains(name) }
+                if hit && !id.is_empty() {
+                    return if str_field(modes, "currentModeId") == .Some(id.clone()) { .None } else { .Some(id) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The `result` or `error` member that answers one of Cursor's requests.
+fn cursor_answer(
+    method: str, id: str, value: std.json.Value, request: TurnRequest, emit: |ProviderEvent| -> (),
+) -> str needs { Approvals } {
+    let .Some(p) = value.get_view("params") else { return r#""error":{"code":-32602,"message":"Missing params"}"# }
+    match method {
+        "session/request_permission" => cursor_permission(id, p, request, emit)
+        "cursor/ask_question" => {
+            let .Some(questions) = cursor_questions(p) else { return r#""result":{"answers":{}}"# }
+            let answers = put_questions(id, questions, emit) ?? []
+            let pairs: Vec<str> = answers.map { a => "${json_str(a.id)}:${json_str(a.text)}" }
+            "\"result\":{\"answers\":{${std.text.join(pairs, ",")}}}"
+        }
+        "cursor/create_plan" => {
+            let plan = str_field(p, "plan") ?? ""
+            emit(.PlanProposed(if plan.is_empty() { "# Plan\n\n(Cursor did not supply plan text.)" } else { plan }))
+            r#""result":{"accepted":true}"#
+        }
+        _ => r#""error":{"code":-32601,"message":"Method not found"}"#
+    }
+}
+
+fn cursor_questions(params: std.json.Value) -> Option<Vec<provider.Question>> {
+    let .Some(list) = params.get_view("questions") else { return .None }
+    let questions: Vec<provider.Question> = []
+    let i: u64 = 0
+    while list.at_view(i) is .Some(entry) {
+        i += 1
+        let options: Vec<provider.QuestionOption> = []
+        if entry.get_view("options") is .Some(offered) {
+            let o: u64 = 0
+            while offered.at_view(o) is .Some(option) {
+                o += 1
+                let label = str_field(option, "label") ?? ""
+                options.push(provider.QuestionOption { label: label.clone(), description: label })
+            }
+        }
+        if options.is_empty() { options.push(provider.QuestionOption { label: "OK", description: "Continue" }) }
+        questions.push(provider.Question {
+            id: str_field(entry, "id") ?? "$i", header: "Question", text: str_field(entry, "prompt") ?? "", options,
+        })
+    }
+    if questions.is_empty() { .None } else { .Some(questions) }
+}
+
+/// The option of a permission request with this `kind`, such as `allow_once`.
+fn permission_option(params: std.json.Value, kind: str) -> Option<str> {
+    let .Some(options) = params.get_view("options") else { return .None }
+    let i: u64 = 0
+    while options.at_view(i) is .Some(option) {
+        i += 1
+        if str_field(option, "kind") == .Some(kind.clone()) { return str_field(option, "optionId") }
+    }
+    .None
+}
+
+/// The answer that picks `option` in a permission request.
+fn selected_option(option: str) -> str {
+    "\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${json_str(option)}}}"
+}
+
+fn cursor_permission(id: str, params: std.json.Value, request: TurnRequest, emit: |ProviderEvent| -> ()) -> str needs { Approvals } {
+    let cancelled = r#""result":{"outcome":{"outcome":"cancelled"}}"#
+    if request.runtime_mode == .FullAccess {
+        let always = permission_option(params, "allow_always")
+        let .Some(option) = (if always.is_some() { always } else { permission_option(params, "allow_once") }) else { return cancelled }
+        return selected_option(option)
+    }
+    let .Some(call) = params.get_view("toolCall") else {
+        note_refusal("a request that does not say what it would do", emit)
+        return cancelled
+    }
+    let kind = match str_field(call, "kind") ?? "" {
+        "execute" => "command"
+        "read" => "file-read"
+        _ => "file-change"
+    }
+    // All of what would happen: the title names it, the input has the rest.
+    let summary = str_field(call, "title") ?? ""
+    let command = cursor_tool_command(call)
+    if !command.is_empty() && !summary.contains(command) { summary = if summary.is_empty() { command.clone() } else { "$summary\n$command" } }
+    if command.is_empty() && call.get_view("rawInput") is .Some(input) { summary.push("\n${input.encode()}") }
+    if summary.trim().is_empty() {
+        note_refusal("a request that does not say what it would do", emit)
+        return cancelled
+    }
+    match ask_user(id, kind, summary, emit) {
+        .Accept => selected_option(permission_option(params, "allow_once") ?? "allow-once")
+        .AcceptForSession => selected_option(permission_option(params, "allow_always") ?? "allow-always")
+        .Decline => selected_option(permission_option(params, "reject_once") ?? "reject-once")
+        .Cancel => cancelled
+    }
+}
+
+/// The command of a tool call, from its input or from the title `` `command` ``.
+fn cursor_tool_command(call: std.json.Value) -> str {
+    if call.get_view("rawInput") is .Some(input) {
+        if str_field(input, "command") is .Some(command) { return command }
+    }
+    let title = str_field(call, "title") ?? ""
+    if str_field(call, "kind") == .Some("execute") && title.len() > 2 && title.starts_with("`") && title.ends_with("`") {
+        return title[1..title.len() - 1].clone()
+    }
+    ""
+}
+
+fn cursor_notice(method: str, value: std.json.Value, mut turn: CursorTurn, emit: |ProviderEvent| -> ()) {
+    let .Some(p) = value.get_view("params") else { return }
+    if method == "cursor/update_todos" {
+        let steps = cursor_steps(p, "todos")
+        if !steps.is_empty() { emit(.PlanUpdated { explanation: "", steps }) }
+        return
+    }
+    // While a session loads, the CLI replays its earlier messages.
+    if method != "session/update" || turn.waiting != .Prompt { return }
+    let .Some(update) = p.get_view("update") else { return }
+    match str_field(update, "sessionUpdate") ?? "" {
+        "agent_message_chunk" => {
+            if update.get_view("content") is .Some(content) {
+                let text = str_field(content, "text") ?? ""
+                if !text.is_empty() { emit(.AssistantDelta(text)) }
+            }
+        }
+        "plan" => {
+            let steps = cursor_steps(update, "entries")
+            if !steps.is_empty() { emit(.PlanUpdated { explanation: "", steps }) }
+        }
+        "tool_call" | "tool_call_update" => turn.tool(update, emit)
+        _ => ()
+    }
+}
+
+fn cursor_steps(params: std.json.Value, member: str) -> Vec<provider.PlanStep> {
+    let steps: Vec<provider.PlanStep> = []
+    let .Some(list) = params.get_view(member) else { return steps }
+    let i: u64 = 0
+    while list.at_view(i) is .Some(entry) {
+        i += 1
+        let text = (str_field(entry, "content") ?? str_field(entry, "title") ?? "").trim()
+        let status: provider.StepStatus = match str_field(entry, "status") ?? "" {
+            "completed" => .Completed
+            "in_progress" | "inProgress" => .InProgress
+            _ => .Pending
+        }
+        if !text.is_empty() { steps.push(provider.PlanStep { text: text.clone(), status }) }
+    }
+    steps
+}
+
+/// Follow a tool call and report it once, when it ends.
+fn CursorTurn.tool(mut t: CursorTurn, update: std.json.Value, emit: |ProviderEvent| -> ()) {
+    let .Some(id) = str_field(update, "toolCallId") else { return }
+    let at = t.tools.find_index({ c => c.id == id }) ?? t.tools.len()
+    if at == t.tools.len() { t.tools.push(CursorTool { id, title: "", kind: "", command: "", done: false }) }
+    let tool = t.tools[at].clone()
+    if str_field(update, "title") is .Some(title) { tool.title = title }
+    if str_field(update, "kind") is .Some(kind) { tool.kind = kind }
+    let command = cursor_tool_command(update)
+    if !command.is_empty() { tool.command = command }
+    let status = str_field(update, "status") ?? ""
+    if !tool.done && (status == "completed" || status == "failed") {
+        tool.done = true
+        let (title, item_type) = match tool.kind {
+            "execute" => ("Ran command", "command_execution")
+            "edit" | "delete" | "move" => ("File change", "file_change")
+            "search" | "fetch" => ("Web search", "web_search")
+            _ => (if tool.title.is_empty() { "Tool call" } else { tool.title.clone() }, "dynamic_tool_call")
+        }
+        let files: Vec<str> = []
+        if item_type == "file_change" && update.get_view("locations") is .Some(places) {
+            let i: u64 = 0
+            while places.at_view(i) is .Some(place) {
+                i += 1
+                if str_field(place, "path") is .Some(path) { files.push(path) }
+            }
+        }
+        emit(.Tool(provider.WorkItem {
+            title: title.clone(), item_type: item_type.clone(), command: tool.command.clone(),
+            detail: if tool.command.is_empty() { one_line(tool.title, 400) } else { "" }, files,
+        }))
+    }
+    t.tools[at] = tool
+}
+
+// --- Login and models ---
+
+/// The login from `agent about --format json`.
+fn cursor_login(setup: CliSetup) -> LoginStatus needs { AgentProcess } {
+    let text = ""
+    let args = setup.args.clone()
+    for arg in ["about", "--format", "json"] { args.push(arg.clone()) }
+    let _ = AgentProcess.query(status_command(setup, args), "") { line =>
+        text.push(line)
+        false
+    }
+    parse_cursor_about(text)
+}
+
+fn parse_cursor_about(text: str) -> LoginStatus {
+    let parsed = try std.json.Value.parse(text.trim())
+    let .Ok(value) = parsed else { return .Installed }
+    let .Some(field) = value.get_view("userEmail") else { return .Installed }
+    let email = (field.as_str() ?? "").lower()
+    if email.is_empty() || email == "not logged in" || email.contains("required") { return .LoggedOut }
+    let tier = (str_field(value, "subscriptionTier") ?? "").trim()
+    .LoggedIn { plan: if tier.is_empty() { Option<str>.None } else { .Some(tier.clone()) } }
+}
+
+/// The models a new session offers. Only for a logged-in account: `authenticate` could otherwise open
+/// a login page. `folder` is any folder that exists.
+fn cursor_models(setup: CliSetup, folder: str) -> Vec<provider.ProviderModel> needs { AgentProcess } {
+    let args = setup.args.clone()
+    args.push("acp")
+    let turn = CursorTurn { waiting: .Initialize, next_id: 1 }
+    let opening = match turn.request(.Initialize, "initialize", CURSOR_INITIALIZE) {
+        .Write(line) => line
+        _ => ""
+    }
+    let models: Vec<provider.ProviderModel> = []
+    let _ = run_conversation(status_command(setup, args), opening) { value =>
+        let id: Option<u64> = if value.get_view("id") is .Some(found) { found.as_u64() } else { .None }
+        if value.get_view("method").is_some() || id != .Some(turn.next_id - 1) {
+            Step.Continue
+        } else if turn.waiting == .Initialize {
+            turn.request(.Authenticate, "authenticate", "{\"methodId\":\"cursor_login\"}")
+        } else if turn.waiting == .Authenticate && value.get_view("error").is_none() {
+            turn.request(.New, "session/new", "{\"cwd\":${json_str(folder)},\"mcpServers\":[]}")
+        } else {
+            if value.get_view("result") is .Some(setup) { models = parse_cursor_models(setup) }
+            Step.Finish
+        }
+    }
+    models
+}
+
+/// The choices of the session's model option, which may be grouped.
+fn parse_cursor_models(setup: std.json.Value) -> Vec<provider.ProviderModel> {
+    let models: Vec<provider.ProviderModel> = []
+    let .Some(options) = setup.get_view("configOptions") else { return models }
+    let i: u64 = 0
+    while options.at_view(i) is .Some(option) {
+        i += 1
+        if str_field(option, "category") != .Some("model") && str_field(option, "id") != .Some("model") { continue }
+        if option.get_view("options") is .Some(choices) { push_cursor_models(choices, mut models) }
+    }
+    models
+}
+
+fn push_cursor_models(choices: std.json.Value, mut models: Vec<provider.ProviderModel>) {
+    let i: u64 = 0
+    while choices.at_view(i) is .Some(choice) {
+        i += 1
+        if choice.get_view("options") is .Some(group) {
+            push_cursor_models(group, mut models)
+        } else if str_field(choice, "value") is .Some(slug) {
+            if !is_custom_model_id(slug) || models.any({ m => m.slug == slug }) { continue }
+            models.push(provider.ProviderModel { slug: slug.clone(), name: str_field(choice, "name") ?? slug })
+        }
+    }
+}

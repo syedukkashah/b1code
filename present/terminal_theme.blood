@@ -1,0 +1,166 @@
+// The "Terminal Match" theme: a palette derived from the colors the terminal reports.
+// Ported from t1code `generateSystem` and `createTerminalMatchTheme` (apps/tui/src/theme.ts).
+namespace present
+
+/// What the terminal reported, as 24-bit colors; `.None` was not reported.
+@derive(Eq, Show)
+pub struct TerminalColors {
+    pub background: Option<u32> = .None,
+    pub foreground: Option<u32> = .None,
+    /// Slots 0 to 15; empty until the first one is reported.
+    pub slots: Vec<Option<u32>> = [],
+}
+
+@derive(Copy, Eq, Show)
+struct Rgb { r: f64, g: f64, b: f64 }
+
+const ANSI_FALLBACKS: [u32; 16] = [
+    0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0,
+    0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+]
+
+fn rgb_of(value: u32) -> Rgb {
+    Rgb { r: ((value >> 16) & 255).to_f64(), g: ((value >> 8) & 255).to_f64(), b: (value & 255).to_f64() }
+}
+
+fn channel(value: f64) -> f64 { std.num.clamp(std.f64.floor(value + 0.5), 0.0, 255.0) }
+
+fn from_channels(r: f64, g: f64, b: f64) -> Rgb { Rgb { r: channel(r), g: channel(g), b: channel(b) } }
+
+fn Rgb.packed(c: Rgb) -> ui.tokens.PackedColor { ui.tokens.PackedColor.rgb(c.r.to_u8(), c.g.to_u8(), c.b.to_u8()) }
+
+/// 0 to 255.
+fn Rgb.luminance(c: Rgb) -> f64 { 0.299 * c.r + 0.587 * c.g + 0.114 * c.b }
+
+fn tint(base: Rgb, over: Rgb, alpha: f64) -> Rgb {
+    from_channels(base.r + (over.r - base.r) * alpha, base.g + (over.g - base.g) * alpha, base.b + (over.b - base.b) * alpha)
+}
+
+pub fn TerminalColors.set_slot(mut c: TerminalColors, slot: u8, rgb: u32) {
+    if slot > 15 { return }
+    while c.slots.len() < 16 { c.slots.push(.None) }
+    c.slots[slot.to_u64()] = .Some(rgb)
+}
+
+fn TerminalColors.slot(c: TerminalColors, slot: u64) -> Option<u32> {
+    if slot < c.slots.len() { c.slots[slot] } else { .None }
+}
+
+fn TerminalColors.ansi(c: TerminalColors, slot: u64) -> Rgb { rgb_of(c.slot(slot) ?? ANSI_FALLBACKS[slot]) }
+
+fn TerminalColors.ground(c: TerminalColors) -> Option<u32> { if c.background.is_some() { c.background } else { c.slot(0) } }
+
+fn TerminalColors.text(c: TerminalColors) -> Option<u32> { if c.foreground.is_some() { c.foreground } else { c.slot(7) } }
+
+/// Whether the terminal's background is light or dark, once its colors are known.
+pub fn TerminalColors.mode(c: TerminalColors) -> Option<ThemeMode> {
+    let .Some(ground) = c.ground() else { return .None }
+    if c.text().is_none() { return .None }
+    .Some(if rgb_of(ground).luminance() / 255.0 > 0.5 { .Light } else { .Dark })
+}
+
+/// Step `index` of 12 from the background toward the text.
+fn gray_step(ground: Rgb, dark: bool, index: u64) -> Rgb {
+    let factor = index.to_f64() / 12.0 * 0.4
+    let luminance = ground.luminance()
+    if dark && luminance < 10.0 { return from_channels(factor * 255.0, factor * 255.0, factor * 255.0) }
+    if !dark && luminance > 245.0 {
+        let gray = 255.0 - factor * 255.0
+        return from_channels(gray, gray, gray)
+    }
+    if luminance == 0.0 { return ground }
+    let next = if dark { luminance + (255.0 - luminance) * factor } else { luminance * (1.0 - factor) }
+    let ratio = next / luminance
+    from_channels(ground.r * ratio, ground.g * ratio, ground.b * ratio)
+}
+
+fn muted_text(ground: Rgb, dark: bool) -> Rgb {
+    let luminance = ground.luminance()
+    let gray = if dark {
+        if luminance < 10.0 { 180.0 } else { std.num.min(std.f64.floor(160.0 + luminance * 0.3), 200.0) }
+    } else if luminance > 245.0 { 75.0 } else { std.num.max(std.f64.floor(100.0 - (255.0 - luminance) * 0.2), 60.0) }
+    from_channels(gray, gray, gray)
+}
+
+/// The palette for `mode` made of the terminal's colors, or the default one while they are unknown.
+pub fn Palette.terminal_match(colors: TerminalColors, mode: ThemeMode) -> Palette {
+    let p = Palette.for_mode(mode)
+    let (ground_value, text_value) = match (colors.ground(), colors.text()) {
+        (.Some(ground), .Some(text)) => (ground, text)
+        _ => return p
+    }
+    let dark = mode == .Dark
+    let ground = rgb_of(ground_value)
+    let text = rgb_of(text_value).packed()
+    // The terminal's own background shows through.
+    let clear = ui.tokens.PackedColor.default()
+    let panel_rgb = gray_step(ground, dark, 2)
+    let element_rgb = gray_step(ground, dark, 3)
+    let panel = panel_rgb.packed()
+    let element = element_rgb.packed()
+    let faint = gray_step(ground, dark, 6).packed()
+    let muted = muted_text(ground, dark).packed()
+    let red = colors.ansi(1).packed()
+    let bright_red = colors.ansi(9).packed()
+    let green = colors.ansi(2).packed()
+    let yellow = colors.ansi(3).packed()
+    let magenta = colors.ansi(5).packed()
+    let cyan = colors.ansi(6).packed()
+    let on_primary = ground.packed()
+    let diff_alpha = if dark { 0.22 } else { 0.14 }
+
+    p.canvas = clear
+    p.sidebar = panel
+    p.main = clear
+    p.surface = panel
+    p.surface_alt = element
+    p.input = element
+    p.surface_user = panel
+    p.surface_plan = tint(panel_rgb, colors.ansi(5), if dark { 0.14 } else { 0.1 }).packed()
+    p.surface_warn = tint(panel_rgb, colors.ansi(3), if dark { 0.16 } else { 0.1 }).packed()
+    p.surface_info = tint(panel_rgb, colors.ansi(6), if dark { 0.14 } else { 0.1 }).packed()
+    p.footer = clear
+    p.diff = panel
+    p.popup = element
+    p.border = gray_step(ground, dark, 7).packed()
+    p.divider = faint
+    p.control_hover = element
+    p.control_active = element
+    p.control_active_strong = element
+    p.control_inset = panel
+    p.control_inset_hover = element
+    p.composer_panel = element
+    p.composer_border = cyan
+    p.composer_border_muted = faint
+    p.composer_send = cyan
+    p.composer_send_hover = cyan
+    p.composer_stop = red
+    p.composer_stop_hover = bright_red
+    p.accent = cyan
+    p.cursor = text
+    p.selection = cyan
+    p.selection_active = cyan
+    p.text = text
+    p.muted = muted
+    p.subtle = gray_step(ground, dark, 8).packed()
+    p.success = green
+    p.info = cyan
+    p.warning = yellow
+    p.claude = magenta
+    p.status_awaiting_input = cyan
+    p.status_working = cyan
+    p.status_plan_ready = magenta
+    p.status_pulse = cyan
+    p.code_block_bg = element
+    p.code_block_language = muted
+    p.send_dot_idle = muted
+    p.send_dot_active = on_primary
+    p.work_entry_error_accent = bright_red
+    p.selected_text = on_primary
+    p.control_knob = on_primary
+    p.diff_added_bg = tint(element_rgb, colors.ansi(2), diff_alpha).packed()
+    p.diff_removed_bg = tint(element_rgb, colors.ansi(1), diff_alpha).packed()
+    p.diff_added_sign = colors.ansi(10).packed()
+    p.diff_removed_sign = bright_red
+    p
+}

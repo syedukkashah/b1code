@@ -44,9 +44,9 @@ test "an empty title is refused and escape changes nothing" {
         press(mut app, .Enter)
         assert app.status == Option.Some("Thread title required")
         assert renaming(app) == "  |"
-        click(mut app, "Enter rename")
+        click(mut app, "Press Enter to save")
         assert renaming(app) == "  |"
-        click(mut app, "Esc cancel")
+        click(mut app, "Escape to cancel")
         assert app.sidebar.popup == .None
         assert active_title(app) == "Alpha"
     }
@@ -128,7 +128,7 @@ test "mark unread needs a finished turn and ends when the thread is opened" {
         app.composer = "go"
         app.submit_composer()
         app.drain_turn()
-        right_click(mut app, "● Alpha")
+        right_click(mut app, "   Alpha")
         pick(mut app, "Mark unread")
         assert is_unread(app, id)
         assert app.status == Option.Some("Marked unread")
@@ -146,11 +146,11 @@ test "copy path and thread id queue one line of plain text" {
     provide { std.sys.Clock.Fixed } {
         let app = two_threads()
         let id = app.selected_thread.clone() ?? ""
-        right_click(mut app, "· Alpha")
-        pick(mut app, "Copy path")
+        right_click(mut app, "   Alpha")
+        pick(mut app, "Copy Path")
         app.last_press = .None
-        right_click(mut app, "· Alpha")
-        pick(mut app, "Copy thread ID")
+        right_click(mut app, "   Alpha")
+        pick(mut app, "Copy Thread ID")
         assert app.sidebar.copies == [
             CopyJob { text: "/work/demo", done: "Path copied" },
             CopyJob { text: id, done: "Thread ID copied" },

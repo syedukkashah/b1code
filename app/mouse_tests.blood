@@ -87,10 +87,10 @@ test "a second click on a project collapses it" {
 test "the composer's labels and send button react to clicks" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
-        click(mut app, "│ Full access")
+        let (col, row) = cell_of(mut app, "Full access")
+        report(mut app, 0, (col - 4, row))
         assert app.draft_runtime == .FullAccess // the separator is no button
-        let (col, row) = cell_of(mut app, "│ Full access")
-        report(mut app, 0, (col + 3, row))
+        click(mut app, "Full access")
         assert app.draft_runtime == .ApprovalRequired
 
         app.composer = "ship it"
@@ -98,10 +98,9 @@ test "the composer's labels and send button react to clicks" {
         assert app.is_streaming()
         assert app.take_pending().is_some()
 
-        // A running turn cannot be stopped, and the click says so.
         click(mut app, " $STOP_GLYPH ")
-        assert app.is_streaming()
-        assert app.status == Option.Some("A running turn cannot be stopped yet")
+        assert !app.is_streaming()
+        assert app.work.stops.len() == 1
     }
 }
 
@@ -109,13 +108,13 @@ test "clicks drive the command palette and the model picker" {
     provide { std.sys.Clock.Fixed } {
         let app = demo()
         app.run_command("commandPalette.toggle")
-        click(mut app, "Command Palette")
+        click(mut app, "Enter run")
         assert app.overlay == .CommandPalette
-        click(mut app, "Open model picker")
+        click(mut app, "Switch model")
         assert app.overlay == .ModelPicker
 
         app.model_picker_model = 0
-        click(mut app, "Claude ")
+        click(mut app, "✱ Claude")
         assert app.model_picker_provider == 1
         let name = app.catalog()[1].models[1].name.clone()
         click(mut app, name)
@@ -187,17 +186,40 @@ test "pointer movement, drags and releases change nothing" {
     }
 }
 
-test "a click never answers an approval request" {
-    provide { std.sys.Clock.Fixed } {
+test "a click allows a request only on its button and after a moment" {
+    provide { std.sys.Clock.Test } {
         let app = two_threads()
         app.composer = "go"
         app.submit_composer()
-        app.apply_provider_event(.ApprovalRequested { id: "r", summary: "rm file" })
+        app.apply_provider_event(.ApprovalRequested { id: "r", summary: "rm file", kind: "command" })
         let at = cell_of(mut app, "y allow once")
-        assert !report(mut app, 0, at)
+        // It opened under the pointer.
+        let _ = report(mut app, 0, at)
+        assert app.approval.is_some() && app.approval_answer.is_none()
+        std.sys.Clock.Test.advance(std.time.seconds(1))
         assert !report(mut app, 2, at)
-        assert app.approval.is_some()
-        assert app.approval_answer.is_none()
+        let beside = cell_of(mut app, "rm file")
+        assert !report(mut app, 0, beside)
+        assert app.approval.is_some() && app.approval_answer.is_none()
+        let _ = report(mut app, 0, at)
+        assert app.approval_answer is .Some(answer) && answer.decision == .Accept
+    }
+}
+
+test "a request that waited behind another is not allowed by a repeated key" {
+    provide { std.sys.Clock.Test } {
+        let app = two_threads()
+        app.composer = "go"
+        app.submit_composer()
+        app.apply_provider_event(.ApprovalRequested { id: "r1", summary: "first", kind: "command" })
+        app.apply_provider_event(.ApprovalRequested { id: "r2", summary: "second", kind: "command" })
+        let _ = render_text(mut app, 120, 40)
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        handle_key(mut app, Key { code: .Char('y') })
+        assert app.take_approval_answer() is .Some(first) && first.id == "r1"
+        assert render_text(mut app, 120, 40).contains("second")
+        handle_key(mut app, Key { code: .Char('y') })
+        assert app.take_approval_answer().is_none() && app.approval.is_some()
     }
 }
 
@@ -208,15 +230,14 @@ test "right click archives a thread and the archived list brings it back" {
         assert active_title(app) == "Alpha"
         click(mut app, " Archive ")
         assert app.sidebar.popup == .None
-        let text = render_text(mut app, COLS, ROWS)
-        assert text.contains("▸ Archived (1)")
+        assert archived_items(app).len() == 1
         assert active_title(app) == "Alpha"
 
-        click(mut app, "▸ Archived (1)")
+        app.run_command("archived.show")
         right_click(mut app, "· Beta  (demo)")
         click(mut app, "Unarchive")
         assert active_title(app) == "Beta"
-        assert !render_text(mut app, COLS, ROWS).contains("Archived (")
+        assert archived_items(app).is_empty()
     }
 }
 
@@ -224,20 +245,20 @@ test "right click deletes a thread only after the confirmation" {
     provide { std.sys.Clock.Fixed } {
         let app = two_threads()
         right_click(mut app, "Beta")
-        click(mut app, "Delete…")
+        click(mut app, "$DELETE_GLYPH Delete")
         assert app.engine.model().threads.len() == 2
         click(mut app, " Cancel ")
         assert app.engine.model().threads.len() == 2
 
         right_click(mut app, "Beta")
-        click(mut app, "Delete…")
+        click(mut app, "$DELETE_GLYPH Delete")
         // Outside the box means no.
         click(mut app, "B1 Code")
         assert app.engine.model().threads.len() == 2
 
         right_click(mut app, "Beta")
-        click(mut app, "Delete…")
-        let (col, row) = cell_of(mut app, "Cancel    Delete")
+        click(mut app, "$DELETE_GLYPH Delete")
+        let (col, row) = cell_of(mut app, "Cancel   Delete")
         report(mut app, 0, (col + 11, row))
         assert app.engine.model().threads.len() == 1
         assert active_title(app) == "Alpha"

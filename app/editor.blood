@@ -1,0 +1,126 @@
+// Open a file or a folder in the user's editor. Which editors there are is ported from t1code
+// `packages/contracts/src/editor.ts`, how they are found and started from `apps/server/src/open.ts`.
+namespace app
+
+/// An editor and its programs. t1code's order, which is also its order of preference.
+struct Editor { programs: Vec<str> }
+
+const EDITOR_TIMEOUT_NS: u64 = 15_000_000_000
+const WINDOWS_ENDINGS: [str; 3] = [".exe", ".cmd", ".bat"]
+/// What `cmd.exe` reads as more than text, even between quotes.
+const SHELL_SIGNS: [str; 10] = ["%", "!", "&", "|", "<", ">", "^", "\"", "\n", "\r"]
+
+/// The path to open. `code_only` leaves out the file manager.
+struct EditorJob { path: str, code_only: bool }
+
+fn editors() -> Vec<Editor> {
+    let all: Vec<Vec<str>> = [["cursor"], ["trae"], ["code"], ["code-insiders"], ["codium"], ["zed", "zeditor"], ["agy"], ["idea"]]
+    all.map { programs => Editor { programs: programs.clone() } }
+}
+
+fn is_full_path(path: str, windows: bool) -> bool {
+    if windows { path.len() > 2 && (path[1..3] == ":\\" || path[1..3] == ":/") } else { path.starts_with("/") }
+}
+
+/// The file of `program` in the folders of `path_list`.
+fn find_program(program: str, path_list: str, windows: bool) -> Option<str> needs { std.sys.Fs } {
+    for folder in path_list.split(if windows { ";" } else { ":" }) {
+        // A relative folder would depend on the project, whose files are not ours to run.
+        if !is_full_path(folder, windows) { continue }
+        let endings: Vec<str> = if windows { [WINDOWS_ENDINGS[0], WINDOWS_ENDINGS[1], WINDOWS_ENDINGS[2]] } else { [""] }
+        for ending in endings {
+            let path = std.path.join(folder, "$program$ending")
+            if std.sys.Fs.exists(path) catch { _ => false } { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// The program of the first editor there is.
+fn find_editor(path_list: str, windows: bool) -> Option<str> needs { std.sys.Fs } {
+    for editor in editors() {
+        for program in editor.programs { if find_program(program, path_list, windows) is .Some(path) { return .Some(path) } }
+    }
+    .None
+}
+
+/// How to start `program` for `name` in `folder`, so that it goes on after b1code. Only the name is an
+/// argument: the folder is where the program starts, which needs no quoting.
+fn editor_command(program: str, folder: str, name: str, windows: bool) -> Option<std.sys.Command> {
+    // Never an option.
+    let target = if name == "." { name.clone() } else if windows { ".\\$name" } else { "./$name" }
+    let command = std.sys.command(if windows { "cmd.exe" } else { "/bin/sh" })
+    if windows {
+        for sign in SHELL_SIGNS { if name.contains(sign) || program.contains(sign) { return .None } }
+        // The scripts return at once by themselves; `start` does so for a program.
+        command.args = if program.lower().ends_with(".exe") { ["/d", "/c", "start", "", program.clone(), target] } else { ["/d", "/c", "call", program.clone(), target] }
+    } else {
+        command.args = ["-c", "\"$$@\" >/dev/null 2>&1 &", "sh", program.clone(), target]
+    }
+    command.cwd = folder.clone()
+    .Some(command)
+}
+
+/// Run a starter and return its exit code, `.None` if it gave none in time.
+fn run_starter(command: std.sys.Command) -> Option<i64> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    // With a group of its own, closing the starter would end the editor too.
+    options.own_group = false
+    let child = try { std.sys.spawn_io(command, options)? } catch { _ => return .None }
+    let ended = try child.wait_within(EDITOR_TIMEOUT_NS)
+    if ended is .Ok(.Some(_)) {
+        let exit = try std.sys.IoChild.close_exit(move child)
+        if exit is .Ok(.Code { code }) { return .Some(code.to_i64()) }
+    } else { std.sys.IoChild.abort(move child) }
+    .None
+}
+
+/// Open the path of a job and say how it went.
+fn open_path(job: EditorJob, path_list: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let windows = std.os.target() is .Windows
+    let is_folder = (try std.sys.Fs.list(job.path)).is_ok()
+    let folder = if is_folder { job.path.clone() } else { std.path.parent(job.path) catch { _ => return "Path unavailable" } }
+    let name = if is_folder { "." } else { std.path.file_name(job.path) catch { _ => return "Path unavailable" } }
+    let found = find_editor(path_list, windows)
+    let manager = found.is_none()
+    if manager && job.code_only { return "No editor found" }
+    let program = found ?? if windows { "explorer.exe" } else if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    let .Some(command) = editor_command(program, folder, name, windows) else { return "The editor cannot be given this path" }
+    if run_starter(command) == .Some(0) { return "Opened in editor" }
+    if manager { "No available editors found." } else { "Unable to open editor" }
+}
+
+/// Open paths until `jobs` closes.
+fn run_editor_jobs(path_list: str, jobs: std.sync.Channel<EditorJob>, reports: std.sync.Channel<str>) needs { std.sys.Fs, std.sys.Process } {
+    loop {
+        let job = jobs.recv() catch { _ => return }
+        let _ = reports.send(open_path(job, path_list))
+    }
+}
+
+fn AppState.open_in_editor(mut app: AppState, path: str, code_only: bool) {
+    app.editor_jobs.push(EditorJob { path: path.clone(), code_only })
+    app.status = .Some("Opening...")
+}
+
+/// Open the folder of the active thread, or of the selected project.
+fn AppState.open_workspace_in_editor(mut app: AppState) {
+    if app.remote.is_on() {
+        app.status = .Some("The folder is on the server: /disconnect first")
+        return
+    }
+    let folder = if app.active_thread() is .Some(thread) { app.thread_cwd(thread.id) } else if app.engine.model().project(app.selected_project.clone() ?? "") is .Some(project) { project.workspace_root.clone() } else {
+        app.status = .Some("Path unavailable")
+        return
+    }
+    app.open_in_editor(folder, true)
+}
+
+fn AppState.sync_editor(mut app: AppState, jobs: std.sync.Channel<EditorJob>, reports: std.sync.Channel<str>) {
+    // The channel is unbounded and closes only after the loop ends.
+    for job in move std.mem.take(mut app.editor_jobs) { let _ = jobs.try_send(job) }
+    while reports.try_recv() is .Ok(status) { app.status = .Some(status) }
+}

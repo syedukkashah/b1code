@@ -1,6 +1,6 @@
-// Codex in approval-required mode: `codex app-server`, JSON-RPC over stdio, one message per line
-// and without the `jsonrpc` member. `codex exec` cannot ask, so full access keeps using that.
-// Shapes checked against `codex app-server generate-ts` of codex-cli 0.180.0.
+// The conversation with Codex: `codex app-server`, JSON-RPC over stdio, one message per line and
+// without the `jsonrpc` member. `codex exec` cannot ask, plan or report a task list.
+// Shapes checked against `codex app-server generate-ts --experimental` of codex-cli 0.180.0.
 //
 // The `untrusted` policy asks for every file change and for every command Codex does not know to be
 // a plain read. The sandbox still holds for what the user allowed, so a read-only one would make
@@ -10,6 +10,10 @@ namespace backend
 const CODEX_THREAD_REQUEST: u64 = 2
 const CODEX_TURN_REQUEST: u64 = 3
 const CODEX_POLICY: str = r#""approvalPolicy":"untrusted","approvalsReviewer":"user""#
+const CODEX_FULL_POLICY: str = r#""approvalPolicy":"never""#
+
+/// Per-turn streaming state for the single agent message item.
+struct CodexState { current_item: str, last_text: str }
 
 pub fn codex_server_command(request: TurnRequest) -> std.sys.Command {
     let command = std.sys.command(CODEX_BIN)
@@ -20,20 +24,40 @@ pub fn codex_server_command(request: TurnRequest) -> std.sys.Command {
 
 /// The handshake, then the thread to start or resume. The turn follows once the thread is up.
 fn codex_opening(request: TurnRequest) -> str {
-    let settings = "\"model\":${json_str(request.model)},\"cwd\":${json_str(request.cwd)},\"sandbox\":\"workspace-write\",$CODEX_POLICY${codex_thread_options(request)}"
+    let access = if request.runtime_mode == .FullAccess { "\"sandbox\":\"danger-full-access\",$CODEX_FULL_POLICY" } else { "\"sandbox\":\"workspace-write\",$CODEX_POLICY" }
+    let settings = "\"model\":${json_str(request.model)},\"cwd\":${json_str(request.cwd)},$access${codex_thread_options(request)}"
     let open = if request.resume_id() is .Some(thread_id) {
         "\"method\":\"thread/resume\",\"params\":{\"threadId\":${json_str(thread_id)},\"excludeTurns\":true,$settings}"
     } else {
         "\"method\":\"thread/start\",\"params\":{$settings}"
     }
-    let hello = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"b1code","version":"0"},"capabilities":null}}"#
+    let hello = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"b1code","version":"0"},"capabilities":{"experimentalApi":true,"requestAttestation":false}}}"#
     "$hello\n{\"method\":\"initialized\"}\n{\"id\":$CODEX_THREAD_REQUEST,$open}\n"
 }
 
-fn codex_turn_start(request: TurnRequest, thread_id: str) -> str {
+/// `effort` is the thread's own reasoning effort, for a request that chooses none.
+fn codex_turn_start(request: TurnRequest, thread_id: str, effort: Option<str>) -> str {
     let input = codex_input(request)
-    let sandbox = r#""sandboxPolicy":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}"#
-    "{\"id\":$CODEX_TURN_REQUEST,\"method\":\"turn/start\",\"params\":{\"threadId\":${json_str(thread_id)},\"input\":$input,$sandbox,$CODEX_POLICY${codex_turn_options(request)}}}\n"
+    let access = if request.runtime_mode == .FullAccess {
+        "\"sandboxPolicy\":{\"type\":\"dangerFullAccess\"},$CODEX_FULL_POLICY"
+    } else {
+        let sandbox = r#""sandboxPolicy":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}"#
+        "$sandbox,$CODEX_POLICY"
+    }
+    "{\"id\":$CODEX_TURN_REQUEST,\"method\":\"turn/start\",\"params\":{\"threadId\":${json_str(thread_id)},\"input\":$input,$access${codex_turn_options(request)},${codex_mode(request, effort)}}}\n"
+}
+
+/// The `collaborationMode` member. Sent with every turn, since a thread stays in the mode of its
+/// last one. Its settings win over the turn's own model and effort, so they repeat those. No
+/// instructions means Codex's built-in ones for the mode.
+fn codex_mode(request: TurnRequest, effort: Option<str>) -> str {
+    let mode = if request.interaction_mode == .Plan { "plan" } else { "default" }
+    let chosen = effort.clone()
+    if request.setup is .Some(setup) {
+        if setup.option("effort") is .Some(value) { chosen = .Some(value.clone()) }
+    }
+    let level = if chosen is .Some(value) { json_str(value) } else { "null" }
+    "\"collaborationMode\":{\"mode\":\"$mode\",\"settings\":{\"model\":${json_str(request.model)},\"reasoning_effort\":$level,\"developer_instructions\":null}}"
 }
 
 /// The files of one announced file change; its approval request names only the item.
@@ -47,7 +71,7 @@ fn run_codex_approvals(
     request: TurnRequest,
     emit: |ProviderEvent| -> (),
 ) -> Option<StreamResult> needs { AgentProcess, Approvals } {
-    let state = CodexServerState { thread_id: "", text: CodexState.new(), changes: [] }
+    let state = CodexServerState { thread_id: "", text: CodexState { current_item: "", last_text: "" }, changes: [] }
     run_conversation(configured_server(codex_server_command(request), request), codex_opening(request)) { value =>
         let method = str_field(value, "method") ?? ""
         if method.is_empty() {
@@ -83,10 +107,11 @@ fn codex_response(
     state.thread_id = started.clone()
     emit(.SessionReady { session_id: .Some(started.clone()) })
     // Managed settings can override what was asked for.
-    if str_field(result, "approvalPolicy") != .Some("untrusted") || str_field(result, "approvalsReviewer") != .Some("user") {
+    let asks = str_field(result, "approvalPolicy") == .Some("untrusted") && str_field(result, "approvalsReviewer") == .Some("user")
+    if request.runtime_mode != .FullAccess && !asks {
         return codex_fail("Codex did not accept approval-required mode", emit)
     }
-    .Write(codex_turn_start(request, started))
+    .Write(codex_turn_start(request, started, str_field(result, "reasoningEffort")))
 }
 
 fn codex_notification(
@@ -114,6 +139,11 @@ fn codex_notification(
                 let delta = str_field(params, "delta") ?? ""
                 state.text.last_text.push(delta)
                 if !delta.is_empty() { out.push(.AssistantDelta(delta)) }
+            }
+        }
+        "turn/plan/updated" => {
+            if ours {
+                out.push(.PlanUpdated { explanation: str_field(params, "explanation") ?? "", steps: read_plan_steps(params) })
             }
         }
         "turn/completed" => {
@@ -170,26 +200,20 @@ fn codex_server_item(
             if item_id != state.text.current_item { state.text = CodexState { current_item: item_id, last_text: "" } }
             push_new_text(str_field(item, "text") ?? "", mut state.text.last_text, mut out)
         }
-        "reasoning" => {
-            if item.get_view("summary") is .Some(summary) {
-                if summary.at_view(0) is .Some(first) {
-                    out.push(.Activity { tone: "thinking", summary: one_line(first.as_str() ?? "", 100) })
-                }
-            }
+        "plan" => {
+            let plan = (str_field(item, "text") ?? "").trim()
+            if ours && !plan.is_empty() { out.push(.PlanProposed(plan)) }
         }
-        "commandExecution" => {
-            let command = str_field(item, "command") ?? "command"
-            out.push(.Activity { tone: "tool", summary: one_line("$$ $command", 100) })
-        }
-        "fileChange" => out.push(.Activity { tone: "tool", summary: "Edited files" })
-        "mcpToolCall" => {
-            let server = str_field(item, "server") ?? ""
-            let tool = str_field(item, "tool") ?? "tool"
-            out.push(.Activity { tone: "tool", summary: one_line("$server $tool", 100) })
-        }
-        "webSearch" => out.push(.Activity { tone: "tool", summary: "Web search" })
-        _ => ()
+        _ => if codex_work_item(item) is .Some(row) { out.push(.Tool(row)) }
     }
+}
+
+/// Emit only the new suffix of a cumulative `text`, then remember it. Text that
+/// does not extend `last_text` is emitted whole.
+fn push_new_text(move text: str, mut last_text: str, mut out: Vec<ProviderEvent>) {
+    let from = if text.starts_with(last_text) { last_text.len() } else { 0 }
+    if from < text.len() { out.push(.AssistantDelta(text[from..text.len()].clone())) }
+    last_text = text
 }
 
 /// One line per changed file. `.None` when a change cannot be shown in full.
@@ -224,13 +248,13 @@ fn codex_answer(
             } else {
                 .None
             }
-            let allowed = if action is .Some(summary) {
-                ask_user(id, summary, emit)
+            let decision: provider.Decision = if action is .Some(summary) {
+                ask_user(id, if method == "item/fileChange/requestApproval" { "file-change" } else { "command" }, summary, emit)
             } else {
                 note_refusal("a Codex action that cannot be shown in full", emit)
-                false
+                .Decline
             }
-            if allowed { r#""result":{"decision":"accept"}"# } else { r#""result":{"decision":"decline"}"# }
+            "\"result\":{\"decision\":\"${codex_decision(decision, params)}\"}"
         }
         "item/permissions/requestApproval" => {
             note_refusal("extra permissions for the rest of the turn", emit)
@@ -240,15 +264,30 @@ fn codex_answer(
             note_refusal("a request from an MCP server", emit)
             r#""result":{"action":"decline","content":null,"_meta":null}"#
         }
-        "item/tool/requestUserInput" => {
-            note_refusal("a question dialog", emit)
-            r#""result":{"answers":{}}"#
-        }
+        "item/tool/requestUserInput" => codex_ask(id, params, emit)
         _ => {
             note_refusal("unsupported Codex request $method", emit)
             "\"error\":{\"code\":-32601,\"message\":${json_str("unsupported request: $method")}}"
         }
     }
+}
+
+/// Codex's name for `decision`. A request may not offer to allow the action for the whole session;
+/// allowing it once is what is left of that.
+fn codex_decision(decision: provider.Decision, params: Option<view std.json.Value>) -> str {
+    if decision == .AcceptForSession && params is .Some(p) {
+        if p.get_view("availableDecisions") is .Some(offered) {
+            if offered.is_array() {
+                for i in 0..offered.len() {
+                    if offered.at_view(i) is .Some(entry) {
+                        if entry.as_str() == .Some("acceptForSession") { return decision.id() }
+                    }
+                }
+                return provider.Decision.Accept.id()
+            }
+        }
+    }
+    decision.id()
 }
 
 /// `.None` when the request does not say what would run.

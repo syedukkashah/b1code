@@ -21,11 +21,11 @@ test "instances are added with a fresh id and name, and the default ones stay" {
     let second = s.add(.Codex, "7")
     assert first == "codex_7" && second != first
     assert provider.is_instance_id(second)
-    assert s.instances().map({ i => i.label() }) == ["Codex", "Codex 2", "Codex 3", "Claude", "OpenCode"]
+    assert s.instances().map({ i => i.label() }) == ["Codex", "Codex 2", "Codex 3", "Claude", "Cursor", "OpenCode"]
     assert s.get(first).binary_path == "my-codex"
     s.remove(first)
     s.remove("codex")
-    assert s.instances().map({ i => i.label() }) == ["Codex", "Codex 3", "Claude", "OpenCode"]
+    assert s.instances().map({ i => i.label() }) == ["Codex", "Codex 3", "Claude", "Cursor", "OpenCode"]
     assert s.label(first) == "Codex 2"
     assert !s.get(first).enabled
     assert s.get(first).binary_path.is_empty()
@@ -68,7 +68,7 @@ test "an old settings file loads as the default instances and is written back al
     let old = r#"{"version":1,"providers":{"codex":{"enabled":true,"binaryPath":"codex2","homePath":"","customModels":["m"],"modelOptions":{"m":{"effort":"low"}}},"claudeAgent":{"enabled":false,"binaryPath":"","homePath":"","customModels":[],"modelOptions":{}},"opencode":{"enabled":true,"binaryPath":"","homePath":"","customModels":[],"modelOptions":{}}}}"#
     let read = decode_settings(old)
     assert read.intact
-    assert read.settings.instances().len() == 3
+    assert read.settings.instances().len() == 4
     assert read.settings.get("codex").binary_path == "codex2"
     assert !read.settings.get("claudeAgent").enabled
     assert read.settings.encode() == std.json.format_pretty(old)?
@@ -102,7 +102,7 @@ test "two processes keep each other's instances and a removal is final" {
     let mine = ours.add(.Codex, "21")
     ours.rename(id, "Changed")
     let out = ours.merged(base, theirs)
-    assert out.instances().map({ i => i.id.clone() }) == ["codex", added, mine, "claudeAgent", "opencode"]
+    assert out.instances().map({ i => i.id.clone() }) == ["codex", added, mine, "claudeAgent", "cursor", "opencode"]
     assert !out.get(id).enabled
 }
 

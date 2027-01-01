@@ -1,0 +1,342 @@
+// The sidebar as it is drawn: the order of its rows, their columns, the sort menu, and whether it is
+// shown. Ported from t1code `ui.tsx` (SidebarRow, SectionLabel, toggleSidebarVisibility),
+// `sidebarSort.ts` and `sidebarStatus.ts`.
+namespace app
+
+const SIDEBAR_HEADER_ROWS: u64 = 3
+/// Cells of a thread's title, and the column where its age starts.
+const THREAD_TITLE_WIDTH: u64 = 23
+const THREAD_AGE_COLUMN: u64 = 29
+const SIDEBAR_PULSE_MS: u64 = 260
+const SORT_MENU_WIDTH: u64 = 24
+const SORT_GLYPH: str = "⇅"
+const CHECK_GLYPH: str = "\u{f012c}"
+const TRASH_GLYPH: str = "\u{f01b4}"
+
+/// How the sidebar looks in this run; its order and length are preferences.
+pub struct SidebarLook {
+    /// Projects that show all their threads.
+    show_all: Vec<str> = [],
+    /// Hidden by the user where the toggle is offered.
+    collapsed: bool = false,
+    /// Shown over the main area of a narrow window.
+    floating: bool = false,
+}
+
+/// What a click on the sidebar's own controls does.
+@derive(Copy, Eq, Show)
+pub enum SidebarControl { Toggle, Scrim, Sort, AddProject }
+
+// --- Order ---
+
+/// When the user last wrote in the thread, or its last change.
+fn last_user_message(thread: orchestration.Thread) -> u64 {
+    let latest: u64 = 0
+    for message in thread.messages {
+        if message.role == .User { latest = std.num.max(latest, message.created_at) }
+    }
+    if latest > 0 { latest } else { thread.updated_at }
+}
+
+fn thread_sort_time(thread: orchestration.Thread, by_creation: bool) -> u64 {
+    if by_creation { thread.created_at } else { last_user_message(thread) }
+}
+
+fn newer_first(a: (u64, str), b: (u64, str), descending_ids: bool) -> std.Ordering {
+    if a.0 != b.0 { return if a.0 > b.0 { .Less } else { .Greater } }
+    if a.1 == b.1 { .Equal } else if (a.1 < b.1) != descending_ids { .Less } else { .Greater }
+}
+
+/// `keys` with the latest first; equal times go by id.
+fn latest_first(move keys: Vec<(u64, str)>, descending_ids: bool) -> Vec<str> {
+    keys.sort_by { a, b => newer_first(a, b, descending_ids) }
+    let ids: Vec<str> = []
+    for key in keys { ids.push(key.1.clone()) }
+    ids
+}
+
+/// The project's threads in the order of the sidebar, without archived ones.
+fn AppState.sorted_threads(app: AppState, project_id: str) -> Vec<str> {
+    let keys: Vec<(u64, str)> = []
+    for thread in app.engine.model().threads_for_project(project_id) {
+        keys.push((thread_sort_time(thread, app.prefs.sidebarThreadSortOrder == "created_at"), thread.id.clone()))
+    }
+    latest_first(move keys, true)
+}
+
+/// The projects in the order of the sidebar, without archived ones.
+fn AppState.sorted_projects(app: AppState) -> Vec<str> {
+    let model = app.engine.model()
+    let by_creation = app.prefs.sidebarProjectSortOrder == "created_at"
+    let keys: Vec<(u64, str)> = []
+    let manual: Vec<str> = []
+    for project in model.projects {
+        if project.archived { continue }
+        manual.push(project.id.clone())
+        let latest: u64 = 0
+        for thread in model.threads_for_project(project.id) { latest = std.num.max(latest, thread_sort_time(thread, by_creation)) }
+        if latest == 0 { latest = if by_creation { project.created_at } else { project.updated_at } }
+        keys.push((latest, project.id.clone()))
+    }
+    if app.prefs.sidebarProjectSortOrder == "manual" { manual } else { latest_first(move keys, false) }
+}
+
+// --- Status dots ---
+
+/// The dot's colour, and how much it matters when a closed project shows one for all its threads.
+fn thread_dot(app: AppState, thread: orchestration.Thread, now: u64) -> Option<(ui.tokens.PackedColor, u64)> {
+    let palette = app.palette
+    let pulse = now / SIDEBAR_PULSE_MS % 2 == 1
+    if app.waits_for_approval(thread.id) { return .Some((palette.warning, 5)) }
+    let starting = if thread.session is .Some(session) { session.status == .Starting } else { false }
+    if thread.is_running() || starting { return .Some((if pulse { palette.status_pulse } else { palette.status_working }, 3)) }
+    if is_unread(app, thread.id) { return .Some((palette.success, 1)) }
+    .None
+}
+
+fn AppState.waits_for_approval(app: AppState, thread_id: str) -> bool {
+    if app.approval is .Some(approval) { approval.thread_id == thread_id } else { false }
+}
+
+fn project_dot(app: AppState, project_id: str, now: u64) -> Option<ui.tokens.PackedColor> {
+    let best: Option<(ui.tokens.PackedColor, u64)> = .None
+    for thread in app.engine.model().threads_for_project(project_id) {
+        if thread_dot(app, thread, now) is .Some(dot) {
+            let weight = if best is .Some(b) { b.1 } else { 0 }
+            if dot.1 > weight { best = .Some(dot) }
+        }
+    }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}
+
+// --- Rows ---
+
+/// `text` cut or padded to `width` cells.
+fn cell_pad(text: str, width: u64) -> str {
+    let kept = take_cells(text, width)
+    "$kept${std.text.repeat(" ", sub_sat(width, cells(kept)))}"
+}
+
+/// A row whose background starts at `indent` and leaves one cell free on the right.
+fn sidebar_row(indent: u64, move spans: Vec<Span>, width: u64, bg: ui.tokens.PackedColor, move hit: Hit) -> Line {
+    let row: Vec<Span> = [Span { text: std.text.repeat(" ", indent) }]
+    for s in fit_line(Line { spans }, sub_sat(width, indent + 1), bg).spans { row.push(s.clone()) }
+    row.push(Span { text: " " })
+    Line { spans: row, hit }
+}
+
+fn projects_label_row(app: AppState) -> Line {
+    let palette = app.palette
+    let sorting = app.sidebar.popup is .Sort { .. }
+    let sort = Span {
+        text: " $SORT_GLYPH ", fg: if sorting { palette.text } else { palette.muted }, hit: .SidebarControl(.Sort),
+    }
+    if sorting { sort.bg = palette.control_active }
+    Line { spans: [
+        span("  ${cell_pad("PROJECTS", 23)}", palette.subtle),
+        move sort,
+        Span { text: " + ", fg: palette.muted, hit: .SidebarControl(.AddProject) },
+    ] }
+}
+
+fn project_row(app: AppState, project: orchestration.Project, width: u64, now: u64) -> Line {
+    let palette = app.palette
+    let active = app.selected_project == Option.Some(project.id.clone())
+    let open = app.expanded_projects.contains(project.id)
+    let dot: Option<ui.tokens.PackedColor> = if open { .None } else { project_dot(app, project.id, now) }
+    let (mark, color) = match dot {
+        .Some(c) => ("●", c)
+        .None => (if open { "▾" } else { "▸" }, palette.subtle)
+    }
+    // The row leaves a cell on each side, and three for the "+".
+    let title = cell_pad(plain(project.title), sub_sat(width, 11))
+    sidebar_row(1, [
+        span(" $mark ", color),
+        span("$FOLDER_GLYPH ", palette.muted),
+        span(title, if active { palette.text } else { palette.muted }),
+        Span { text: " + ", fg: palette.muted, hit: .NewThreadIn(project.id.clone()) },
+    ], width, if active { palette.control_active } else { palette.sidebar }, .Item(.Project(project.id.clone())))
+}
+
+fn thread_row(app: AppState, thread: orchestration.Thread, width: u64, now: u64) -> Line {
+    let palette = app.palette
+    let active = app.selected_thread == Option.Some(thread.id.clone())
+    let marked = app.sidebar.selection.ids.contains(thread.id)
+    let bg = if active && marked { palette.selection_active } else if marked { palette.selection }
+        else if active { palette.control_active_strong } else { palette.sidebar }
+    let title_color = if marked { palette.selected_text } else if active { palette.text } else { palette.muted }
+    let age_color = if marked { palette.selected_text } else if active { palette.muted } else { palette.subtle }
+    let (dot, dot_color) = if thread_dot(app, thread, now) is .Some(d) { ("●", d.0) } else { (" ", palette.subtle) }
+    let title = present.truncate_title(plain(thread.title), THREAD_TITLE_WIDTH)
+    sidebar_row(2, [
+        span(" $dot ", dot_color),
+        span("${cell_pad(title, THREAD_TITLE_WIDTH)} ", title_color),
+        span(thread_age(thread.updated_at, now), age_color),
+    ], width, bg, .Item(.Thread(thread.id.clone())))
+}
+
+/// `now`, then whole minutes, hours and days.
+fn thread_age(at: u64, now: u64) -> str {
+    if at == 0 { return "" }
+    let minutes = sub_sat(now, at) / 60_000
+    if minutes < 1 { "now" } else if minutes < 60 { "${minutes}m" } else if minutes < 1440 { "${minutes / 60}h" }
+    else { "${minutes / 1440}d" }
+}
+
+fn sidebar_lines(app: AppState, width: u64, height: u64, now: u64) -> Vec<Line> {
+    let palette = app.palette
+    let inner = sub_sat(width, 1)
+    let dots = app.layout().show_window_dots
+    let title: Vec<Span> = [Span { text: "  " }]
+    if dots {
+        title.push(span("● ", palette.mac_red))
+        title.push(span("● ", palette.mac_yellow))
+        title.push(span("●    ", palette.mac_green))
+    }
+    title.push(span(if dots { "B1 Code " } else { "B1" }, palette.text))
+    if dots { title.push(Span { text: ALPHA_BADGE.clone(), fg: palette.muted, bg: palette.control_hover }) }
+    let lines: Vec<Line> = if app.sidebar.look.floating { [] } else { [blank_line()] }
+    lines.push(Line { spans: title })
+    lines.push(blank_line())
+    for line in app.update_notice_rows(inner, now) { lines.push(line.clone()) }
+
+    let model = app.engine.model()
+    let rows = sidebar_rows(app)
+    for i in app.sidebar.scroll..rows.len() {
+        match rows[i] {
+            .Label => lines.push(projects_label_row(app))
+            .Gap => lines.push(blank_line())
+            .Hint(text) => lines.push(line_of(span("   $text", palette.muted)))
+            .Item(item) => match item {
+                .Project(id) => if model.project(id) is .Some(project) { lines.push(project_row(app, project, inner, now)) }
+                .Thread(id) => if model.thread(id) is .Some(thread) { lines.push(thread_row(app, thread, inner, now)) }
+                .Threads(_) => ()
+            }
+            .NoThreads => lines.push(line_of(span("    No threads yet", palette.subtle)))
+            .More { project_id, hidden } => {
+                let text = if hidden == 0 { "Show fewer" } else { "Show $hidden more" }
+                lines.push(Line { spans: [span("   $text", palette.subtle)], hit: .ShowMore(project_id.clone()) })
+            }
+        }
+    }
+
+    let footer = footer_rows(height)
+    let filled = fit_block(lines, inner, sub_sat(height, footer), palette.sidebar)
+    filled.append_cloned(fit_block(footer_lines(app), inner, footer, palette.sidebar))
+    // The right border.
+    let block: Vec<Line> = []
+    for line in filled {
+        let spans: Vec<Span> = []
+        for s in line.spans { spans.push(s.clone()) }
+        spans.push(span("│", palette.divider))
+        block.push(fit_line(Line { spans }, width, palette.sidebar))
+    }
+    block
+}
+
+/// The list, from its label down.
+fn sidebar_rows(app: AppState) -> Vec<SidebarRow> {
+    let rows: Vec<SidebarRow> = [.Label, .Gap]
+    let projects = app.sorted_projects()
+    if projects.is_empty() {
+        rows.push(.Gap)
+        for text in ["Add a workspace path to", "start. The current folder", "is prefilled."] { rows.push(.Hint(text.clone())) }
+    }
+    for id in projects {
+        rows.push(.Item(.Project(id.clone())))
+        if !app.expanded_projects.contains(id) { continue }
+        let threads = app.sorted_threads(id)
+        if threads.is_empty() { rows.push(.NoThreads) }
+        let limit = std.num.max(app.prefs.sidebarThreadPreviewCount, 1)
+        let all = app.sidebar.look.show_all.contains(id)
+        for i in 0..threads.len() {
+            if all || i < limit { rows.push(.Item(.Thread(threads[i].clone()))) }
+        }
+        if threads.len() > limit { rows.push(.More { project_id: id.clone(), hidden: if all { 0 } else { threads.len() - limit } }) }
+    }
+    rows
+}
+
+// --- Controls ---
+
+fn AppState.layout(app: AppState) -> present.ResponsiveLayout {
+    present.resolve_responsive_layout(app.viewport_columns.to_i32(), app.sidebar.look.collapsed)
+}
+
+/// Show or hide the sidebar. A narrow window shows it over the main area.
+fn AppState.toggle_sidebar(mut app: AppState) {
+    app.sidebar.popup = .None
+    app.overlay = .None
+    let rest: FocusArea = if app.in_view() { .View } else if app.diff.open { .Diff } else if app.selected_thread.is_some() { .Timeline } else { .Composer }
+    if app.layout().show_sidebar {
+        app.sidebar.look.collapsed = true
+        app.focus = rest
+    } else {
+        app.sidebar.look.floating = !app.sidebar.look.floating
+        app.focus = if app.sidebar.look.floating { .Projects } else { rest }
+    }
+}
+
+fn AppState.press_sidebar_control(mut app: AppState, control: SidebarControl) needs { std.sys.Clock } {
+    match control {
+        .Toggle => app.toggle_sidebar()
+        .Scrim => { app.sidebar.look.floating = false }
+        .Sort => { app.sidebar.popup = .Sort { index: 0 } }
+        .AddProject => app.run_command("project.add")
+    }
+}
+
+fn AppState.toggle_all_threads(mut app: AppState, project_id: str) {
+    match app.sidebar.look.show_all.find_index({ id => id == project_id }) {
+        .Some(_) => app.sidebar.look.show_all.retain { id => id != project_id }
+        .None => app.sidebar.look.show_all.push(project_id.clone())
+    }
+}
+
+// --- Sort menu ---
+
+const SORT_CHOICES: u64 = 5
+
+fn AppState.choose_sort(mut app: AppState, index: u64) {
+    app.sidebar.popup = .None
+    match index {
+        0 => { app.prefs.sidebarProjectSortOrder = "updated_at" }
+        1 => { app.prefs.sidebarProjectSortOrder = "created_at" }
+        2 => { app.prefs.sidebarProjectSortOrder = "manual" }
+        3 => { app.prefs.sidebarThreadSortOrder = "updated_at" }
+        _ => { app.prefs.sidebarThreadSortOrder = "created_at" }
+    }
+}
+
+fn handle_sort_menu(mut app: AppState, index: u64, key: Key) {
+    match key.code {
+        .Esc => { app.sidebar.popup = .None }
+        .Up => { app.sidebar.popup = .Sort { index: sub_sat(index, 1) } }
+        .Down => { app.sidebar.popup = .Sort { index: std.num.min(index + 1, SORT_CHOICES - 1) } }
+        .Enter => app.choose_sort(index)
+        _ => ()
+    }
+}
+
+fn draw_sort_menu(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, index: u64) {
+    let palette = app.palette
+    let (projects, threads) = (app.prefs.sidebarProjectSortOrder.clone(), app.prefs.sidebarThreadSortOrder.clone())
+    let labels: Vec<(str, bool)> = [
+        ("Last user message", projects == "updated_at"),
+        ("Created at", projects == "created_at"),
+        ("Manual", projects == "manual"),
+        ("Last user message", threads == "updated_at"),
+        ("Created at", threads == "created_at"),
+    ]
+    let lines: Vec<Line> = []
+    for i in 0..labels.len() {
+        if i == 0 { lines.push(line_of(span("Sort projects", palette.subtle))) }
+        if i == 3 {
+            lines.push(blank_line())
+            lines.push(line_of(span("Sort threads", palette.subtle)))
+        }
+        lines.push(choice_row(if labels[i].1 { CHECK_GLYPH } else { " " }, labels[i].0, "", i == index, palette, .MenuItem(i)))
+    }
+    let (x, y) = app.hits.cell(.SidebarControl(.Sort)) ?? (25, 3)
+    show_panel(mut app, mut v, "sidebar-sort", panel(lines, SORT_MENU_WIDTH, palette), sub_sat(x, 1), sub_sat(y, 2))
+}

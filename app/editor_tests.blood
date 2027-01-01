@@ -1,0 +1,62 @@
+namespace app
+
+test "an editor is found by its place in t1code's list, not by the path" {
+    provide { std.sys.MemFs } {
+        for folder in ["/a", "/b", "/c"] { std.sys.Fs.create_dir(folder)? }
+        std.sys.Fs.write_atomic("/a/code", std.bytes.of_str(""))?
+        std.sys.Fs.write_atomic("/b/cursor", std.bytes.of_str(""))?
+        std.sys.Fs.write_atomic("/c/zeditor", std.bytes.of_str(""))?
+        assert find_editor("/a:/b:/c", false) == .Some("/b/cursor")
+        assert find_editor("/a", false) == .Some("/a/code")
+        assert find_editor("/c", false) == .Some("/c/zeditor")
+        assert find_editor("/none::a:./a", false).is_none()
+    }
+}
+
+test "only a harmless name becomes an argument" {
+    let script = editor_command("C:\\VS Code\\bin\\code.cmd", "D:\\a & b", "keybindings.json", true) ?? std.sys.command("")
+    assert script.program == "cmd.exe"
+    assert script.args == ["/d", "/c", "call", "C:\\VS Code\\bin\\code.cmd", ".\\keybindings.json"]
+    assert script.cwd == "D:\\a & b"
+    let program = editor_command("C:\\Zed\\zed.exe", "D:\\a", ".", true) ?? std.sys.command("")
+    assert program.args == ["/d", "/c", "start", "", "C:\\Zed\\zed.exe", "."]
+    for name in ["a&calc", "%PATH%", "a|b", "a\"b", "a^b"] { assert editor_command("C:\\code.cmd", "D:\\a", name, true).is_none() }
+    let unix = editor_command("/usr/bin/code", "/work", "-a $$x", false) ?? std.sys.command("")
+    assert unix.args[3] == "/usr/bin/code" && unix.args[4] == "./-a $$x"
+}
+
+test "the file button and the editor key ask for the right path" {
+    provide { std.sys.Clock.Fixed } {
+        let app = demo()
+        app.views.keybindings.source.path = .Some("/data/keybindings.json")
+        app.open_main_view(.Keybindings)
+        app.click_keybindings_view(.OpenFile)
+        assert app.editor_jobs[0].path == "/data/keybindings.json" && !app.editor_jobs[0].code_only
+        app.editor_jobs = []
+        app.run_command("editor.openFavorite")
+        assert app.editor_jobs[0].path == app.thread_cwd(app.selected_thread.clone() ?? "") || app.selected_thread.is_none()
+        assert app.editor_jobs[0].code_only
+        // A server's folder is not on this computer.
+        app.editor_jobs = []
+        app.connect_server(a_server())
+        app.run_command("editor.openFavorite")
+        assert app.editor_jobs.is_empty()
+    }
+}
+
+@timeout(ms: 30000)
+test "on Windows a started program outlives its starter" {
+    provide { std.sys.Host } {
+        if std.os.target() == .Windows {
+            let command = editor_command("C:\\Windows\\System32\\cmd.exe", ".", ".", true) ?? std.sys.command("")
+            // A program that stays for a while, in place of an editor.
+            command.args = ["/d", "/c", "start", "", "/b", "C:\\Windows\\System32\\PING.EXE", "-n", "6", "127.0.0.1"]
+            let from = now_ms()
+            assert run_starter(command) == .Some(0)
+            assert now_ms() - from < 4000
+            let list = std.sys.command("C:\\Windows\\System32\\tasklist.exe")
+            list.args = ["/fi", "imagename eq PING.EXE"]
+            assert std.text.from_utf8_lossy(std.sys.run_bytes(list, 65536)?.stdout).contains("PING.EXE")
+        }
+    }
+}

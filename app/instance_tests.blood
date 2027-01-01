@@ -38,13 +38,13 @@ test "instances have their own models, logins and place in the picker" {
         app.apply_provider_event(.LoginDetected { instance: "claudeAgent", status: .LoggedIn { plan: .Some("Pro") } })
         app.apply_provider_event(.LoginDetected { instance: work.clone(), status: .LoggedIn { plan: .Some("Team") } })
         app.run_command("modelPicker.toggle")
-        app.model_picker_provider = 2
+        app.focus_picker_provider(2, true)
         let picker = render_text(mut app, 120, 40)
         assert picker.contains("Claude Pro") && picker.contains("Work Team") && picker.contains("work-model")
         app.commit_model_picker()
         assert app.draft_instance == work
         assert app.draft_provider == .ClaudeAgent
-        assert render_text(mut app, 120, 40).contains("Work Team · demo")
+        assert render_text(mut app, 120, 40).contains("Work · ${app.draft_model_name()}")
         assert app.entry("claudeAgent").models.find_index({ m => m.slug == "work-model" }).is_none()
     }
 }
@@ -73,7 +73,7 @@ test "a turn uses its instance's folder, and the header names it" {
         assert setup.env == .Some(["CLAUDE_CONFIG_DIR=${a_path("work")}"])
         let .Some(thread) = app.active_thread() else { assert false; return }
         assert thread.instance == work
-        assert render_text(mut app, 120, 40).contains("Work · ${app.draft_model}")
+        assert render_text(mut app, 120, 40).contains("Work · ${app.draft_model_name()}")
     }
 }
 
@@ -122,49 +122,6 @@ test "selecting a thread selects its instance" {
         assert app.draft_instance == work && app.draft_model == "work-model"
         app.step_thread(true)
         assert app.draft_instance == "codex"
-    }
-}
-
-test "the panel adds, names and removes an instance" {
-    provide { std.sys.Clock.Fixed } {
-        let app = demo()
-        app.select_provider(.ClaudeAgent)
-        app.open_settings()
-        go_to(mut app, .AddInstance)
-        settings_keys(mut app, [.Enter])
-        assert app.settings.editing == .Some("Claude 2")
-        let id = app.settings_instance()
-        assert id != "claudeAgent"
-        for i in 0..8 { settings_keys(mut app, [.Backspace]) }
-        settings_text_keys(mut app, "codex")
-        settings_keys(mut app, [.Enter])
-        // The name is taken by another instance.
-        assert app.settings.error.is_some()
-        settings_keys(mut app, [.Esc, .Enter])
-        settings_text_keys(mut app, "b")
-        settings_keys(mut app, [.Enter])
-        assert app.instance_name(id) == "Claude 2b"
-        assert app.settings.recheck
-        assert render_text(mut app, 120, 40).contains("Claude 2b")
-        // Removing asks first, and another key takes the question back.
-        go_to(mut app, .Remove)
-        settings_keys(mut app, [.Enter, .Up, .Down, .Enter])
-        assert app.registry.settings.instances().len() == 4
-        settings_keys(mut app, [.Enter])
-        assert app.registry.settings.instances().len() == 3
-        assert app.settings_instance() == "claudeAgent"
-        assert app.settings_rows().find_index({ r => r == SettingsRow.Remove }).is_none()
-    }
-}
-
-test "many instances keep the selected tab in view" {
-    provide { std.sys.Clock.Fixed } {
-        let app = demo()
-        for i in 0..9 { app.add_instance(.OpenCode) }
-        app.open_settings()
-        settings_keys(mut app, [.BackTab])
-        assert render_text(mut app, 80, 24).contains("OpenCode 10")
-        let _ = render_text(mut app, 10, 6)
     }
 }
 
@@ -218,7 +175,6 @@ test "an old session stays in the folder it was made in" {
 
         let config = app.registry.settings.get("claudeAgent")
         config.home_dir = a_path("other")
-        app.open_settings()
         app.configure("claudeAgent", config)
         app.save_settings()
         assert app.resume_id("t", "claudeAgent") == .None

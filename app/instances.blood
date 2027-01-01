@@ -60,9 +60,10 @@ fn AppState.instance_problem(app: AppState, instance: str) -> Option<str> {
         return .None
     }
     if app.registry.settings.find(instance).is_some() && !app.enabled(instance) { return .Some("$name is disabled in /settings") }
-    // Without any CLI (the offline demo) every provider is played by the mock.
+    // Without any CLI (the offline demo) the mock plays Codex and Claude.
+    let mocked = app.instance_kind(instance) == .Codex || app.instance_kind(instance) == .ClaudeAgent
     let any_real = app.registry.settings.instances().find_index({ i => app.registry.is_real(i.id) }).is_some()
-    if any_real && !app.registry.is_real(instance) { return .Some("$name is not installed") }
+    if (any_real || !mocked) && !app.registry.is_real(instance) { return .Some("$name is not installed") }
     .None
 }
 
@@ -157,6 +158,10 @@ fn AppState.local_catalog(app: AppState) -> Vec<provider.ProviderCatalogEntry> {
     }
     // With those disabled too there is still one entry, but `submit_composer` refuses its turns.
     if entries.is_empty() { entries.push(app.entry(if instances.is_empty() { "codex" } else { instances[0].id.clone() })) }
+    for i in 0..entries.len() {
+        let config = app.registry.settings.get(entries[i].instance)
+        entries[i].models = config.ordered_models(entries[i].models).filter { m => !config.hides(m.slug) }
+    }
     entries
 }
 
@@ -200,6 +205,13 @@ fn AppState.add_instance(mut app: AppState, kind: provider.ProviderKind) -> str 
     let id = app.registry.settings.add(kind, app.engine.mint_id("i"))
     app.settings.recheck = true
     id
+}
+
+fn AppState.instance_is_busy(app: AppState, instance: str) -> bool { app.active_turns.any({ t => t.instance == instance }) }
+
+fn AppState.set_login(mut app: AppState, instance: str, status: backend.LoginStatus) {
+    app.logins.retain({ entry => entry.0 != instance })
+    app.logins.push((instance.clone(), status.clone()))
 }
 
 /// Remove an added instance. Its threads stay, but take no more turns on it.

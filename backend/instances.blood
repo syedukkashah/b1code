@@ -18,7 +18,10 @@ pub struct Instance {
 }
 
 fn Instance.new_default(kind: provider.ProviderKind) -> Instance {
-    Instance { id: kind.id(), kind, name: "", config: CliConfig.default() }
+    let config = CliConfig.default()
+    // Early access: the user turns it on.
+    config.enabled = kind != .Cursor
+    Instance { id: kind.id(), kind, name: "", config }
 }
 
 /// Whether this is its provider's own instance rather than an added one.
@@ -61,7 +64,7 @@ pub fn CliSettings.get(s: CliSettings, id: str) -> CliConfig {
     none
 }
 
-/// The provider of an instance. Cursor, which has no settings, is only known by its own id.
+/// The provider of an instance.
 pub fn CliSettings.kind_of(s: CliSettings, id: str) -> provider.ProviderKind {
     if s.find(id) is .Some(entry) { return entry.kind }
     provider.ProviderKind.from_id(id) ?? .Codex
@@ -162,9 +165,12 @@ fn decode_instances(list: std.json.Value, mut settings: CliSettings) -> bool {
     while list.at_view(i) is .Some(item) {
         i += 1
         let id = str_field(item, "id") ?? ""
-        let kind = provider.ProviderKind.from_id(str_field(item, "provider") ?? "") ?? .Cursor
+        let .Some(kind) = provider.ProviderKind.from_id(str_field(item, "provider") ?? "") else {
+            intact = false
+            continue
+        }
         let fresh = provider.is_instance_id(id) && provider.ProviderKind.from_id(id).is_none() && settings.find(id).is_none()
-        if !fresh || !configurable_providers().contains(kind) {
+        if !fresh {
             intact = false
             continue
         }

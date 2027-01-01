@@ -6,6 +6,8 @@ namespace app
 /// when the prompt opens does not answer it.
 const APPROVAL_REST_NS: u64 = 400_000_000
 
+const APPROVAL_GLYPH: str = "\u{f0ce6}"
+
 /// The question on screen.
 pub struct Approval {
     pub id: str,
@@ -19,34 +21,25 @@ pub struct Approval {
     /// The last row has been on screen. Until then `y` does nothing.
     seen: bool,
     last_key_ns: u64,
+    /// The local turn that waits, and its thread; empty for a request of a server.
+    thread_id: str,
+    turn_id: str,
+    /// `command`, `file-read` or `file-change`; empty when unknown.
+    kind: str = "",
+    /// An `/approve` was begun while this request was on screen, so it is meant for this one.
+    addressed: bool = false,
 }
 
-/// The user's answer to the request `id`.
+/// The user's answer to the request `id` of a turn. Ids repeat between turns.
 @derive(Eq, Show)
-pub struct ApprovalAnswer { pub id: str, pub allow: bool }
+pub struct ApprovalAnswer { pub id: str, pub decision: provider.Decision, pub turn_id: str = "" }
 
-/// Waits for the answer the event loop puts into `answers`. A closed channel or a cancelled task,
-/// as on quitting, means no.
-pub layer UserApprovals(answers: view std.sync.Channel<ApprovalAnswer>): backend.Approvals {
-    fn wait(id: str) -> bool {
-        loop {
-            let answer = answers.recv() catch { _ => return false }
-            if answer.id == id { return answer.allow }
-        }
-    }
-}
+/// The user's answers to the questions `id` of a turn.
+@derive(Eq, Show)
+pub struct QuestionAnswer { pub turn_id: str, pub id: str, pub answers: Vec<provider.Answer> }
 
-/// Show a request. Without a running turn nobody can judge it, so it is refused at once.
-fn AppState.open_approval(mut app: AppState, id: str, summary: str) needs { std.sys.Clock } {
-    if !app.is_streaming() {
-        app.approval_answer = .Some(ApprovalAnswer { id: id.clone(), allow: false })
-        return
-    }
-    app.show_approval(id, summary)
-}
-
-fn AppState.show_approval(mut app: AppState, id: str, summary: str) needs { std.sys.Clock } {
-    app.approval = .Some(Approval {
+fn new_approval(id: str, summary: str, thread_id: str, turn_id: str) -> Approval needs { std.sys.Clock } {
+    Approval {
         id: id.clone(),
         summary: summary.clone(),
         rows: [],
@@ -55,7 +48,14 @@ fn AppState.show_approval(mut app: AppState, id: str, summary: str) needs { std.
         visible: 0,
         seen: false,
         last_key_ns: std.sys.Clock.now(),
-    })
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+    }
+}
+
+/// Show a request of a server.
+fn AppState.show_approval(mut app: AppState, id: str, summary: str) needs { std.sys.Clock } {
+    app.approval = .Some(new_approval(id, summary, "", ""))
 }
 
 /// Take the answer waiting to be sent to the worker, if any.
@@ -63,19 +63,68 @@ pub fn AppState.take_approval_answer(mut app: AppState) -> Option<ApprovalAnswer
     std.mem.take(mut app.approval_answer)
 }
 
-/// Handle a key while a request is open: `y` allows it once, `n` and Escape refuse it, the arrow
-/// and page keys scroll. Returns false when no request is open.
+/// The slash commands that answer something: `/approve`, `/answer` and `/implement-plan`.
+fn AppState.interaction_command(mut app: AppState, text: str) -> bool needs { std.sys.Clock } {
+    let .Some(parsed) = input.parse_slash_command_input(text) else { return false }
+    match parsed.command {
+        "approve" => {
+            app.composer = ""
+            app.approve_command(parsed.args)
+        }
+        "answer" => {
+            app.composer = ""
+            app.answer_command(parsed.args)
+        }
+        "implement-plan" => if !app.prepare_plan() { app.composer = "" }
+        _ => return false
+    }
+    true
+}
+
+fn AppState.approve_command(mut app: AppState, args: str) {
+    let decision = provider.Decision.from_word(args)
+    let .Some(approval) = app.approval else {
+        app.status = .Some("No approval is waiting")
+        return
+    }
+    let .Some(chosen) = decision else {
+        app.status = .Some("Use /approve accept|decline|cancel|accept-for-session")
+        return
+    }
+    if chosen.allows() && !(approval.seen && approval.addressed) {
+        app.status = .Some("Read the whole request first, then type /approve again")
+        return
+    }
+    app.approval_answer = .Some(ApprovalAnswer { id: approval.id.clone(), decision: chosen, turn_id: approval.turn_id.clone() })
+    app.approval = .None
+}
+
+/// Handle a key while a request is open: `y` allows it once, `a` for the rest of the session, `n` and
+/// Escape refuse it, `c` cancels it, the arrow and page keys scroll. A slash command can be typed.
+/// Returns false when no request is open or the key goes to the composer.
 fn handle_approval(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } {
     let .Some(approval) = std.mem.take(mut app.approval) else { return false }
     let now = std.sys.Clock.now()
     let rested = sub_sat(now, approval.last_key_ns) >= APPROVAL_REST_NS
     approval.last_key_ns = now
     let bare = !key.ctrl && !key.alt && !key.super_key
+    if bare && app.focus == .Composer && app.overlay == .None && !(key.code is .Esc | .PageUp | .PageDown) {
+        let begins = app.composer.is_empty() && key.code == .Char('/')
+        if begins { approval.addressed = true }
+        if begins || app.composer.starts_with("/") {
+            app.approval = .Some(approval)
+            return false
+        }
+    }
     let page = std.num.max(approval.visible, 1)
-    let allow: Option<bool> = match key.code {
-        .Esc => .Some(false)
-        .Char('n') | .Char('N') => if bare { .Some(false) } else { .None }
-        .Char('y') | .Char('Y') => if bare && rested && approval.seen { .Some(true) } else { .None }
+    // A server is only told yes or no.
+    let local = !approval.turn_id.is_empty()
+    let decision: Option<provider.Decision> = match key.code {
+        .Esc => .Some(.Decline)
+        .Char('n') | .Char('N') => if bare { .Some(.Decline) } else { .None }
+        .Char('c') | .Char('C') => if bare && local { .Some(.Cancel) } else { .None }
+        .Char('y') | .Char('Y') => if bare && rested && approval.seen { .Some(.Accept) } else { .None }
+        .Char('a') | .Char('A') => if bare && local && rested && approval.seen { .Some(.AcceptForSession) } else { .None }
         .Up => { approval.scroll = sub_sat(approval.scroll, 1); .None }
         .PageUp => { approval.scroll = sub_sat(approval.scroll, page); .None }
         // Drawing clamps the position.
@@ -83,8 +132,8 @@ fn handle_approval(mut app: AppState, key: Key) -> bool needs { std.sys.Clock } 
         .PageDown => { approval.scroll = approval.scroll + page; .None }
         _ => .None
     }
-    if allow is .Some(yes) {
-        app.approval_answer = .Some(ApprovalAnswer { id: approval.id.clone(), allow: yes })
+    if decision is .Some(chosen) {
+        app.approval_answer = .Some(ApprovalAnswer { id: approval.id.clone(), decision: chosen, turn_id: approval.turn_id.clone() })
     } else {
         app.approval = .Some(approval)
     }
@@ -102,13 +151,17 @@ fn approval_rows(text: str, width: u64) -> Vec<str> {
     rows
 }
 
-/// Draw the open request over everything else.
-fn draw_approval(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, screen_width: u64, screen_height: u64) {
+/// Draw the open request over everything else, standing on the composer at row `bottom` if it fits.
+fn draw_approval(
+    mut app: AppState, mut v: tui.View<backend.ProviderEvent>, main_x: u64, main_width: u64, bottom: u64, screen_height: u64,
+) needs { std.sys.Clock } {
     let .Some(approval) = std.mem.take(mut app.approval) else { return }
     let palette = app.palette
-    let width = std.num.min(100, screen_width)
+    let width = std.num.min(100, main_width)
     // Two columns of border and two of margin.
     let inner = sub_sat(width, 4)
+    // It may have waited behind another request: a key held for that one must not answer this one.
+    if approval.rows.is_empty() { approval.last_key_ns = std.sys.Clock.now() }
     if approval.rows.is_empty() || approval.width != inner {
         approval.rows = approval_rows(approval.summary, inner)
         approval.width = inner
@@ -126,15 +179,44 @@ fn draw_approval(mut app: AppState, mut v: tui.View<backend.ProviderEvent>, scre
     let lines: Vec<Line> = []
     for i in approval.scroll..end { lines.push(line_of(span(" ${approval.rows[i]}", palette.text))) }
     lines.push(blank_line())
-    let hint = if approval.visible == 0 { " Window too small. n deny" }
-        else if !approval.seen { " ↓ ${count - end} more rows, read on to allow · n/Esc deny" }
-        else if count > approval.visible { " y allow once · n/Esc deny · ↑/↓ scroll" }
-        else { " y allow once · n/Esc deny" }
-    lines.push(line_of(Span { text: hint.clone(), fg: palette.warning, bold: true }))
+    lines.push(approval_buttons(approval, count - end, palette))
 
-    let title = span(" Allow this action? ", palette.warning)
-    let popup = boxed(.Some(title), lines, width, height, palette.warning, palette.popup)
-    let (x, y) = popup_origin(width, height, screen_width, screen_height)
+    let title = span(if approval.kind.is_empty() { " Allow this action? " } else { " $APPROVAL_GLYPH ${approval.kind} · Allow this action? " }, palette.warning)
+    let popup = boxed(.Some(title), lines, width, height, palette.warning, palette.surface_warn)
+    let x = main_x + (main_width - width) / 2
+    let y = if height <= bottom { bottom - height } else { (screen_height - height) / 2 }
     draw_popup(mut v, "approval", popup, x, y, width)
+    app.hits.add_lines(popup, x, y)
     app.approval = .Some(approval)
+}
+
+/// The decisions with their keys. Those that allow appear once the whole request was on screen.
+fn approval_buttons(approval: Approval, below: u64, palette: present.Palette) -> Line {
+    if approval.visible == 0 { return Line { spans: [note_span(palette, " Window too small. "), decision_span(palette, "n deny", .Decline)] } }
+    if !approval.seen { return Line { spans: [note_span(palette, " ↓ $below more rows, read on to allow · "), decision_span(palette, "n/Esc deny", .Decline)] } }
+    let spans: Vec<Span> = [note_span(palette, " "), decision_span(palette, "y allow once", .Accept)]
+    // A server is only told yes or no.
+    if !approval.turn_id.is_empty() { spans.append_move([note_span(palette, " · "), decision_span(palette, "a always allow", .AcceptForSession)]) }
+    spans.append_move([note_span(palette, " · "), decision_span(palette, "n/Esc decline", .Decline)])
+    if !approval.turn_id.is_empty() { spans.append_move([note_span(palette, " · "), decision_span(palette, "c cancel", .Cancel)]) }
+    if approval.rows.len() > approval.visible { spans.push(note_span(palette, " · ↑/↓ scroll")) }
+    Line { spans }
+}
+
+fn decision_span(palette: present.Palette, text: str, decision: provider.Decision) -> Span {
+    Span { text: text.clone(), fg: palette.warning, bold: true, hit: .Decide(decision) }
+}
+
+fn note_span(palette: present.Palette, text: str) -> Span { Span { text: text.clone(), fg: palette.warning, bold: true } }
+
+/// A click on a decision counts like its key: to allow, the request must have been read and have
+/// been there for a moment, as it can open under the pointer.
+fn AppState.click_decision(mut app: AppState, decision: provider.Decision) needs { std.sys.Clock } {
+    let key: KeyCode = match decision {
+        .Accept => .Char('y')
+        .AcceptForSession => .Char('a')
+        .Decline => .Esc
+        .Cancel => .Char('c')
+    }
+    let _ = handle_approval(mut app, Key { code: key })
 }

@@ -1,0 +1,288 @@
+// Questions an agent asks during a turn: shown over the composer, answered one at a time with a
+// number key, a click or typed text. Nothing is sent before every question has an answer.
+// Ported from t1code's `ui.tsx` and `client-core/pendingUserInput.ts`.
+namespace app
+
+const QUESTION_GLYPH: str = "\u{f078b}"
+const PREVIOUS_GLYPH: str = "\u{ea9b}"
+const NEXT_GLYPH: str = "\u{ea9c}"
+const SUBMIT_GLYPH: str = "\u{f012c}"
+
+/// What the user chose or typed for one question; typed text wins.
+pub struct AnswerDraft { picked: str = "", custom: str = "" }
+
+fn AnswerDraft.text(d: AnswerDraft) -> str {
+    let typed = d.custom.trim()
+    if typed.is_empty() { d.picked.trim() } else { typed }
+}
+
+/// The open questions of a local turn.
+pub struct PendingQuestions {
+    thread_id: str,
+    turn_id: str,
+    id: str,
+    questions: Vec<provider.Question>,
+    drafts: Vec<AnswerDraft>,
+    index: u64 = 0,
+    /// On screen before, so the composer holds the typed answer and `saved` its earlier text.
+    opened: bool = false,
+    saved: str = "",
+}
+
+/// A click in the question panel.
+@derive(Eq, Show)
+pub enum QuestionHit { Option(u64), Previous, Next }
+
+fn AppState.question_index(app: AppState) -> Option<u64> {
+    app.work.questions.find_index { q => q.is_remote() == app.remote.is_on() && app.is_selected(q.thread_id) }
+}
+
+fn AppState.ask_questions(mut app: AppState, thread_id: str, turn_id: str, id: str, questions: Vec<provider.Question>) {
+    app.work.questions.push(PendingQuestions {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        id: id.clone(),
+        questions: questions.clone(),
+        drafts: questions.map { _ => AnswerDraft {} },
+    })
+    app.sync_thread()
+}
+
+/// Give the composer to the questions of the thread on screen.
+fn AppState.open_questions(mut app: AppState) {
+    let .Some(i) = app.question_index() else { return }
+    if app.work.questions[i].opened { return }
+    app.work.questions[i].opened = true
+    app.work.questions[i].saved = app.composer
+    app.composer = ""
+    app.caret = ComposerCaret {}
+}
+
+/// Close the questions at `i` and give the composer its text back.
+fn AppState.close_questions(mut app: AppState, i: u64) {
+    let pending = app.work.questions.remove(i) catch { _ => return }
+    if !pending.opened { return }
+    if app.is_selected(pending.thread_id) {
+        app.composer = pending.saved
+        app.caret = ComposerCaret {}
+        app.slash_menu_index = 0
+        return
+    }
+    let draft = app.take_draft(pending.thread_id)
+    draft.text = pending.saved
+    app.work.drafts.push(draft)
+}
+
+fn AppState.drop_questions(mut app: AppState, turn_id: str) {
+    while app.work.questions.find_index({ q => q.turn_id == turn_id }) is .Some(i) { app.close_questions(i) }
+}
+
+/// The answers, once every question has one.
+fn PendingQuestions.answers(q: PendingQuestions) -> Option<Vec<provider.Answer>> {
+    let out: Vec<provider.Answer> = []
+    for i in 0..q.questions.len() {
+        let text = q.drafts[i].text()
+        if text.is_empty() { return .None }
+        out.push(provider.Answer { id: q.questions[i].id.clone(), text })
+    }
+    .Some(out)
+}
+
+/// Move the typed text of the composer into the question on screen.
+fn AppState.keep_typed_answer(mut app: AppState, i: u64) {
+    let at = app.work.questions[i].index
+    app.work.questions[i].drafts[at].custom = app.composer.clone()
+}
+
+fn AppState.show_question(mut app: AppState, i: u64, at: u64) {
+    app.keep_typed_answer(i)
+    app.work.questions[i].index = at
+    app.composer = app.work.questions[i].drafts[at].custom.clone()
+    app.caret = ComposerCaret {}
+}
+
+fn AppState.pick_option(mut app: AppState, option: u64) {
+    let .Some(i) = app.question_index() else { return }
+    let at = app.work.questions[i].index
+    if option >= app.work.questions[i].questions[at].options.len() { return }
+    let label = app.work.questions[i].questions[at].options[option].label.clone()
+    app.work.questions[i].drafts[at] = AnswerDraft { picked: label }
+    app.composer = ""
+    app.caret = ComposerCaret {}
+}
+
+/// Go to the next question, or send the answers after the last. Returns false when none is open.
+fn AppState.advance_question(mut app: AppState) -> bool {
+    let .Some(i) = app.question_index() else { return false }
+    app.keep_typed_answer(i)
+    let at = app.work.questions[i].index
+    if at + 1 < app.work.questions[i].questions.len() {
+        if !app.work.questions[i].drafts[at].text().is_empty() { app.show_question(i, at + 1) }
+        return true
+    }
+    app.send_answers(i)
+    true
+}
+
+fn AppState.send_answers(mut app: AppState, i: u64) {
+    let .Some(answers) = app.work.questions[i].answers() else {
+        app.status = .Some("More answers needed")
+        return
+    }
+    let answer = QuestionAnswer { turn_id: app.work.questions[i].turn_id.clone(), id: app.work.questions[i].id.clone(), answers }
+    app.work.question_answers.push(answer)
+    app.close_questions(i)
+    app.status = .Some("Answers sent")
+}
+
+/// A number picks an option while nothing is typed.
+fn AppState.question_key(mut app: AppState, key: Key) -> bool {
+    if key.ctrl || key.alt || key.super_key || !app.composer.trim().is_empty() { return false }
+    let .Some(i) = app.question_index() else { return false }
+    let .Char(c) = key.code else { return false }
+    let code = c
+    if code < 0x31 || code > 0x39 { return false }
+    let option = (code - 0x31).to_u64()
+    let pending = app.work.questions[i]
+    if option >= pending.questions[pending.index].options.len() { return false }
+    app.pick_option(option)
+    true
+}
+
+fn AppState.click_question(mut app: AppState, hit: QuestionHit) {
+    app.focus = .Composer
+    match hit {
+        .Option(option) => app.pick_option(option)
+        .Next => { let _ = app.advance_question() }
+        .Previous => {
+            let .Some(i) = app.question_index() else { return }
+            let at = app.work.questions[i].index
+            if at > 0 { app.show_question(i, at - 1) }
+        }
+    }
+}
+
+/// `/answer key=value ...`: a key is the question's id.
+fn AppState.answer_command(mut app: AppState, args: str) {
+    let .Some(i) = app.question_index() else {
+        app.status = .Some("No pending questions")
+        return
+    }
+    let drafts = app.work.questions[i].drafts.map { d => AnswerDraft { picked: d.picked.clone(), custom: d.custom.clone() } }
+    let given: u64 = 0
+    for pair in args.replace("\n", " ").split(" ") {
+        if pair.trim().is_empty() { continue }
+        let eq = pair.find("=") catch { _ => 0 }
+        let value = if eq == 0 { "" } else { pair[eq + 1..pair.len()].trim() }
+        if value.is_empty() {
+            app.status = .Some("Use /answer key=value")
+            return
+        }
+        if app.work.questions[i].questions.find_index({ q => q.id == pair[0..eq] }) is .Some(at) { drafts[at] = AnswerDraft { picked: value } }
+        given += 1
+    }
+    if given == 0 {
+        app.status = .Some("Use /answer key=value")
+        return
+    }
+    app.work.questions[i].drafts = drafts
+    app.send_answers(i)
+}
+
+/// The question on screen with its options, over the composer's text.
+fn question_lines(app: AppState, width: u64) -> Vec<Line> {
+    let .Some(i) = app.question_index() else { return [] }
+    let palette = app.palette
+    let pending = app.work.questions[i]
+    let question = pending.questions[pending.index]
+    let inner = sub_sat(width, 2)
+    let hint = "$QUESTION_GLYPH ${question_ids(pending)}"
+    let lines: Vec<Line> = [line_of(span(" ${take_cells(hint, inner)}", palette.text)), blank_line()]
+
+    let label = if pending.questions.len() > 1 { "${pending.index + 1}/${pending.questions.len()}" } else { take_cells(agent_row(question.header), inner / 3) }
+    let indent = cells(label) + 1
+    let first = true
+    for raw in plain(question.text).split("\n") {
+        for row in wrap_cells(raw, sub_sat(inner, indent)) {
+            let lead = if first { "$label " } else { std.text.repeat(" ", indent) }
+            lines.push(Line { spans: [span(" $lead", palette.subtle), span(row, palette.text)] })
+            first = false
+        }
+    }
+    lines.push(blank_line())
+
+    let draft = pending.drafts[pending.index]
+    let typed = !app.composer.trim().is_empty()
+    for at in 0..question.options.len() {
+        let option = question.options[at]
+        let selected = draft.picked == option.label && !typed
+        let bg = if selected { palette.surface_info } else { palette.composer_panel }
+        let accent = Span { text: " ", bg: if selected { palette.info } else { palette.composer_panel } }
+        let number = if at < 9 { "${at + 1}. " } else { "   " }
+        let rows: Vec<Line> = []
+        for row in wrap_cells(agent_row(option.label), sub_sat(inner, 6)) {
+            rows.push(Line { spans: [
+                accent.clone(),
+                Span { text: if rows.is_empty() { " $number" } else { "    " }, fg: if selected { palette.info } else { palette.subtle }, bg },
+                Span { text: row.clone(), fg: palette.text, bg },
+            ] })
+        }
+        if !option.description.is_empty() && option.description != option.label {
+            for row in wrap_cells(agent_row(option.description), sub_sat(inner, 6)) {
+                rows.push(Line { spans: [accent.clone(), Span { text: "    $row", fg: if selected { palette.text } else { palette.subtle }, bg }] })
+            }
+        }
+        for row in rows {
+            let spans: Vec<Span> = [span(" ", palette.text)]
+            for s in fit_line(row, inner, bg).spans { spans.push(s.clone()) }
+            lines.push(Line { spans, hit: .Question(.Option(at)) })
+        }
+    }
+    lines.push(blank_line())
+    lines
+}
+
+/// What the agent waits for, as boxes at the top of the timeline.
+fn waiting_lines(app: AppState, width: u64) -> Vec<Line> {
+    let palette = app.palette
+    let rows: Vec<Line> = []
+    if app.approval is .Some(approval) {
+        let kind = if approval.kind.is_empty() { "action" } else { approval.kind }
+        push_box("$APPROVAL_GLYPH $kind · ${agent_row(approval.summary)}", palette.surface_warn, width, palette, mut rows)
+    }
+    if app.question_index() is .Some(i) {
+        push_box("$QUESTION_GLYPH ${question_ids(app.work.questions[i])}", palette.surface_info, width, palette, mut rows)
+    }
+    rows
+}
+
+fn push_box(text: str, bg: ui.tokens.PackedColor, width: u64, palette: present.Palette, mut rows: Vec<Line>) {
+    let room = sub_sat(width, 2)
+    let shown = if cells(text) > room { "${take_cells(text, sub_sat(room, 1))}…" } else { text.clone() }
+    for row in [blank_line(), line_of(span(" $shown", palette.text)), blank_line()] { rows.push(fit_line(row, width, bg)) }
+    rows.push(blank_line())
+}
+
+fn question_ids(pending: PendingQuestions) -> str { std.text.join(pending.questions.map { q => agent_row(q.id) }, " · ") }
+
+/// Text of an agent for a single row.
+fn agent_row(text: str) -> str { plain(text).replace("\r", "").replace("\n", " ").replace("\t", " ").trim() }
+
+/// The buttons that replace the send button while a question is open.
+fn question_buttons(app: AppState, i: u64) -> Vec<Span> {
+    let palette = app.palette
+    let pending = app.work.questions[i]
+    let last = pending.index + 1 == pending.questions.len()
+    let ready = !app.composer.trim().is_empty() || !pending.drafts[pending.index].text().is_empty()
+    for at in 0..pending.drafts.len() { if last && at != pending.index && pending.drafts[at].text().is_empty() { ready = false } }
+    [
+        if pending.index > 0 { Span { text: " $PREVIOUS_GLYPH ", fg: palette.text, hit: .Question(.Previous) } } else { span("   ", palette.text) },
+        Span {
+            text: " ${if last { SUBMIT_GLYPH } else { NEXT_GLYPH }} ",
+            fg: if ready { palette.selected_text } else { palette.subtle },
+            bg: if ready { palette.composer_send } else { palette.control_inset },
+            bold: true,
+            hit: .Question(.Next),
+        },
+    ]
+}

@@ -20,16 +20,19 @@ pub enum Hit {
     // Sidebar
     Item(SidebarItem), ArchivedLink, MenuItem(u64), ConfirmButton(bool), ArchivedItem(u64),
     // Composer
-    Model, Runtime, Send, SlashItem(u64), Image(u64),
+    Workspace(WorkspaceHit), Model, Effort, EffortRow(u64), Interaction, Runtime, Send, SlashItem(u64), Image(u64),
     // Overlays
     PaletteItem(u64), PickerProvider(u64), PickerModel(u64),
-    SettingsTab(u64), SettingsRow(SettingsRow), SettingsValue(SettingsRow), SettingsBack, Connection(u64),
     /// By path, not position: the list can change while the pointer rests on it.
     Suggestion(str), FileItem(str),
+    /// The questions over the composer, the plan panel's button and the panel itself.
+    Question(QuestionHit), PlanPanel, PlanPane, Decide(provider.Decision),
     /// A key named in a panel's hint, with its text: the same key can mean something else next.
     HintKey(KeyCode, str),
     /// A sidebar footer entry, and a cell of the open view (main_view.blood).
     ViewLink(MainView), View(ViewHit),
+    /// The sidebar's controls, "+" of a project, and "Show more" (sidebar_view.blood).
+    SidebarControl(SidebarControl), NewThreadIn(str), ShowMore(str), TerminalToggle,
 }
 
 struct HitArea { x: u64, y: u64, width: u64, height: u64, hit: Hit }
@@ -92,6 +95,14 @@ pub fn HitMap.at(m: HitMap, col: u64, row: u64) -> Hit {
 }
 
 /// The row where `hit` was drawn.
+/// The top left cell drawn for `hit`.
+fn HitMap.cell(m: HitMap, hit: Hit) -> Option<(u64, u64)> {
+    for area in m.areas {
+        if area.hit == hit { return .Some((area.x, area.y)) }
+    }
+    .None
+}
+
 fn HitMap.find(m: HitMap, hit: Hit) -> Option<u64> {
     for area in m.areas {
         if area.hit == hit { return .Some(area.y) }
@@ -116,8 +127,14 @@ pub fn handle_mouse_with(
     }
     if kind != terminal.MOUSE_PRESS || (button != LEFT_BUTTON && button != RIGHT_BUTTON) { return false }
     app.quit_armed = false
-    // A request can open under the pointer, so a click never answers it.
-    if app.approval.is_some() { return false }
+    // An open request takes every click, and only its own buttons answer it.
+    if app.approval.is_some() {
+        if button == LEFT_BUTTON && app.hits.at(col, row) is .Decide(decision) {
+            app.click_decision(decision)
+            return true
+        }
+        return false
+    }
     // Nothing is drawn since the last press: what the cell showed may no longer be there.
     if app.hits.areas.is_empty() { return false }
     let hit = app.hits.at(col, row)
@@ -146,10 +163,8 @@ fn handle_wheel(mut app: AppState, up: bool, hit: Hit) needs { std.sys.Clock } {
     if app.overlay != .None {
         if app.overlay == .CommandPalette { handle_command_palette(mut app, key) }
         if app.overlay == .ModelPicker { handle_model_picker(mut app, key) }
-        if app.overlay == .Settings { handle_settings(mut app, key) }
+        if app.overlay == .Effort { handle_effort_menu(mut app, key) }
         if app.overlay == .ProjectEntry { handle_project_entry(mut app, key) }
-        // Any key leaves the panel's warnings; only the list moves.
-        if app.overlay == .Connections && app.remote.panel.step is .List { handle_connections(mut app, key) }
         return
     }
     match hit {
@@ -159,6 +174,8 @@ fn handle_wheel(mut app: AppState, up: bool, hit: Hit) needs { std.sys.Clock } {
         }
         .Timeline => if up { app.timeline_scroll = sub_sat(app.timeline_scroll, WHEEL_ROWS) } else { scroll_down(mut app, WHEEL_ROWS) }
         .Diff(_) => app.diff.scroll_by(up, WHEEL_ROWS)
+        // Drawing clamps the position.
+        .PlanPane => { app.plan_panel.scroll = if up { sub_sat(app.plan_panel.scroll, WHEEL_ROWS) } else { app.plan_panel.scroll + WHEEL_ROWS } }
         .View(_) => app.view_wheel(up)
         .FileItem(_) => { let _ = app.file_menu_key(key) }
         _ => ()
@@ -211,6 +228,10 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
             }
         }
         .ArchivedLink => app.open_archived()
+        .SidebarControl(control) => app.press_sidebar_control(control)
+        .NewThreadIn(id) => app.run_sidebar_action(.Project(id.clone()), .NewThread)
+        .ShowMore(id) => app.toggle_all_threads(id)
+        .TerminalToggle => app.run_command("terminal.toggle")
         .Composer => { app.focus = .Composer }
         .Terminal => { app.focus = .Terminal }
         .TerminalPart(part) => app.click_terminal(part)
@@ -219,14 +240,20 @@ fn handle_click(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         .ViewLink(target) => app.open_main_view(if app.views.current == target { .Thread } else { target })
         .View(part) => app.view_click(part)
         .Model => app.run_command("modelPicker.toggle")
+        .Effort => app.toggle_effort_menu()
+        .Interaction => app.run_command("interaction.toggle")
         .Runtime => app.run_command("runtime.toggle")
+        .Workspace(.Env) => app.toggle_workspace_menu(.Env)
+        .Workspace(.Branch) => app.toggle_workspace_menu(.Branch)
         .Image(i) => app.remove_image(i)
+        .Question(part) => app.click_question(part)
+        .PlanPanel => app.toggle_plan_panel()
         .Send => {
             app.focus = .Composer
-            if app.is_streaming() {
-                app.status = .Some("A running turn cannot be stopped yet")
-            } else {
+            if !app.sends_stop() {
                 app.submit_composer()
+            } else if !app.stop_turn() {
+                let _ = app.interrupt_remote()
             }
         }
         .SlashItem(i) => {
@@ -264,7 +291,8 @@ fn click_sidebar_popup(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
 
 fn click_overlay(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
     if hit == Hit.Popup { return }
-    if app.overlay == .Settings || app.overlay == .Connections || app.overlay == .ProjectEntry {
+    if app.overlay == .Workspace { return click_workspace(mut app, hit) }
+    if app.overlay == .ProjectEntry {
         click_panel(mut app, hit)
         return
     }
@@ -277,29 +305,21 @@ fn click_overlay(mut app: AppState, hit: Hit) needs { std.sys.Clock } {
         }
     } else if app.overlay == .ModelPicker {
         if hit is .PickerProvider(i) {
-            app.model_picker_provider = i
-            app.model_picker_model = 0
+            app.focus_picker_provider(i, true)
         } else if hit is .PickerModel(i) {
             app.model_picker_model = i
             app.commit_model_picker()
         } else {
             app.overlay = .None
         }
+    } else if app.overlay == .Effort {
+        if hit is .EffortRow(i) { app.choose_effort(i) } else { app.overlay = .None }
     }
 }
 
-/// A click in a panel goes through the panel's own keys. No click sends `y`, so none can confirm
-/// sending a token in cleartext or forgetting a server. A click outside is Esc.
+/// A click in a panel goes through the panel's own keys. A click outside is Esc.
 fn click_panel(mut app: AppState, hit: Hit) {
     match hit {
-        .SettingsTab(i) => app.click_settings_tab(i)
-        .SettingsRow(row) => app.click_setting(row, false)
-        .SettingsValue(row) => app.click_setting(row, true)
-        .SettingsBack => if app.settings.editing.is_none() { handle_settings(mut app, Key { code: .Left }) }
-        .Connection(i) => if app.remote.panel.step is .List {
-            app.remote.panel.row = i
-            handle_connections(mut app, Key { code: .Enter })
-        }
         .Suggestion(path) => {
             // Fills the path in, as Tab does: adding or cloning stays a separate step.
             if app.project_entry.suggestions.contains(path) { app.set_entry_text(path) }
@@ -311,24 +331,7 @@ fn click_panel(mut app: AppState, hit: Hit) {
 
 fn press_in_panel(mut app: AppState, code: KeyCode) {
     let key = Key { code }
-    if app.overlay == .Settings { handle_settings(mut app, key) }
-    else if app.overlay == .Connections { handle_connections(mut app, key) }
-    else if app.overlay == .ProjectEntry { handle_project_entry(mut app, key) }
-}
-
-/// While a row is being edited the other rows take no clicks, as they take no keys.
-fn AppState.click_settings_tab(mut app: AppState, index: u64) {
-    if app.settings.editing.is_some() { return }
-    app.select_settings_tab(index)
-}
-
-/// The label selects a row; the value also changes or edits it.
-fn AppState.click_setting(mut app: AppState, row: SettingsRow, activate: bool) {
-    if app.settings.editing.is_some() { return }
-    let .Some(at) = app.settings_rows().find_index({ r => r == row }) else { return }
-    app.settings.row = at
-    app.settings.error = .None
-    if activate { app.activate_setting(row) }
+    if app.overlay == .ProjectEntry { handle_project_entry(mut app, key) }
 }
 
 fn AppState.pick_file(mut app: AppState, path: str) {

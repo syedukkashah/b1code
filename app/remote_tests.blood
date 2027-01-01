@@ -193,7 +193,7 @@ test "a question opens, is answered once and closes when the server settles it" 
         let app = connected()
         assert app.approval.is_some()
         app.approval = .None
-        app.approval_answer = .Some(ApprovalAnswer { id: "r1", allow: true })
+        app.approval_answer = .Some(ApprovalAnswer { id: "r1", decision: .Accept })
         app.answer_remote_approval()
         assert app.remote.link.queued[0].contains("\"decision\":\"accept\"")
         feed_snapshot(mut app, SNAPSHOT_ANSWER, [])

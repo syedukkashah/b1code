@@ -1,0 +1,52 @@
+// What the slash commands without a part of the app of their own do, as t1code's `handleSlashCommand`.
+namespace app
+
+/// Carry out a slash command. Returns false for text that is none, which is then sent as a prompt.
+fn AppState.run_slash_command(mut app: AppState, text: str) -> bool needs { std.sys.Clock } {
+    let .Some(parsed) = input.parse_slash_command_input(text) else { return false }
+    let args = parsed.args.trim()
+    match parsed.command {
+        "help" => {
+            let names: Vec<str> = []
+            for d in input.SLASH_COMMAND_DEFINITIONS { names.push("/${d.command}") }
+            app.status = .Some(std.text.join(names, " "))
+        }
+        "thread" => app.thread_command(args)
+        "provider" => {
+            let name = if args.lower() == "claude" { "claudeAgent" } else { args }
+            if name.is_empty() || !app.pick_provider(name) { app.status = .Some("Use /provider codex or /provider claude") }
+        }
+        "settings" => app.open_main_view(.Providers)
+        "runtime" => match provider.RuntimeMode.from_label(args) {
+            .Some(mode) => app.set_runtime(mode)
+            .None => { app.status = .Some("Use /runtime full-access or /runtime approval-required") }
+        }
+        "interaction" => match args.lower() {
+            "plan" => app.set_interaction(.Plan)
+            "default" | "chat" => app.set_interaction(.Default)
+            _ => { app.status = .Some("Use /interaction chat or /interaction plan") }
+        }
+        "diff" => app.open_diff()
+        "project" => { app.status = .Some("Use /project add <path> or /project cwd") }
+        _ => return false
+    }
+    true
+}
+
+/// `/thread new [title]`.
+fn AppState.thread_command(mut app: AppState, args: str) needs { std.sys.Clock } {
+    let words = args.split(" ")
+    if words[0].lower() != "new" {
+        app.status = .Some("Use /thread new [title]")
+        return
+    }
+    let .Some(project_id) = app.selected_project.clone() else {
+        app.status = .Some("Add a project first: /project add <path>")
+        return
+    }
+    let .Some(thread_id) = app.create_thread(project_id) else { return }
+    let title = args[3..args.len()].trim()
+    if !title.is_empty() { app.dispatch(.ThreadMetaUpdate { thread_id, title: .Some(plain(title)), model: .None }) }
+    app.show_thread_view()
+    app.focus = .Composer
+}

@@ -1,0 +1,261 @@
+// Editing the composer's draft: the caret, moving and deleting by character, word and line, undo.
+// The keys are those of t1code's composer (OpenTUI's textarea), which has the same set in every terminal.
+namespace app
+
+const UNDO_STEPS: u64 = 100
+
+struct DraftStep { text: str, back: u64 }
+
+/// The caret is kept as its distance from the end, so code that sets or extends the draft leaves it
+/// at the end.
+pub struct ComposerCaret {
+    back: u64 = 0,
+    /// The width the draft was last drawn with, for moving between its rows.
+    width: u64 = 80,
+    undo: Vec<DraftStep> = [],
+    redo: Vec<DraftStep> = [],
+}
+
+/// Where the caret is in the draft, in bytes.
+fn AppState.caret_at(app: AppState) -> u64 {
+    std.text.floor_char_boundary(app.composer, sub_sat(app.composer.len(), app.caret.back))
+}
+
+fn AppState.move_caret(mut app: AppState, at: u64) { app.caret.back = sub_sat(app.composer.len(), at) }
+
+/// Replace the draft's bytes `from..to`, leaving the caret after `with`.
+fn AppState.splice_draft(mut app: AppState, from: u64, to: u64, with: str) {
+    if from == to && with.is_empty() { return }
+    app.caret.undo.push(DraftStep { text: app.composer.clone(), back: app.caret.back })
+    if app.caret.undo.len() > UNDO_STEPS { let _ = try { app.caret.undo.remove(0)? } catch { _ => DraftStep { text: "", back: 0 } } }
+    app.caret.redo = []
+    let tail = app.composer[to..app.composer.len()].clone()
+    app.composer = "${app.composer[0..from]}$with$tail"
+    app.caret.back = tail.len()
+}
+
+fn AppState.insert_text(mut app: AppState, text: str) {
+    let at = app.caret_at()
+    app.splice_draft(at, at, text)
+}
+
+/// Go back to the draft before the last change, or forward again.
+fn AppState.undo_draft(mut app: AppState, forward: bool) {
+    let steps = std.mem.take(mut app.caret.undo)
+    let other = std.mem.take(mut app.caret.redo)
+    if forward { std.mem.swap(mut steps, mut other) }
+    let step = try { Option.Some(steps.pop()?) } catch { _ => .None }
+    if step is .Some(step) {
+        other.push(DraftStep { text: app.composer.clone(), back: app.caret.back })
+        app.composer = step.text.clone()
+        app.caret.back = step.back
+    }
+    if forward { std.mem.swap(mut steps, mut other) }
+    app.caret.undo = steps
+    app.caret.redo = other
+}
+
+fn previous_char(text: str, at: u64) -> u64 { if at == 0 { 0 } else { std.text.floor_char_boundary(text, at - 1) } }
+
+fn next_char(text: str, at: u64) -> u64 {
+    let next = at + 1
+    while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+    std.num.min(next, text.len())
+}
+
+fn is_space(text: str, at: u64) -> bool {
+    let bytes: [u8] = text
+    bytes[at] <= 32
+}
+
+/// The start of the word before `at`.
+fn word_before(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && is_space(text, i - 1) { i -= 1 }
+    while i > 0 && !is_space(text, i - 1) { i -= 1 }
+    i
+}
+
+/// The start of the word after `at`.
+fn word_after(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && !is_space(text, i) { i += 1 }
+    while i < text.len() && is_space(text, i) { i += 1 }
+    i
+}
+
+fn line_start(text: str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let i = at
+    while i > 0 && bytes[i - 1] != 10 { i -= 1 }
+    i
+}
+
+fn line_end(text: str, at: u64) -> u64 {
+    let bytes: [u8] = text
+    let i = at
+    while i < text.len() && bytes[i] != 10 { i += 1 }
+    i
+}
+
+/// A row of the draft on screen: `start..end` in bytes, without the line break.
+struct DraftRow { start: u64, end: u64 }
+
+fn width_of(text: str, from: u64, to: u64) -> u64 {
+    cells(part_of(text, from, to))
+}
+
+fn part_of(text: str, from: u64, to: u64) -> str {
+    let part = text[from..to].clone()
+    plain(part)
+}
+
+/// The draft in rows of at most `width` cells, broken after spaces where possible.
+fn draft_rows(text: str, width: u64) -> Vec<DraftRow> {
+    let limit = std.num.max(width, 2)
+    let rows: Vec<DraftRow> = []
+    let bytes: [u8] = text
+    let start: u64 = 0
+    let brk: u64 = 0
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if bytes[i] == 10 {
+            rows.push(DraftRow { start, end: i })
+            i += 1
+            start = i
+            brk = i
+            used = 0
+            continue
+        }
+        let next = next_char(text, i)
+        let size = width_of(text, i, next)
+        if used + size > limit && i > start {
+            // Not in the middle of a word, unless the word fills the row.
+            let end = if brk > start { brk } else { i }
+            rows.push(DraftRow { start, end })
+            start = end
+            brk = end
+            used = width_of(text, start, i)
+        }
+        used += size
+        i = next
+        if bytes[i - 1] == 32 { brk = i }
+    }
+    rows.push(DraftRow { start, end: text.len() })
+    rows
+}
+
+/// The row with the caret. At a break inside a line the caret belongs to the later row.
+fn caret_row(rows: Vec<DraftRow>, at: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..rows.len() { if rows[i].start <= at { found = i } }
+    found
+}
+
+/// Move the caret one row up or down, keeping its column. Returns false when there is no such row.
+fn AppState.step_row(mut app: AppState, down: bool) -> bool {
+    let rows = draft_rows(app.composer, app.caret.width)
+    let at = app.caret_at()
+    let row = caret_row(rows, at)
+    if down && row + 1 >= rows.len() || !down && row == 0 { return false }
+    let goal = width_of(app.composer, rows[row].start, at)
+    let to = rows[if down { row + 1 } else { row - 1 }]
+    let i = to.start
+    while i < to.end && width_of(app.composer, to.start, next_char(app.composer, i)) <= goal { i = next_char(app.composer, i) }
+    // The end of a wrapped row is the start of the next one.
+    if i == to.end && i > to.start && rows.find_index({ r => r.start == i }).is_some() { i = previous_char(app.composer, i) }
+    app.move_caret(i)
+    true
+}
+
+/// Apply a key that edits the draft or moves in it. Returns whether it was one.
+fn AppState.edit_draft(mut app: AppState, key: Key) -> bool {
+    let at = app.caret_at()
+    let text = app.composer.clone()
+    let end = text.len()
+    let by_word = key.ctrl || key.alt
+    match key.code {
+        .Left => app.move_caret(if by_word { word_before(text, at) } else { previous_char(text, at) })
+        .Right => app.move_caret(if by_word { word_after(text, at) } else { next_char(text, at) })
+        .Up => { let _ = app.step_row(false) }
+        .Down => { let _ = app.step_row(true) }
+        .Home => app.move_caret(0)
+        .End => app.move_caret(end)
+        .Backspace => app.splice_draft(if by_word { word_before(text, at) } else { previous_char(text, at) }, at, "")
+        .Delete => app.splice_draft(at, if by_word { word_after(text, at) } else { next_char(text, at) }, "")
+        .Char(c) => {
+            // Ctrl and Alt together are AltGr, which types a character.
+            if key.ctrl && !key.alt { return app.edit_with_ctrl(c, key.shift, at) }
+            if key.alt && !key.ctrl {
+                match c {
+                    'b' => app.move_caret(word_before(text, at))
+                    'f' => app.move_caret(word_after(text, at))
+                    'd' => app.splice_draft(at, word_after(text, at), "")
+                    _ => return false
+                }
+                return true
+            }
+            let typed = ""
+            push_scalar(mut typed, c)
+            app.insert_text(typed)
+        }
+        _ => return false
+    }
+    true
+}
+
+fn AppState.edit_with_ctrl(mut app: AppState, c: u32, shift: bool, at: u64) -> bool {
+    let text = app.composer.clone()
+    match c {
+        'a' => app.move_caret(line_start(text, at))
+        'e' => app.move_caret(line_end(text, at))
+        'b' => app.move_caret(previous_char(text, at))
+        'f' => app.move_caret(next_char(text, at))
+        'w' => app.splice_draft(word_before(text, at), at, "")
+        'u' => app.splice_draft(line_start(text, at), at, "")
+        'k' => app.splice_draft(at, line_end(text, at), "")
+        'd' => if shift {
+            // The whole line, with its break.
+            app.splice_draft(line_start(text, at), next_char(text, line_end(text, at)), "")
+        } else {
+            app.splice_draft(at, next_char(text, at), "")
+        }
+        '-' => app.undo_draft(false)
+        '.' => app.undo_draft(true)
+        _ => return false
+    }
+    true
+}
+
+/// The draft as the composer shows it: `height` rows of `width` cells around the caret.
+fn draft_lines(mut app: AppState, width: u64, height: u64) -> Vec<Line> {
+    let palette = app.palette
+    // One cell stays free for the caret after a full row.
+    app.caret.width = sub_sat(width, 1)
+    let rows = draft_rows(app.composer, app.caret.width)
+    let at = app.caret_at()
+    let row = caret_row(rows, at)
+    let first = std.num.min(sub_sat(row + 1, height), sub_sat(rows.len(), height))
+    let lines: Vec<Line> = []
+    for i in first..std.num.min(first + height, rows.len()) {
+        let r = rows[i]
+        if i != row || app.focus != .Composer {
+            lines.push(line_of(span(part_of(app.composer, r.start, r.end), palette.text)))
+            continue
+        }
+        let line = line_of(span(part_of(app.composer, r.start, at), palette.text))
+        if at == app.composer.len() {
+            line.spans.push(span(CARET, palette.text))
+        } else {
+            let next = if at < r.end { next_char(app.composer, at) } else { at }
+            let under = part_of(app.composer, at, next)
+            line.spans.push(Span {
+                text: if cells(under) == 0 { " " } else { under }, fg: palette.composer_panel, bg: palette.cursor,
+            })
+            line.spans.push(span(part_of(app.composer, next, r.end), palette.text))
+        }
+        lines.push(line)
+    }
+    lines
+}

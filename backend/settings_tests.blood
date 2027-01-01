@@ -15,21 +15,10 @@ fn set_up(mode: provider.RuntimeMode, options: Vec<provider.ProviderOptionSelect
 
 test "options become flags before the other arguments" {
     let request = set_up(.FullAccess, [chosen("effort", "high"), chosen("summary", "concise"), chosen("verbosity", "low")])
-    let command = configured(codex_command(request), request, .Codex)
-    assert command.program == "my-cli"
-    assert command.env == .Some(["A=1"])
-    assert command.cwd == request.cwd
-    let flags: Vec<str> = ["--effort", "high", "--reasoning-summary", "concise", "--verbosity", "low"]
-    assert command.args.slice(0, 1) == ["exec"]
-    assert command.args.slice(1, 7) == flags
-    assert command.args.slice(7, command.args.len()) == codex_command(request).args.slice(1, codex_command(request).args.len())
-
-    request.resume = .Some("s-1")
-    let resumed = configured(codex_command(request), request, .Codex)
-    assert resumed.args.slice(0, 2) == ["exec", "resume"]
-    assert resumed.args.slice(2, 8) == flags
-
     let claude = configured(claude_command(request), request, .ClaudeAgent)
+    assert claude.program == "my-cli"
+    assert claude.env == .Some(["A=1"])
+    assert claude.cwd == request.cwd
     // Claude has no such options as a summary or verbosity.
     assert claude.args.slice(0, 3) == ["--effort", "high", "-p"]
     assert claude.args.len() == claude_command(request).args.len() + 2
@@ -38,7 +27,7 @@ test "options become flags before the other arguments" {
 
 test "a request without settings runs the CLI as before" {
     let request = sample_request(.FullAccess)
-    assert configured(codex_command(request), request, .Codex) == codex_command(request)
+    assert configured(claude_command(request), request, .ClaudeAgent) == claude_command(request)
     assert configured_server(codex_server_command(request), request) == codex_server_command(request)
     assert codex_turn_options(request) == ""
     assert codex_thread_options(request) == ""
@@ -51,7 +40,7 @@ test "the codex server gets its options in the requests" {
     assert command.args == ["app-server"]
     for line in codex_opening(request).lines() { std.json.Value.parse(line)? }
     assert codex_opening(request).contains(r#""config":{"model_verbosity":"low"}"#)
-    let turn = codex_turn_start(request, "th-1")
+    let turn = codex_turn_start(request, "th-1", .None)
     std.json.Value.parse(turn)?
     assert turn.contains(r#""effort":"high","summary":"none""#)
 }
@@ -113,8 +102,8 @@ test "ids and paths are checked before they reach a command line" {
 
 test "the environment changes one variable" {
     let env: Vec<(str, str)> = [("PATH", "p"), ("CODEX_HOME", "old"), ("", "C:=x"), ("=C:", "x")]
-    assert env_with(env, "CODEX_HOME", "new") == ["PATH=p", "CODEX_HOME=new"]
-    if std.os.target() is .Windows { assert env_with([("Codex_Home", "old")], "CODEX_HOME", "new") == ["CODEX_HOME=new"] }
+    assert env_with(env, [("CODEX_HOME", "new")]) == ["PATH=p", "CODEX_HOME=new"]
+    if std.os.target() is .Windows { assert env_with([("Codex_Home", "old")], [("CODEX_HOME", "new")]) == ["CODEX_HOME=new"] }
 }
 
 test "the registry applies the settings" {
@@ -148,7 +137,7 @@ test "the registry applies the settings" {
             if event is .CliDetected { instance, available } { seen.push("$instance $available") }
             if event is .LoginDetected { instance, status } { seen.push(status.describe(names.label(instance))) }
         }
-        assert seen == ["codex true", "claudeAgent false", "opencode true", "Codex Free", "OpenCode installed"]
+        assert seen == ["codex true", "claudeAgent false", "cursor false", "opencode true", "Codex Free", "OpenCode installed"]
     }
 }
 

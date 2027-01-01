@@ -1,0 +1,234 @@
+namespace app
+
+/// Ends a turn at once, unless its prompt starts with "slow": then only a stop ends it.
+layer PacedProvider: backend.FallbackProvider needs { std.tasks.Tasks } {
+    fn run(kind: provider.ProviderKind, request: backend.TurnRequest, emit: |backend.ProviderEvent| -> ()) {
+        let _ = kind
+        emit(.AssistantDelta("on ${request.prompt}"))
+        while request.prompt.starts_with("slow") { if !desk_pause() { return } }
+        emit(.Completed)
+    }
+}
+
+/// Send `text` in the thread, leaving the turn for the caller.
+fn send_in(mut app: AppState, thread_id: str, text: str) -> str needs { std.sys.Clock } {
+    app.selected_thread = .Some(thread_id.clone())
+    app.sync_thread()
+    app.composer = text.clone()
+    app.submit_composer()
+    if app.pending_turn is .Some(turn) { turn.turn_id.clone() } else { "" }
+}
+
+/// An app with the turns "a" and "b" running in two threads; the second one is selected.
+fn two_turns() -> (AppState, str, str, str, str) needs { std.sys.Clock } {
+    let app = demo()
+    let project = app.selected_project.clone() ?? ""
+    let first = app.create_thread(project) ?? ""
+    let second = app.create_thread(project) ?? ""
+    let a = send_in(mut app, first, "ask a")
+    app.take_pending()
+    let b = send_in(mut app, second, "ask b")
+    app.take_pending()
+    (app, first, second, a, b)
+}
+
+fn of_turn(turn_id: str, event: backend.ProviderEvent) -> backend.ProviderEvent {
+    .OfTurn { turn_id: turn_id.clone(), event: std.Box.new(event.clone()) }
+}
+
+fn said_in(app: AppState, thread_id: str) -> str {
+    let .Some(thread) = app.engine.model().thread(thread_id) else { return "?" }
+    std.text.join(thread.messages.map { m => m.text.clone() }, "|")
+}
+
+fn runs(app: AppState, thread_id: str) -> bool {
+    if app.engine.model().thread(thread_id) is .Some(thread) { thread.is_running() } else { false }
+}
+
+test "each of two running turns writes to its own thread" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, first, second, a, b) = two_turns()
+        app.apply_provider_event(of_turn(a, .AssistantDelta("one ")))
+        app.apply_provider_event(of_turn(b, .AssistantDelta("two ")))
+        app.apply_provider_event(of_turn(a, .AssistantDelta("more")))
+        assert said_in(app, first) == "ask a|one more"
+        assert said_in(app, second) == "ask b|two "
+
+        app.apply_provider_event(of_turn(b, .Completed))
+        assert runs(app, first) && !runs(app, second)
+        assert !app.is_streaming()
+        app.apply_provider_event(of_turn(a, .Failed("gone")))
+        assert !runs(app, first)
+        // The failure of a thread that is not on screen does not claim the status line.
+        assert app.status.is_none()
+    }
+}
+
+test "a request shows only in its own thread, and its answer names the turn" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, first, second, a, b) = two_turns()
+        app.apply_provider_event(of_turn(a, .ApprovalRequested { id: "1", summary: "rm a", kind: "command" }))
+        assert app.approval.is_none()
+        app.apply_provider_event(of_turn(b, .ApprovalRequested { id: "1", summary: "rm b", kind: "command" }))
+        let .Some(shown) = app.approval else { assert false; return }
+        assert shown.turn_id == b
+
+        app.selected_thread = .Some(first.clone())
+        app.sync_thread()
+        let .Some(other) = app.approval else { assert false; return }
+        assert other.turn_id == a && other.summary == "rm a"
+        app.apply_provider_event(of_turn(a, .Completed))
+        assert app.approval.is_none()
+
+        app.selected_thread = .Some(second)
+        app.sync_thread()
+        let .Some(back) = app.approval else { assert false; return }
+        assert back.turn_id == b
+        app.approval_answer = .None
+    }
+}
+
+test "stopping ends only the selected thread's turn, and what it says later is dropped" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, first, second, a, b) = two_turns()
+        app.apply_provider_event(of_turn(b, .AssistantDelta("half")))
+        app.focus = .Composer
+        press(mut app, .Esc)
+        assert app.work.stops == [b.clone()]
+        assert runs(app, first) && !runs(app, second)
+        app.apply_provider_event(of_turn(b, .AssistantDelta(" late")))
+        app.apply_provider_event(of_turn(b, .Completed))
+        assert said_in(app, second) == "ask b|half"
+        // A request it still makes is refused.
+        app.apply_provider_event(of_turn(b, .ApprovalRequested { id: "9", summary: "x", kind: "command" }))
+        assert app.approval.is_none()
+        let .Some(answer) = app.take_approval_answer() else { assert false; return }
+        assert answer.turn_id == b && !answer.decision.allows()
+
+        assert !app.stop_turn()
+        app.selected_thread = .Some(first.clone())
+        app.run_command("turn.interrupt")
+        assert app.work.stops == [b, a]
+        assert !runs(app, first)
+    }
+}
+
+test "a prompt sent during a turn waits for its end with the settings it was sent with" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, _, second, _, b) = two_turns()
+        app.draft_interaction = .Plan
+        app.composer = "next"
+        app.submit_composer()
+        assert app.composer.is_empty() && app.take_pending().is_none()
+        app.draft_interaction = .Default
+        app.apply_provider_event(of_turn(b, .Completed))
+        let .Some(next) = app.take_pending() else { assert false; return }
+        assert next.thread_id == second && next.request.prompt == "next"
+        assert next.request.interaction_mode == .Plan
+        assert app.is_streaming()
+    }
+}
+
+test "a stop and a failure put waiting prompts back into the draft" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, _, _, _, b) = two_turns()
+        for text in ["one", "two"] {
+            app.composer = text.clone()
+            app.submit_composer()
+        }
+        app.composer = "typing"
+        app.apply_provider_event(of_turn(b, .Failed("x")))
+        assert app.composer == "one\n\ntwo\n\ntyping"
+        assert app.take_pending().is_none() && app.work.queued.is_empty()
+    }
+}
+
+test "every thread keeps its own draft" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, first, second, _, _) = two_turns()
+        app.composer = "for two"
+        app.selected_thread = .Some(first.clone())
+        app.sync_thread()
+        assert app.composer.is_empty()
+        app.composer = "for one"
+        app.selected_thread = .Some(second)
+        app.sync_thread()
+        assert app.composer == "for two"
+        app.selected_thread = .Some(first.clone())
+        app.sync_thread()
+        assert app.composer == "for one"
+    }
+}
+
+test "the composer's button stops only when there is nothing to send" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, _, _, _, _) = two_turns()
+        assert app.sends_stop()
+        app.composer = "x"
+        assert !app.sends_stop()
+    }
+}
+
+test "turns run side by side, and a stop ends one of them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NoProcess, PacedProvider } {
+        let app = demo()
+        let project = app.selected_project.clone() ?? ""
+        let desk = std.sync.Mutex.new(DeskState {})
+        defer { let _ = std.sync.Mutex.into_inner(move desk) }
+        let turns = std.sync.Channel.new<PendingTurn>(0)
+        defer std.sync.Channel.release(move turns)
+        let events = std.sync.Channel.new<backend.ProviderEvent>(0)
+        defer std.sync.Channel.release(move events)
+        let diffs = std.sync.Channel.new<DiffReport>(0)
+        defer std.sync.Channel.release(move diffs)
+        let setup = SnapshotSetup { dir: "", base: "", home: "", env: [], keep: false }
+
+        let slow: Vec<str> = []
+        for i in 0..24 {
+            let thread = app.create_thread(project) ?? ""
+            slow.push(send_in(mut app, thread, "slow $i"))
+            if app.take_pending() is .Some(turn) { let _ = turns.try_send(turn) }
+        }
+        let last = app.create_thread(project) ?? ""
+        let quick = send_in(mut app, last, "quick")
+        if app.take_pending() is .Some(turn) { let _ = turns.try_send(turn) }
+
+        scope {
+            let worker = fork { run_turns(turns, desk, events, setup, diffs) }
+            // Ends although 24 earlier turns do not.
+            while app.active_turns.len() == 25 { app.apply_provider_event(events.recv() catch { _ => break }) }
+            assert app.turn_index(quick).is_none()
+            // One stop ends that turn, and a next turn of its thread can start.
+            let index = app.turn_index(slow[3]) ?? 0
+            let thread = app.active_turns[index].thread_id.clone()
+            assert app.stop_thread_turn(thread)
+            for id in std.mem.replace(mut app.work.stops, []) { desk_stop(desk, id) }
+            let again = send_in(mut app, thread, "again")
+            if app.take_pending() is .Some(turn) { let _ = turns.try_send(turn) }
+            while app.turn_index(again).is_some() { app.apply_provider_event(events.recv() catch { _ => break }) }
+            assert app.active_turns.len() == 23
+            std.sync.Channel.close(turns)
+            desk_close(desk)
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+test "an answer reaches only the turn it names" {
+    provide { std.tasks.PoolTasks } {
+        let desk = std.sync.Mutex.new(DeskState {})
+        defer { let _ = std.sync.Mutex.into_inner(move desk) }
+        desk_answer(desk, ApprovalAnswer { id: "1", decision: .Accept, turn_id: "a" })
+        desk_answer_questions(desk, QuestionAnswer { id: "q", turn_id: "b", answers: [provider.Answer { id: "x", text: "y" }] })
+        assert desk_take_answer(desk, "b", "1").is_none()
+        provide { TurnApprovals(desk, "a") } {
+            assert backend.Approvals.wait("1") == .Accept
+            desk_stop(desk, "a")
+            assert backend.Approvals.wait("2") == .Cancel
+            assert backend.Approvals.answers("q").is_none()
+        }
+        provide { TurnApprovals(desk, "b") } {
+            assert backend.Approvals.answers("q") == .Some([provider.Answer { id: "x", text: "y" }])
+        }
+    }
+}

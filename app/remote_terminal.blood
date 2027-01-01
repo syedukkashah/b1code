@@ -1,0 +1,298 @@
+// The terminal drawer while a server is shown: its shells run on the server, which sends their output
+// as `terminal.event` messages. The requests are in t1code `packages/contracts/src/terminal.ts`, and
+// what answers them in `apps/server/src/terminal/Layers/Manager.ts`.
+//
+// A pane looks the same as one with a shell of this computer; only what moves its bytes differs.
+namespace app
+
+const TERMINAL_EVENT_CHANNEL: str = "terminal.event"
+/// The terminal t1code's TUI uses, so both show the same shell.
+const SERVER_TERMINAL: str = "default"
+/// The server takes at most 65536 UTF-16 units per write; no text has more of those than bytes.
+const MAX_SERVER_WRITE: u64 = 65_536
+const MAX_SERVER_COLS: u64 = 1000
+const MAX_SERVER_ROWS: u64 = 500
+
+/// The shell on the server that a pane shows.
+pub struct ServerShell {
+    thread_id: str,
+    terminal_id: str,
+    /// The server was asked to open it.
+    asked: bool = false,
+}
+
+/// How a shell on the server is doing, and its output so far.
+@derive(Eq, Show)
+struct ShellSnapshot { status: str, pid: i64 = 0, history: str = "", exit: Option<i64> = .None }
+
+@derive(Eq, Show)
+enum ShellNews {
+    /// Started, also again.
+    Started(ShellSnapshot),
+    Output(str),
+    Exited(Option<i64>),
+    Error(str),
+    Cleared,
+    Busy(bool),
+}
+
+/// News about one shell of the server.
+@derive(Eq, Show)
+struct ShellEvent { thread_id: str, terminal_id: str, news: ShellNews }
+
+fn whole_number(value: std.json.Value, key: str) -> Option<i64> {
+    let .Some(found) = value.get_view(key) else { return .None }
+    let number: i64 = std.json.decode(std.json.encode(found)) catch { _ => return .None }
+    .Some(number)
+}
+
+fn read_shell(value: std.json.Value) -> ShellSnapshot {
+    ShellSnapshot {
+        status: payload_text(value, "status"), pid: whole_number(value, "pid") ?? 0,
+        history: payload_text(value, "history"), exit: whole_number(value, "exitCode"),
+    }
+}
+
+/// A `terminal.event` message; `.None` for one that is not understood.
+fn read_shell_event(text: str) -> Option<ShellEvent> {
+    let root = std.json.Value.parse(text) catch { _ => return .None }
+    let .Some(data) = root.get_view("data") else { return .None }
+    let news = match payload_text(data, "type") {
+        "started" | "restarted" => {
+            let .Some(snapshot) = data.get_view("snapshot") else { return .None }
+            ShellNews.Started(read_shell(snapshot))
+        }
+        "output" => ShellNews.Output(payload_text(data, "data"))
+        "exited" => ShellNews.Exited(whole_number(data, "exitCode"))
+        "error" => ShellNews.Error(plain(payload_text(data, "message")))
+        "cleared" => ShellNews.Cleared
+        "activity" => ShellNews.Busy(flag(data, "hasRunningSubprocess"))
+        _ => return .None
+    }
+    .Some(ShellEvent { thread_id: payload_text(data, "threadId"), terminal_id: payload_text(data, "terminalId"), news })
+}
+
+fn ServerShell.request(s: ServerShell, method: str) -> WireObject {
+    let o = WireObject {}
+    o.put("_tag", method)
+    o.put("threadId", s.thread_id)
+    o.put("terminalId", s.terminal_id)
+    o
+}
+
+fn size_members(mut o: WireObject, cols: u64, rows: u64) {
+    o.raw("cols", "${std.num.min(cols, MAX_SERVER_COLS)}")
+    o.raw("rows", "${std.num.min(rows, MAX_SERVER_ROWS)}")
+}
+
+/// `text` in parts that the server takes.
+fn write_parts(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let rest = text[from..text.len()].clone()
+        let size = if rest.len() <= MAX_SERVER_WRITE { rest.len() } else { std.text.floor_char_boundary(rest, MAX_SERVER_WRITE) }
+        parts.push(rest[0..size].clone())
+        from += size
+    }
+    parts
+}
+
+/// The shell of a new pane: t1code's for the first, one of its own for any other.
+fn AppState.server_shell(app: AppState, pane_id: u64) -> Option<ServerShell> {
+    if !app.remote.is_on() { return .None }
+    let .Some(thread_id) = app.selected_thread.clone() else { return .None }
+    let taken = false
+    for thread in app.terminal.threads {
+        for tab in thread.tabs {
+            for pane in tab.panes {
+                if pane.server is .Some(s) && s.thread_id == thread_id && s.terminal_id == SERVER_TERMINAL { taken = true }
+            }
+        }
+    }
+    .Some(ServerShell { thread_id, terminal_id: if taken { "b1-${app.remote.client_id}-$pane_id" } else { SERVER_TERMINAL.clone() } })
+}
+
+/// The requests of one pane since the last time.
+fn TerminalPane.server_requests(mut pane: TerminalPane, mut calls: Vec<(CallKind, str)>) {
+    let .Some(shell) = pane.server.clone() else { return }
+    // The size is known once the pane was drawn.
+    if pane.area.cols == 0 || pane.area.rows == 0 || !pane.is_live() { return }
+    if !shell.asked {
+        let o = shell.request("terminal.open")
+        o.put("cwd", pane.cwd)
+        size_members(mut o, pane.area.cols, pane.area.rows)
+        let env = WireObject {}
+        for v in pane.env { env.put(v.0, v.1) }
+        o.raw("env", env.done())
+        calls.push((.ShellOpen, o.done()))
+        shell.asked = true
+        pane.server = .Some(shell)
+        pane.told_cols = pane.area.cols
+        pane.told_rows = pane.area.rows
+        return
+    }
+    // Before the shell runs the server refuses these.
+    if !(pane.status is .Running) { return }
+    if pane.told_cols != pane.vt.cols || pane.told_rows != pane.vt.rows {
+        pane.told_cols = pane.vt.cols
+        pane.told_rows = pane.vt.rows
+        let o = shell.request("terminal.resize")
+        size_members(mut o, pane.vt.cols, pane.vt.rows)
+        calls.push((.Shell, o.done()))
+    }
+    for b in std.mem.take(mut pane.vt.replies) { pane.input.push(b) }
+    if pane.input.is_empty() { return }
+    let typed = std.mem.take(mut pane.input)
+    for part in write_parts(std.text.from_utf8_lossy(typed)) {
+        let o = shell.request("terminal.write")
+        o.put("data", part)
+        calls.push((.Shell, o.done()))
+    }
+}
+
+/// Ask the server for what the panes need. Runs before each draw, as `pump_terminals` does.
+fn AppState.pump_server_terminals(mut app: AppState) {
+    if !app.remote.is_on() { return }
+    let online = app.remote.link.phase == .Online && app.remote.link.loaded
+    let calls: Vec<(u64, CallKind, str)> = []
+    for thread in mut app.terminal.threads {
+        for tab in mut thread.tabs {
+            for pane in mut tab.panes {
+                if pane.server.is_none() { continue }
+                if !online {
+                    // Keys typed now must not reach the shell at some later time.
+                    pane.input.clear()
+                    continue
+                }
+                let made: Vec<(CallKind, str)> = []
+                pane.server_requests(mut made)
+                for c in made { calls.push((pane.id, c.0, c.1.clone())) }
+            }
+        }
+    }
+    for c in calls { app.call_server(CallTag { kind: c.1, id: c.0 }, c.2) }
+}
+
+/// The connection is gone. The shells go on; ask for them, with what they wrote, once it is back.
+fn AppState.pause_server_terminals(mut app: AppState) {
+    for thread in mut app.terminal.threads {
+        for tab in mut thread.tabs {
+            for pane in mut tab.panes {
+                if !pane.is_live() { continue }
+                if pane.server.clone() is .Some(shell) {
+                    shell.asked = false
+                    pane.server = .Some(shell)
+                    pane.status = .Starting
+                }
+            }
+        }
+    }
+}
+
+/// Forget the server's shells when leaving it. They go on there, as when t1code quits.
+fn AppState.drop_server_terminals(mut app: AppState) {
+    app.terminal.threads.retain { thread => !thread.tabs.any({ tab => tab.panes.any({ pane => pane.server.is_some() }) }) }
+}
+
+/// End the server's shell of a closed pane. Only the history of our own ones is of no more use.
+fn AppState.end_server_shell(mut app: AppState, pane: TerminalPane) {
+    let .Some(shell) = pane.server else { return }
+    if app.remote.link.phase != .Online { return }
+    let o = shell.request("terminal.close")
+    if shell.terminal_id != SERVER_TERMINAL { o.raw("deleteHistory", "true") }
+    app.call_server(CallTag { kind: .Shell, id: pane.id }, o.done())
+}
+
+fn AppState.clear_server_shell(mut app: AppState, pane_id: u64, shell: ServerShell) {
+    if app.remote.link.phase == .Online { app.call_server(CallTag { kind: .Shell, id: pane_id }, shell.request("terminal.clear").done()) }
+}
+
+fn TerminalPane.show_shell(mut pane: TerminalPane, shell: ShellSnapshot) {
+    pane.vt = Vt.new(pane.vt.cols, pane.vt.rows)
+    pane.vt.feed(std.bytes.of_str(shell.history))
+    // Old output asked these questions; the shell must not get the answers as input now.
+    pane.vt.replies.clear()
+    pane.scroll = 0
+    pane.pid = shell.pid
+    pane.busy = false
+    match shell.status {
+        "exited" => pane.end_shell(shell.exit)
+        "error" => { pane.status = .Failed }
+        _ => { pane.status = .Running }
+    }
+}
+
+fn TerminalPane.end_shell(mut pane: TerminalPane, exit: Option<i64>) {
+    pane.busy = false
+    pane.pid = 0
+    pane.status = if exit is .Some(code) { .Exited(exit_code(code)) } else { .Killed }
+}
+
+/// Apply news about a shell. Returns an error to show.
+fn TerminalPane.take_news(mut pane: TerminalPane, news: ShellNews) -> Option<str> {
+    match news {
+        .Started(snapshot) => pane.show_shell(snapshot)
+        .Output(text) => {
+            // What comes before the answer to `terminal.open` is part of that answer.
+            if pane.status is .Starting { return .None }
+            let pushed = pane.vt.pushed
+            pane.vt.feed(std.bytes.of_str(text))
+            if pane.scroll > 0 { pane.scroll = std.num.min(pane.scroll + (pane.vt.pushed - pushed), pane.vt.max_scroll()) }
+        }
+        .Exited(code) => pane.end_shell(code)
+        .Error(message) => {
+            pane.status = .Failed
+            pane.busy = false
+            return .Some(if message.is_empty() { "Terminal unavailable." } else { message.clone() })
+        }
+        .Cleared => {
+            pane.vt.clear_history()
+            pane.scroll = 0
+        }
+        .Busy(busy) => { pane.busy = busy }
+    }
+    .None
+}
+
+fn AppState.take_shell_event(mut app: AppState, event: ShellEvent) {
+    for thread in mut app.terminal.threads {
+        for tab in mut thread.tabs {
+            for pane in mut tab.panes {
+                let ours = if pane.server is .Some(s) { s.asked && s.thread_id == event.thread_id && s.terminal_id == event.terminal_id } else { false }
+                if !ours { continue }
+                let problem = pane.take_news(event.news)
+                if problem.is_some() { app.terminal.notice = problem }
+            }
+        }
+    }
+}
+
+/// The answer to a request about the shell of pane `id`.
+fn AppState.take_shell_answer(mut app: AppState, kind: CallKind, id: u64, answer: Result<str, str>) {
+    let news: Option<ShellNews> = match answer {
+        .Err(reason) => {
+            // Without a connection the pane waits for the next one.
+            if app.remote.link.phase != .Online { return }
+            if kind == .ShellOpen { .Some(.Error(reason.clone())) } else {
+                app.terminal.notice = .Some(reason.clone())
+                .None
+            }
+        }
+        .Ok(text) => {
+            if kind != .ShellOpen { return }
+            if call_result(text) is .Some(result) { .Some(.Started(read_shell(result))) } else { .Some(.Error("The server's answer was not understood.")) }
+        }
+    }
+    let .Some(found) = news else { return }
+    for thread in mut app.terminal.threads {
+        for tab in mut thread.tabs {
+            for pane in mut tab.panes {
+                // A `started` event may have come first; its output goes on from there.
+                if pane.id != id || !(pane.status is .Starting) { continue }
+                let problem = pane.take_news(found)
+                if problem.is_some() { app.terminal.notice = problem }
+            }
+        }
+    }
+}

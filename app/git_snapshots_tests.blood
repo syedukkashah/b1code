@@ -89,7 +89,9 @@ test "turns are recorded without a trace in the repository" {
             app.apply_provider_event(.Completed)
         }
         std.sync.Channel.close(turns)
-        run_turns(turns, events, setup, reports)
+        let desk = std.sync.Mutex.new(DeskState {})
+        defer { let _ = std.sync.Mutex.into_inner(move desk) }
+        run_turns(turns, desk, events, setup, reports)
         while reports.try_recv() is .Ok(report) { app.apply_diff_report(report) }
         assert app.diff_turns().len() == 2
 

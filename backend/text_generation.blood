@@ -1,0 +1,242 @@
+// Short texts written by Codex for git: commit messages, pull requests and branch names.
+// Ported from t1code `apps/server/src/git/Layers/CodexTextGeneration.ts` and `packages/shared/src/git.ts`.
+//
+// The prompt goes in over stdin and the answer comes back in a file, so nothing from the repository
+// is ever part of a command line. Codex runs read-only.
+namespace backend
+
+pub const TEXT_GENERATION_MODEL: str = "gpt-5.4-mini"
+const TEXT_GENERATION_NS: u64 = 180_000_000_000
+const TEXT_GENERATION_WAKE_NS: u64 = 250_000_000
+/// How much of the CLI's output is kept for the error message.
+const TEXT_GENERATION_LOG_BYTES: u64 = 8192
+
+pub struct TextGeneration {
+    pub setup: CliSetup,
+    pub model: str,
+    /// The repository, for Codex to look around in.
+    pub cwd: str,
+    /// An existing folder for the schema and the answer.
+    pub temp_dir: str,
+}
+
+@derive(Eq, Show)
+pub struct TextGenerationError { pub message: str }
+
+@derive(Eq, Show, std.Json)
+pub struct CommitText { pub subject: str, pub body: str }
+
+@derive(Eq, Show, std.Json)
+pub struct PullRequestText { pub title: str, pub body: str }
+
+@derive(std.Json)
+struct BranchText { branch: str }
+
+/// `text` cut to `max` bytes, between characters, and marked as cut.
+pub fn limit_section(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    "${text[0..std.text.floor_char_boundary(text, max)]}\n\n[truncated]"
+}
+
+fn first_line(text: str) -> str {
+    let lines = text.trim().lines()
+    if lines.is_empty() { "" } else { lines[0].trim().clone() }
+}
+
+/// One line without a period at its end, of at most 72 characters.
+pub fn commit_subject(raw: str) -> str {
+    let subject = first_line(raw)
+    while subject.ends_with(".") { subject = subject[0..subject.len() - 1].trim().clone() }
+    if subject.is_empty() { return "Update project files" }
+    let cut = ""
+    let count: u64 = 0
+    for c in subject.chars() {
+        if count == 72 { break }
+        cut.push_char(c)
+        count += 1
+    }
+    cut.trim().clone()
+}
+
+/// A lowercase branch name, or part of one, made of letters, digits, `/`, `_` and `-`.
+pub fn branch_fragment(raw: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(raw.trim().lower()) {
+        // Quotes disappear, everything else that is not allowed becomes one dash.
+        if b == 39 || b == 34 || b == 96 { continue }
+        let allowed = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 47
+        if allowed {
+            if b == 47 && out.ends_with("/") { continue }
+            out.push_byte(b)
+        } else if !out.ends_with("-") {
+            out.push_byte(45)
+        }
+    }
+    out = trim_separators(out)
+    if out.len() > 64 { out = trim_separators(out[0..64].clone()) }
+    if out.is_empty() { "update" } else { out }
+}
+
+fn trim_separators(text: str) -> str {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    let to = bytes.len()
+    while from < to && is_separator(bytes[from]) { from += 1 }
+    while to > from && is_separator(bytes[to - 1]) { to -= 1 }
+    text[from..to].clone()
+}
+
+fn is_separator(b: u8) -> bool { b == 46 || b == 47 || b == 95 || b == 45 }
+
+pub fn generate_commit_message(g: TextGeneration, branch: Option<str>, files: str, patch: str) -> CommitText needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} fails { TextGenerationError } {
+    let prompt = std.text.join([
+        "You write concise git commit messages.",
+        "Return a JSON object with keys: subject, body.",
+        "Rules:",
+        "- subject must be imperative, <= 72 chars, and no trailing period",
+        "- body can be empty string or short bullet points",
+        "- capture the primary user-visible or developer-visible change",
+        "",
+        "Branch: ${branch.clone() ?? "(detached)"}",
+        "",
+        "Staged files:",
+        limit_section(files, 6_000),
+        "",
+        "Staged patch:",
+        limit_section(patch, 40_000),
+    ], "\n")
+    let answer = ask_codex(g, prompt, ["subject", "body"])?
+    let text: CommitText = std.json.decode(answer) catch { _ => fail invalid_answer() }
+    CommitText { subject: commit_subject(text.subject), body: text.body.trim().clone() }
+}
+
+pub fn generate_pull_request(
+    g: TextGeneration, base: str, head: str, commits: str, stat: str, patch: str,
+) -> PullRequestText needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { TextGenerationError } {
+    let prompt = std.text.join([
+        "You write GitHub pull request content.",
+        "Return a JSON object with keys: title, body.",
+        "Rules:",
+        "- title should be concise and specific",
+        "- body must be markdown and include headings '## Summary' and '## Testing'",
+        "- under Summary, provide short bullet points",
+        "- under Testing, include bullet points with concrete checks or 'Not run' where appropriate",
+        "",
+        "Base branch: $base",
+        "Head branch: $head",
+        "",
+        "Commits:",
+        limit_section(commits, 12_000),
+        "",
+        "Diff stat:",
+        limit_section(stat, 12_000),
+        "",
+        "Diff patch:",
+        limit_section(patch, 40_000),
+    ], "\n")
+    let answer = ask_codex(g, prompt, ["title", "body"])?
+    let text: PullRequestText = std.json.decode(answer) catch { _ => fail invalid_answer() }
+    let title = first_line(text.title)
+    PullRequestText { title: if title.is_empty() { "Update project changes" } else { title }, body: text.body.trim().clone() }
+}
+
+/// A branch name for the work that `message` asks for, as `branch_fragment` allows it.
+pub fn generate_branch_name(g: TextGeneration, message: str) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} fails { TextGenerationError } {
+    let prompt = std.text.join([
+        "You generate concise git branch names.",
+        "Return a JSON object with key: branch.",
+        "Rules:",
+        "- Branch should describe the requested work from the user message.",
+        "- Keep it short and specific (2-6 words).",
+        "- Use plain words only, no issue prefixes and no punctuation-heavy text.",
+        "- If images are attached, use them as primary context for visual/UI issues.",
+        "",
+        "User message:",
+        limit_section(message, 8_000),
+    ], "\n")
+    let answer = ask_codex(g, prompt, ["branch"])?
+    let text: BranchText = std.json.decode(answer) catch { _ => fail invalid_answer() }
+    branch_fragment(text.branch)
+}
+
+fn invalid_answer() -> TextGenerationError {
+    TextGenerationError { message: "Codex returned invalid structured output." }
+}
+
+/// The JSON schema of an object with these text members.
+fn text_schema(keys: Vec<str>) -> str {
+    let members = keys.map { key => "${json_str(key)}:{\"type\":\"string\"}" }
+    let names = keys.map { key => json_str(key) }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(members, ",")}},\"required\":[${std.text.join(names, ",")}],\"additionalProperties\":false}"
+}
+
+fn text_command(g: TextGeneration, schema_path: str, answer_path: str) -> std.sys.Command {
+    let command = std.sys.command(CODEX_BIN)
+    command.args = [
+        "exec", "--ephemeral", "-s", "read-only", "--model", g.model.clone(), "--config", "model_reasoning_effort=\"low\"",
+        "--output-schema", schema_path.clone(), "--output-last-message", answer_path.clone(), "-",
+    ]
+    command.cwd = g.cwd.clone()
+    g.setup.launch(command)
+}
+
+/// Codex's answer to `prompt`: a JSON object with the text members `keys`.
+fn ask_codex(g: TextGeneration, prompt: str, keys: Vec<str>) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} fails { TextGenerationError } {
+    let name = std.path.join(g.temp_dir, "codex-${std.sys.Clock.wall().ns}-${std.sys.Clock.now()}")
+    let schema_path = "$name.schema.json"
+    let answer_path = "$name.answer.json"
+    defer remove_quietly(schema_path)
+    defer remove_quietly(answer_path)
+    try {
+        std.sys.Fs.make_dir_all(g.temp_dir)?
+        std.sys.Fs.write(schema_path, std.bytes.of_str(text_schema(keys)))?
+    } catch { e => fail TextGenerationError { message: "Failed to write a temporary file in ${g.temp_dir}: ${e.kind.message()}" } }
+    run_text_command(text_command(g, schema_path, answer_path), prompt)?
+    let bytes = std.sys.Fs.read(answer_path) catch { _ => fail TextGenerationError { message: "Failed to read Codex output file." } }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+fn remove_quietly(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { _ => () } }
+
+fn run_text_command(command: std.sys.Command, prompt: str) needs { std.sys.Process, std.sys.Clock } fails { TextGenerationError } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .MergeStdout
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        e => fail TextGenerationError { message: "Codex CLI (`codex`) is required but could not be started: ${io_reason(e)}" }
+    }
+    // A CLI that ends early closes its stdin; its own words say more than this failure.
+    let _ = try child.write_all(std.bytes.of_str(prompt).view_of())
+    child.close_stdin()
+    let output = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + TEXT_GENERATION_NS
+    let ended = false
+    let timed_out = false
+    while !ended {
+        try {
+            if child.read_stdout_within(mut output, TEXT_GENERATION_WAKE_NS)? == 0 { ended = true }
+        } catch {
+            // Anything but a pause means that the read failed or the app is quitting.
+            e => if e.kind != .TimedOut { break }
+        }
+        if output.len() > TEXT_GENERATION_LOG_BYTES { output.consume(output.len() - TEXT_GENERATION_LOG_BYTES) }
+        if !ended && std.sys.Clock.now() > deadline {
+            timed_out = true
+            break
+        }
+    }
+    if !ended {
+        std.sys.IoChild.abort(move child)
+        fail TextGenerationError { message: if timed_out { "Codex CLI request timed out." } else { "Codex CLI request stopped." } }
+    }
+    let ok = try { exited_ok(std.sys.IoChild.close_exit(move child)?) } catch { _ => false }
+    if !ok {
+        let said = one_line(failure_reason(std.text.from_utf8_lossy(output.view_of())), 300)
+        fail TextGenerationError { message: if said.is_empty() { "Codex CLI command failed." } else { "Codex CLI command failed: $said" } }
+    }
+}

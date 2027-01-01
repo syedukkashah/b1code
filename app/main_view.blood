@@ -21,7 +21,6 @@ const MAIN_VIEWS: [MainViewEntry; 8] = [
     MainViewEntry { view: .Archive, icon: "\u{f0256}", label: "Archive", title: "Archive", command: "view.archive" },
 ]
 
-const VIEW_STATUS: str = "Esc back to thread · Tab focus · Ctrl+K palette · Ctrl+C quit"
 const VIEW_HEADER_ROWS: u64 = 3
 /// Cells left and right of a view, and its greatest width.
 const VIEW_PADDING: u64 = 2
@@ -104,14 +103,6 @@ fn AppState.run_view_command(mut app: AppState, command: str) -> bool needs { st
     false
 }
 
-fn view_palette_actions() -> Vec<PaletteAction> {
-    let actions: Vec<PaletteAction> = [PaletteAction { label: "Current thread", command: "view.thread", keywords: "chat conversation timeline" }]
-    for entry in MAIN_VIEWS {
-        actions.push(PaletteAction { label: entry.label.clone(), command: entry.command.clone(), keywords: "${entry.title} settings panel" })
-    }
-    actions
-}
-
 // --- Routing ---
 
 /// A key for the open view. False leaves it to the global shortcuts, Esc and Tab.
@@ -175,18 +166,18 @@ fn AppState.view_wheel(mut app: AppState, up: bool) {
 
 // --- Drawing ---
 
+/// The header title of the open view; none for the thread view.
+fn AppState.main_view_title(app: AppState) -> Option<str> {
+    for entry in MAIN_VIEWS { if entry.view == app.views.current { return .Some(entry.title.clone()) } }
+    .None
+}
+
 /// The open view with its header, as exactly `width` by `height` cells.
 fn view_lines(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
     let palette = app.palette
     let view = app.views.current
-    let title = ""
-    for entry in MAIN_VIEWS { if entry.view == view { title = entry.title.clone() } }
-    let lines: Vec<Line> = [
-        blank_line(),
-        line_of(span("  $title", palette.text)),
-        line_of(span(std.text.repeat("─", width), palette.divider)),
-        blank_line(),
-    ]
+    let lines = header_lines(app, width, VIEW_HEADER_ROWS)
+    lines.push(blank_line())
     // One more cell on the right, and a blank row above and below.
     let inner = std.num.min(sub_sat(width, 2 * VIEW_PADDING + 1), VIEW_MAX_WIDTH)
     let rows = sub_sat(height, VIEW_HEADER_ROWS + 2)
@@ -213,8 +204,7 @@ fn view_lines(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { s
 /// 9, 10, 11, 12 and 13 rows at terminal heights 24, 32, 40, 50 and 60.
 fn footer_rows(sidebar_height: u64) -> u64 {
     let full = MAIN_VIEWS.len() * 2 + 2
-    let screen = sidebar_height + 1
-    full * screen / (screen + 23)
+    full * sidebar_height / (sidebar_height + 23)
 }
 
 /// The sidebar's entries for the views, two rows each, below a blank row.

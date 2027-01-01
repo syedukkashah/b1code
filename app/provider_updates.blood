@@ -1,0 +1,286 @@
+// Checks which versions of the provider CLIs are installed and which are out, and runs updates, on a
+// worker. Ported from t1code `providerMaintenance.ts` and `providerMaintenanceRunner.ts`. Updates run
+// one at a time; t1code lets those of different package managers run together.
+namespace app
+
+const VERSION_TIMEOUT_NS: u64 = 10_000_000_000
+const UPDATE_TIMEOUT_NS: u64 = 300_000_000_000
+const LATEST_TIMEOUT_MS: u64 = 4000
+/// How long a latest version is used before asking again.
+const LATEST_FRESH_MS: u64 = 3_600_000
+/// How often the installed versions are looked up again.
+const VERSION_CHECK_MS: u64 = 300_000
+const MAX_PACKAGE_INFO_BYTES: u64 = 1_000_000
+
+/// Asks the npm registry, as t1code does. Tests replace this.
+pub service PackageVersions {
+    /// The latest version of a package, or empty.
+    fn latest(package: str) -> str
+}
+
+pub layer NpmRegistry: PackageVersions needs { http.Client } {
+    fn latest(package: str) -> str {
+        let url = "https://registry.npmjs.org/${package.replace("/", "%2F")}/latest"
+        let asked = http.ClientRequest.get(url).with_max_response_bytes(MAX_PACKAGE_INFO_BYTES)
+        let reply: Result<str, str> = try { .Ok(http.Client.execute(asked)?.filter_status_ok()?.text()?) } catch { _ => .Err("") }
+        let .Ok(text) = reply else { return "" }
+        let parsed = try std.json.Value.parse(text)
+        let .Ok(value) = parsed else { return "" }
+        let .Some(field) = value.get_view("version") else { return "" }
+        let version = field.as_str() ?? ""
+        if backend.is_version(version) { version } else { "" }
+    }
+}
+
+enum UpdateJob {
+    Check(backend.AdapterRegistry),
+    Update { registry: backend.AdapterRegistry, instance: str },
+}
+
+enum UpdateReport {
+    /// All instances, without their update status.
+    Checked { versions: Vec<backend.ProviderVersion>, at: u64 },
+    Started { instance: str },
+    Finished { instance: str, status: backend.UpdateStatus, message: str, at: u64 },
+}
+
+pub struct ProviderUpdates {
+    versions: Vec<backend.ProviderVersion> = [],
+    /// When they were last checked, in milliseconds; 0 before the first check.
+    checked_at: u64 = 0,
+    asked_at: u64 = 0,
+    checking: bool = false,
+    /// Set to check again at once.
+    refresh: bool = false,
+    /// Instances to update, for the worker.
+    requests: Vec<str> = [],
+}
+
+/// Where the program of an instance is: the file, and the one it links to.
+fn program_paths(binary: str, path_list: str) -> Vec<str> needs { std.sys.Fs } {
+    let windows = std.os.target() is .Windows
+    let names: Vec<str> = if windows && !binary.lower().ends_with(".exe") { ["$binary.exe", binary.clone()] } else { [binary.clone()] }
+    let folders: Vec<str> = if binary.contains("/") || binary.contains("\\") { [""] } else { path_list.split(if windows { ";" } else { ":" }) }
+    for folder in folders {
+        for name in names {
+            let path = if folder.is_empty() { name.clone() } else { std.path.join(folder, name) }
+            if std.sys.Fs.exists(path) catch { _ => false } {
+                let real = std.path.resolve(path) catch { _ => path.clone() }
+                return if real == path { [path] } else { [path, real] }
+            }
+        }
+    }
+    []
+}
+
+fn env_value(env: Vec<(str, str)>, name: str) -> str {
+    for entry in env { if entry.0.lower() == name.lower() { return entry.1.clone() } }
+    ""
+}
+
+/// Run a short command and return what it printed, or `.None` if it could not run or failed.
+fn command_output(command: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+    try {
+        let output = std.sys.run_bytes(command, 65536)?
+        if output.status is .Code { code: 0 } { .Some(std.text.from_utf8_lossy(output.stdout)) } else { .None }
+    } catch { _ => .None }
+}
+
+/// Latest versions by package, with the time each was asked.
+struct LatestVersions { known: Vec<(str, str, u64)> = [] }
+
+fn LatestVersions.get(mut l: LatestVersions, package: str) -> str needs { PackageVersions, std.sys.Clock } {
+    let now = now_ms()
+    for entry in l.known { if entry.0 == package && now < entry.2 + LATEST_FRESH_MS { return entry.1.clone() } }
+    let version = PackageVersions.latest(package)
+    l.known.retain { entry => entry.0 != package }
+    l.known.push((package.clone(), version.clone(), now))
+    version
+}
+
+fn check_version(
+    registry: backend.AdapterRegistry, instance: backend.Instance, path_list: str, mut latest: LatestVersions,
+) -> backend.ProviderVersion needs { std.sys.Process, std.sys.Fs, std.sys.Clock, PackageVersions } {
+    let setup = registry.setup(instance.id, "")
+    let found = backend.ProviderVersion { instance: instance.id.clone(), kind: instance.kind, enabled: instance.config.enabled }
+    let command = std.sys.command(setup.binary)
+    command.args = ["--version"]
+    command.env = setup.env.clone()
+    command.timeout_ns = VERSION_TIMEOUT_NS
+    let .Some(text) = command_output(command) else { return found }
+    found.installed = true
+    found.version = backend.version_in(text)
+    found.update = backend.update_command(instance.kind, setup.binary, program_paths(setup.binary, path_list))
+    if instance.config.enabled && backend.npm_package(instance.kind) is .Some(package) { found.latest = latest.get(package) }
+    found
+}
+
+/// The command as the system can start it. npm and pnpm are scripts on Windows, which only the shell
+/// runs; their arguments are fixed text of ours, so nothing needs quoting.
+fn updater(update: backend.UpdateCommand, binary: str) -> std.sys.Command {
+    let script = update.program == "npm" || update.program == "pnpm" || update.program == "vp"
+    let command = if std.os.target() is .Windows && script {
+        let shell = std.sys.command("cmd.exe")
+        shell.args = ["/d", "/c", update.program.clone()]
+        shell
+    } else {
+        // The CLI's own updater must be the copy that is in use.
+        let own = update.program == "claude" || update.program == "opencode" || update.program == "agent"
+        std.sys.command(if own { binary } else { update.program })
+    }
+    for arg in update.args { command.args.push(arg.clone()) }
+    command.timeout_ns = UPDATE_TIMEOUT_NS
+    command
+}
+
+fn run_update(
+    registry: backend.AdapterRegistry, instance: backend.Instance, path_list: str, mut latest: LatestVersions,
+) -> (backend.UpdateStatus, str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, PackageVersions } {
+    let before = check_version(registry, instance, path_list, mut latest)
+    let .Some(update) = before.update else { return (.Failed, "This provider does not support one-click updates.") }
+    let setup = registry.setup(instance.id, "")
+    let command = updater(update, setup.binary)
+    command.env = setup.env.clone()
+    try {
+        let output = std.sys.run_bytes(command, 65536)?
+        if output.status is .Code { code } && code != 0 { return (.Failed, "Update command exited with code $code.") }
+        if !(output.status is .Code { .. }) { return (.Failed, "Update command failed.") }
+    } catch {
+        e => return (.Failed, if e.kind == .TimedOut { "Update timed out." } else { "Cannot run ${update.program}: ${e.kind.message()}" })
+    }
+    let after = check_version(registry, instance, path_list, mut latest)
+    if after.version.is_empty() { return (.Unchanged, "Update command completed, but b1code could not verify the provider version.") }
+    if after.behind() { return (.Unchanged, "Update command completed, but b1code still detects an outdated provider version.") }
+    (.Succeeded, "Provider updated.")
+}
+
+/// Check and update until `jobs` closes.
+fn run_provider_updates(
+    path_list: str, jobs: std.sync.Channel<UpdateJob>, reports: std.sync.Channel<UpdateReport>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, PackageVersions } {
+    let latest = LatestVersions {}
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let registry = match job {
+            .Check(registry) => registry.clone()
+            .Update { registry, instance } => {
+                let _ = reports.send(.Started { instance: instance.clone() })
+                let (status, message) = if registry.settings.find(instance) is .Some(known) {
+                    run_update(registry, known, path_list, mut latest)
+                } else { (backend.UpdateStatus.Failed, "This provider was removed.") }
+                let _ = reports.send(.Finished { instance: instance.clone(), status, message, at: now_ms() })
+                registry.clone()
+            }
+        }
+        let versions: Vec<backend.ProviderVersion> = []
+        for instance in registry.settings.instances() { versions.push(check_version(registry, instance, path_list, mut latest)) }
+        let _ = reports.send(.Checked { versions, at: now_ms() })
+    }
+}
+
+// --- The state ---
+
+fn AppState.version_of(app: AppState, instance: str) -> Option<backend.ProviderVersion> {
+    for v in app.views.providers.updates.versions { if v.instance == instance { return .Some(v.clone()) } }
+    .None
+}
+
+fn AppState.set_update(mut app: AppState, instance: str, status: backend.UpdateStatus, message: str, at: u64) {
+    for i in 0..app.views.providers.updates.versions.len() {
+        if app.views.providers.updates.versions[i].instance != instance { continue }
+        app.views.providers.updates.versions[i].status = status
+        app.views.providers.updates.versions[i].message = message.clone()
+        app.views.providers.updates.versions[i].finished_at = at
+    }
+}
+
+/// Ask for an update, if there is one.
+fn AppState.request_update(mut app: AppState, instance: str) {
+    let .Some(version) = app.version_of(instance) else { return }
+    if !version.can_update() || app.remote.is_on() { return }
+    app.set_update(instance, .Queued, "Waiting for another provider update to finish.", 0)
+    app.views.providers.updates.requests.push(instance.clone())
+}
+
+fn AppState.apply_update_report(mut app: AppState, report: UpdateReport) {
+    match report {
+        .Checked { versions, at } => {
+            let next = versions.clone()
+            for i in 0..next.len() {
+                // An update that is waiting, or that just ended, keeps its status.
+                if app.version_of(next[i].instance) is .Some(old) {
+                    next[i].status = old.status
+                    next[i].message = old.message
+                    next[i].finished_at = old.finished_at
+                }
+            }
+            app.views.providers.updates.versions = next
+            app.views.providers.updates.checked_at = at
+            app.views.providers.updates.checking = false
+        }
+        .Started { instance } => app.set_update(instance, .Running, "Updating provider.", 0)
+        .Finished { instance, status, message, at } => app.set_update(instance, status, message, at)
+    }
+}
+
+/// Take the worker's reports and send it what there is to do. Called for every frame. Without real CLIs
+/// (`B1CODE_MOCK`) or on a server, nothing is checked.
+fn AppState.sync_provider_updates(
+    mut app: AppState, jobs: std.sync.Channel<UpdateJob>, reports: std.sync.Channel<UpdateReport>,
+) needs { std.sys.Clock } {
+    while reports.try_recv() is .Ok(report) { app.apply_update_report(report) }
+    if !app.registry.runs_clis() || app.remote.is_on() { return }
+    for instance in std.mem.replace(mut app.views.providers.updates.requests, []) {
+        let _ = jobs.try_send(.Update { registry: app.registry.clone(), instance: instance.clone() })
+    }
+    let now = now_ms()
+    let u = app.views.providers.updates
+    let due = u.asked_at == 0 || now >= u.asked_at + VERSION_CHECK_MS
+    if u.checking || !(u.refresh || due) { return }
+    app.views.providers.updates.refresh = false
+    app.views.providers.updates.checking = true
+    app.views.providers.updates.asked_at = now
+    let _ = jobs.try_send(.Check(app.registry.clone()))
+}
+
+fn AppState.update_notice(app: AppState, now: u64) -> Option<backend.UpdateNotice> {
+    if app.remote.is_on() { return .None }
+    backend.update_notice(app.views.providers.updates.versions, app.prefs.dismissedProviderUpdateNotificationKeys, now)
+}
+
+/// The card above the projects in the sidebar, or no rows. Ported from t1code `ProviderUpdateNoticeCard`.
+fn AppState.update_notice_rows(app: AppState, width: u64, now: u64) -> Vec<Line> {
+    let .Some(notice) = app.update_notice(now) else { return [] }
+    let p = app.palette
+    let (accent, bg) = match notice.tone {
+        .Loading => (p.info, p.surface_info)
+        .Error => (p.composer_stop, p.control_inset)
+        .Success => (p.success, p.control_inset)
+        .Warning => (p.warning, p.surface_warn)
+    }
+    let open: Hit = .View(.Providers(.OpenFromNotice))
+    let inner = sub_sat(width, 2)
+    let buttons = Line { spans: [settings_button("Settings", .Inset, p, open.clone())] }
+    if notice.dismissible {
+        buttons.spans.push(span(" ", p.muted))
+        buttons.spans.push(settings_button("Dismiss", .Inset, p, .View(.Providers(.DismissNotice))))
+    }
+    let content: Vec<Line> = [
+        blank_line(),
+        Line { spans: [Span { text: "↻ ", fg: accent, hit: open.clone() }, Span { text: notice.title.clone(), fg: p.text, hit: open.clone() }] },
+        blank_line(),
+        line_of(Span { text: notice.description.clone(), fg: p.muted, hit: open.clone() }),
+        blank_line(),
+        buttons,
+        blank_line(),
+    ]
+    let rows: Vec<Line> = []
+    for line in content {
+        let row: Vec<Span> = [span(" ", p.muted), Span { text: "│ ", fg: accent, bg, hit: open.clone() }]
+        for s in fit_line(line, sub_sat(inner, 2), bg).spans { row.push(s.clone()) }
+        row.push(span(" ", p.muted))
+        rows.push(Line { spans: row })
+    }
+    rows.push(blank_line())
+    rows
+}

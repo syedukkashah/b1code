@@ -23,8 +23,8 @@ struct ParkedLocal {
     draft_interaction: provider.InteractionMode,
 }
 
-/// Commands on their way to the server, and the prompt among them.
-struct SentBatch { id: u64, prompt: str }
+/// Commands on their way to the server, and the prompt among them with its images.
+struct SentBatch { id: u64, prompt: str, images: Vec<Attachment> = [] }
 
 /// The connection. Without `local` the app is in local mode and the rest means nothing.
 struct RemoteLink {
@@ -35,6 +35,11 @@ struct RemoteLink {
     /// Whether the server's state has arrived.
     loaded: bool = false,
     approvals: Vec<RemoteApproval> = [],
+    questions: Vec<RemoteQuestions> = [],
+    environment: Option<RemoteEnvironment> = .None,
+    endpoints: Vec<RemoteEndpoint> = [],
+    endpoints_loading: bool = false,
+    endpoints_error: Option<str> = .None,
     /// Empty until the server has told them (remote_instances.blood).
     instances: Vec<RemoteInstance> = [],
     /// Requests answered here that the server still lists.
@@ -43,6 +48,9 @@ struct RemoteLink {
     /// Commands of the current key press.
     queued: Vec<str> = [],
     prompt: str = "",
+    prompt_images: Vec<Attachment> = [],
+    /// The images of the turn being sent, for `wire_command`.
+    outgoing: Vec<Attachment> = [],
 }
 
 /// Saved servers, the open connection and what the event loop must pass on.
@@ -53,7 +61,6 @@ pub struct RemoteState {
     session: u64 = 0,
     link: RemoteLink = RemoteLink {},
     jobs: Vec<RemoteJob> = [],
-    panel: ConnectionsPanel = ConnectionsPanel {},
     servers: Vec<SavedServer> = [],
     changes: Vec<ServerChange> = [],
     /// Where servers are saved; `.None` in tests.
@@ -82,7 +89,7 @@ fn RemoteState.describe(r: RemoteState) -> Option<str> {
 
 /// Show `server` and connect to it. The panel has already warned about a token in cleartext.
 fn AppState.connect_server(mut app: AppState, server: SavedServer) {
-    if app.active_turn.is_some() || app.pending_turn.is_some() {
+    if !app.active_turns.is_empty() || app.pending_turn.is_some() {
         app.status = .Some("Wait for the running turn before connecting to a server")
         return
     }
@@ -113,8 +120,10 @@ fn AppState.disconnect_server(mut app: AppState) {
     let link = std.mem.replace(mut app.remote.link, RemoteLink {})
     let .Some(local) = link.local else { return }
     app.remote.jobs.push(.Disconnect)
+    app.drop_server_terminals()
     app.approval = .None
     app.approval_answer = .None
+    app.sync_remote_questions()
     let ParkedLocal {
         engine, store, selected_project, selected_thread, expanded_projects,
         draft_instance, draft_provider, draft_model, draft_runtime, draft_interaction,
@@ -147,7 +156,7 @@ fn AppState.dispatch_remote(mut app: AppState, command: orchestration.Command) -
     }
     let now = now_ms()
     let command_id = "b1-${app.remote.client_id}-${app.remote.next_id()}"
-    let .Some(wire) = wire_command(command, command_id, now) else {
+    let .Some(wire) = wire_command(command, command_id, now, app.remote.link.outgoing) else {
         app.status = .Some("⚠ The server cannot do that")
         return []
     }
@@ -163,8 +172,12 @@ fn AppState.dispatch_remote(mut app: AppState, command: orchestration.Command) -
 
 /// Send the composer's text as a turn on the server.
 fn AppState.submit_remote(mut app: AppState, text: str) needs { std.sys.Clock } {
-    if !app.images.list.is_empty() || app.images.loading > 0 {
-        app.status = .Some("Images cannot be sent to a server yet")
+    if app.images.loading > 0 {
+        app.status = .Some("Wait for the image to load")
+        return
+    }
+    if app.unsendable_images() is .Some(reason) {
+        app.status = .Some(reason)
         return
     }
     if app.is_streaming() {
@@ -213,18 +226,23 @@ fn AppState.submit_remote(mut app: AppState, text: str) needs { std.sys.Clock } 
         model,
         runtime_mode: runtime,
         interaction_mode: app.draft_interaction,
+        images: app.images.list.map { i => i.path.clone() },
     })
+    app.remote.link.outgoing = app.images.list.clone()
     for step in steps {
         if app.dispatch(step).is_empty() {
+            app.remote.link.outgoing = []
             // The status says why. Without all of the steps the turn must not start.
             app.remote.link.queued = []
             return
         }
     }
+    app.remote.link.outgoing = []
+    app.remote.link.prompt_images = std.mem.replace(mut app.images.list, [])
     app.remote.link.prompt = text.clone()
     app.composer = ""
     app.timeline_scroll = SCROLL_BOTTOM
-    app.status = .Some("${app.instance_name(instance)} is working on the server… Esc interrupts")
+    app.set_quiet_status("${app.instance_name(instance)} is working on the server… Esc interrupts")
 }
 
 /// Stop the selected thread's turn. Returns false when no turn runs on a server.
@@ -241,12 +259,12 @@ fn is_remote_command(text: str) -> bool { text == "/connect" || text == "/discon
 /// Run one of them. Returns false for anything else.
 fn AppState.apply_remote_command(mut app: AppState, text: str) -> bool needs { std.sys.Clock } {
     match text.trim() {
-        "/connect" => app.open_connections()
+        "/connect" => app.open_main_view(.Connections)
         "/disconnect" => {
             if app.remote.is_on() { app.disconnect_server() } else { app.status = .Some("Already in local mode") }
         }
         "/stop" => {
-            if !app.interrupt_remote() { app.status = .Some("No turn is running on a server") }
+            if !app.stop_turn() && !app.interrupt_remote() { app.status = .Some("No turn is running") }
         }
         _ => return false
     }
@@ -263,7 +281,7 @@ fn AppState.answer_remote_approval(mut app: AppState) needs { std.sys.Clock } {
         return
     }
     let command_id = "b1-${app.remote.client_id}-${app.remote.next_id()}"
-    let wire = wire_approval(app.remote.link.approvals[i], answer.allow, command_id, now_ms())
+    let wire = wire_approval(app.remote.link.approvals[i], answer.decision.allows(), command_id, now_ms())
     app.remote.link.queued.push(wire)
     app.remote.link.answered.push(answer.id.clone())
 }
@@ -272,7 +290,8 @@ fn AppState.answer_remote_approval(mut app: AppState) needs { std.sys.Clock } {
 fn AppState.sync_remote_approval(mut app: AppState) needs { std.sys.Clock } {
     if !app.remote.is_on() { return }
     let approvals = app.remote.link.approvals.clone()
-    app.remote.link.answered.retain { id => approvals.find_index({ a => a.request_id == id }).is_some() }
+    let questions = app.remote.link.questions.clone()
+    app.remote.link.answered.retain { id => approvals.any({ a => a.request_id == id }) || questions.any({ q => q.request_id == id }) }
     let shown: Option<str> = if app.approval is .Some(approval) { .Some(approval.id.clone()) } else { .None }
     let next: Option<RemoteApproval> = .None
     let still_open = false
@@ -323,6 +342,7 @@ fn AppState.apply_remote_report(mut app: AppState, move report: RemoteReport) ne
         }
         .Waiting { reason } => {
             app.remote.link.phase = .Waiting
+            app.pause_server_terminals()
             app.status = .Some("⚠ ${app.remote.link.label}: $reason. Trying again; /disconnect returns to local mode")
         }
         .Refused { reason } => {
@@ -331,10 +351,12 @@ fn AppState.apply_remote_report(mut app: AppState, move report: RemoteReport) ne
         }
         .Snapshot { snapshot, done } => {
             let first = !app.remote.link.loaded
-            let RemoteSnapshot { model, approvals, checkpoints } = snapshot
+            let RemoteSnapshot { model, approvals, questions, checkpoints } = snapshot
             app.diff.checkpoints = checkpoints
             app.remote.link.loaded = true
             app.remote.link.approvals = approvals
+            app.remote.link.questions = questions
+            app.sync_remote_questions()
             app.remote.link.sent.retain { batch => !done.contains(batch.id) }
             app.engine.replace_model(move model)
             // A thread just created here is not in the server's state until its batch is done.
@@ -342,6 +364,9 @@ fn AppState.apply_remote_report(mut app: AppState, move report: RemoteReport) ne
             if first || app.status_is_waiting() { app.status = .Some("Connected to ${app.remote.link.label}") }
         }
         .Instances(instances) => app.use_remote_instances(instances)
+        .Environment(environment) => { app.remote.link.environment = .Some(environment) }
+        .Shell(event) => app.take_shell_event(event)
+        .Answer { tag, answer } => app.take_call_answer(tag, answer)
         .Message { thread_id, message } => app.engine.mirror_message(thread_id, message)
         .Diff { id, outcome } => app.show_diff_answer(id, outcome)
         .BatchFailed { batch, reason } => {
@@ -349,7 +374,10 @@ fn AppState.apply_remote_report(mut app: AppState, move report: RemoteReport) ne
             // Ask again if the failed command was an answer.
             app.remote.link.answered = []
             if app.remote.link.sent.find_index({ b => b.id == batch }) is .Some(i) {
-                if app.composer.is_empty() { app.composer = app.remote.link.sent[i].prompt.clone() }
+                if app.composer.is_empty() && app.images.list.is_empty() {
+                    app.composer = app.remote.link.sent[i].prompt.clone()
+                    app.images.list = app.remote.link.sent[i].images.clone()
+                }
                 app.remote.link.sent.retain { b => b.id != batch }
             }
         }
@@ -375,6 +403,8 @@ fn AppState.send_remote_requests(mut app: AppState, jobs: std.sync.Channel<Remot
     for job in move std.mem.take(mut app.remote.jobs) { let _ = jobs.try_send(job) }
     if app.remote.link.queued.is_empty() { return }
     let batch = app.remote.next_id()
-    app.remote.link.sent.push(SentBatch { id: batch, prompt: std.mem.take(mut app.remote.link.prompt) })
+    app.remote.link.sent.push(SentBatch {
+        id: batch, prompt: std.mem.take(mut app.remote.link.prompt), images: std.mem.take(mut app.remote.link.prompt_images),
+    })
     let _ = jobs.try_send(.Send { batch, commands: std.mem.take(mut app.remote.link.queued) })
 }

@@ -1,0 +1,12 @@
+namespace provider
+
+test "approve words name the four decisions" {
+    assert Decision.from_word(" Accept ") == .Some(.Accept)
+    assert Decision.from_word("always") == .Some(.AcceptForSession)
+    assert Decision.from_word("deny") == .Some(.Decline)
+    assert Decision.from_word("abort") == .Some(.Cancel)
+    assert Decision.from_word("yes please").is_none()
+    assert Decision.from_word("").is_none()
+    assert Decision.Accept.allows() && Decision.AcceptForSession.allows()
+    assert !Decision.Decline.allows() && !Decision.Cancel.allows()
+}

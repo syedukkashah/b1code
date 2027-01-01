@@ -1,0 +1,129 @@
+// The user's `keybindings.json`: reading, writing, and combining it with the defaults.
+// Ported from t1code `apps/server/src/keybindings.ts` and `packages/contracts/src/keybindings.ts`.
+namespace input
+
+pub const KEYBINDINGS_FILE: str = "keybindings.json"
+pub const MAX_KEYBINDINGS_COUNT: u64 = 256
+const MAX_KEYBINDING_VALUE_LENGTH: u64 = 64
+const MAX_KEYBINDING_WHEN_LENGTH: u64 = 256
+const MAX_SCRIPT_ID_LENGTH: u64 = 24
+
+const STATIC_KEYBINDING_COMMANDS: [str; 12] = [
+    "terminal.toggle", "terminal.split", "terminal.new", "terminal.close", "diff.toggle",
+    "commandPalette.toggle", "chat.new", "chat.newLocal", "editor.openFavorite", "modelPicker.toggle",
+    "thread.previous", "thread.next",
+]
+
+/// What the file says. A `malformed` file is not a JSON array.
+@derive(Eq, Show)
+pub struct KeybindingsFile {
+    pub rules: Vec<KeybindingRule>,
+    pub issues: Vec<str>,
+    pub malformed: bool,
+}
+
+/// The id in `script.<id>.run`.
+pub fn script_id_from_command(command: str) -> Option<str> {
+    if !command.starts_with("script.") || !command.ends_with(".run") || command.len() < 12 { return .None }
+    let id = command[7..command.len() - 4].clone()
+    if id.len() > MAX_SCRIPT_ID_LENGTH || id.starts_with("-") { return .None }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        if !ok { return .None }
+    }
+    .Some(id)
+}
+
+pub fn is_keybinding_command(command: str) -> bool {
+    for known in STATIC_KEYBINDING_COMMANDS { if known == command { return true } }
+    thread_jump_index_from_command(command).is_some() || model_picker_jump_index_from_command(command).is_some()
+        || script_id_from_command(command).is_some()
+}
+
+fn member(entry: std.json.Value, name: str) -> Option<str> {
+    if entry.get_view(name) is .Some(v) { v.as_str() } else { .None }
+}
+
+/// One entry of the file, or what is wrong with it.
+fn decode_rule(entry: std.json.Value) -> Result<KeybindingRule, str> {
+    if !entry.is_object() { return .Err("expected an object") }
+    let .Some(key) = member(entry, "key") else { return .Err("\"key\" must be text") }
+    let .Some(command) = member(entry, "command") else { return .Err("\"command\" must be text") }
+    let rule = KeybindingRule { key: trim_unicode(key), command: trim_unicode(command), when: .None }
+    if entry.get_view("when") is .Some(_) {
+        let .Some(when) = member(entry, "when") else { return .Err("\"when\" must be text") }
+        rule.when = .Some(trim_unicode(when))
+        if trim_unicode(when).is_empty() || when.len() > MAX_KEYBINDING_WHEN_LENGTH { return .Err("invalid \"when\"") }
+    }
+    if rule.key.is_empty() || rule.key.len() > MAX_KEYBINDING_VALUE_LENGTH { return .Err("invalid \"key\"") }
+    if !is_keybinding_command(rule.command) { return .Err("unknown command \"${rule.command}\"") }
+    if compile_resolved_keybinding_rule(rule).is_none() { return .Err("cannot parse \"${rule.key}\" or its \"when\"") }
+    .Ok(rule)
+}
+
+/// Read the file's text. Entries that cannot be used are left out and reported.
+pub fn decode_keybindings(text: str) -> KeybindingsFile {
+    let file = KeybindingsFile { rules: [], issues: [], malformed: false }
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(root) = parsed else {
+        return KeybindingsFile { rules: [], issues: ["expected JSON array"], malformed: true }
+    }
+    if !root.is_array() { return KeybindingsFile { rules: [], issues: ["expected JSON array"], malformed: true } }
+    let i: u64 = 0
+    while root.at_view(i) is .Some(entry) {
+        match decode_rule(entry) {
+            .Ok(rule) => file.rules.push(rule.clone())
+            .Err(problem) => file.issues.push("entry ${i + 1}: $problem")
+        }
+        i += 1
+    }
+    file
+}
+
+pub fn encode_keybindings(rules: Vec<KeybindingRule>) -> str {
+    let entries: Vec<str> = []
+    for rule in rules {
+        let when = if rule.when is .Some(w) { ",\"when\":${std.json.encode(w)}" } else { "" }
+        entries.push("{\"key\":${std.json.encode(rule.key)},\"command\":${std.json.encode(rule.command)}$when}")
+    }
+    let text = "[${std.text.join(entries, ",")}]"
+    "${std.json.format_pretty(text) catch { _ => text }}\n"
+}
+
+/// The latest rules win, so those are kept when there are too many.
+fn capped<T: std.Clone>(rules: Vec<T>) -> Vec<T> {
+    let from = if rules.len() > MAX_KEYBINDINGS_COUNT { rules.len() - MAX_KEYBINDINGS_COUNT } else { 0 }
+    let kept: Vec<T> = []
+    for i in from..rules.len() { kept.push(rules[i].clone()) }
+    kept
+}
+
+/// The bindings to use: a command the user binds loses its default bindings.
+pub fn merge_with_default_keybindings(custom: Vec<KeybindingRule>) -> Vec<ResolvedKeybindingRule> {
+    let rules: Vec<KeybindingRule> = []
+    for rule in default_keybindings() {
+        if !custom.any({ c => c.command == rule.command }) { rules.push(rule.clone()) }
+    }
+    for rule in custom { rules.push(rule.clone()) }
+    capped(compile_resolved_keybindings_config(rules))
+}
+
+fn same_shortcut_context(a: KeybindingRule, b: KeybindingRule) -> bool {
+    let left = compile_resolved_keybinding_rule(a)
+    let right = compile_resolved_keybinding_rule(b)
+    if left is .Some(x) && right is .Some(y) { return x.shortcut == y.shortcut && x.when_ast == y.when_ast }
+    false
+}
+
+/// The rules with the defaults the file has no command for yet, or `.None` when nothing is missing.
+/// A default whose shortcut the user already uses in the same context is left out.
+pub fn backfilled_keybindings(custom: Vec<KeybindingRule>) -> Option<Vec<KeybindingRule>> {
+    let next = custom.clone()
+    for rule in default_keybindings() {
+        if custom.any({ c => c.command == rule.command || same_shortcut_context(c, rule) }) { continue }
+        next.push(rule.clone())
+    }
+    if next.len() == custom.len() { return .None }
+    .Some(capped(next))
+}

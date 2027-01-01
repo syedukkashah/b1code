@@ -1,0 +1,224 @@
+// What the agent shows and asks: questions, plans, approvals and the work log.
+namespace app
+
+/// An app with a running turn that sees `events`.
+fn busy_app(events: Vec<backend.ProviderEvent>) -> AppState needs { std.sys.Clock } {
+    let app = AppState.with_demo_data(backend.AdapterRegistry.all_fallback(), "/work/demo")
+    app.composer = "go"
+    app.submit_composer()
+    for event in events { app.apply_provider_event(event) }
+    app
+}
+
+fn question(id: str, labels: Vec<str>) -> provider.Question {
+    provider.Question {
+        id: id.clone(), header: "Head", text: "Which $id?",
+        options: labels.map { l => provider.QuestionOption { label: l.clone(), description: "about $l" } },
+    }
+}
+
+fn asking_app() -> AppState needs { std.sys.Clock } {
+    busy_app([.QuestionsAsked { id: "q1", questions: [question("db", ["SQLite", "Postgres"]), question("lang", ["Go"])] }])
+}
+
+fn type_keys(mut app: AppState, c: str) needs { std.sys.Clock } {
+    for letter in c.chars() { handle_key(mut app, Key { code: .Char(letter) }) }
+}
+
+fn hit_enter(mut app: AppState) needs { std.sys.Clock } { handle_key(mut app, Key { code: .Enter }) }
+
+test "questions are answered by number and by typing, and only sent complete" {
+    provide { std.sys.Clock.Test } {
+        let app = asking_app()
+        let shown = render_text(mut app, 120, 40)
+        assert shown.contains("1/2 Which db?") && shown.contains("1. SQLite") && shown.contains("about Postgres")
+        // Nothing is chosen for the user.
+        hit_enter(mut app)
+        assert app.work.question_answers.is_empty() && app.work.questions[0].index == 0
+        type_keys(mut app, "2")
+        hit_enter(mut app)
+        assert app.work.questions[0].index == 1
+        hit_enter(mut app)
+        assert app.work.question_answers.is_empty()
+        type_keys(mut app, "Rust 2")
+        hit_enter(mut app)
+        let turn_id = app.active_turns[0].turn_id.clone()
+        assert app.work.question_answers == [QuestionAnswer { turn_id, id: "q1", answers: [
+            provider.Answer { id: "db", text: "Postgres" }, provider.Answer { id: "lang", text: "Rust 2" },
+        ] }]
+        assert app.work.questions.is_empty() && app.composer == ""
+    }
+}
+
+test "a question keeps the draft and gives it back" {
+    provide { std.sys.Clock.Test } {
+        let app = busy_app([])
+        app.composer = "my draft"
+        app.apply_provider_event(.QuestionsAsked { id: "q1", questions: [question("db", ["A"])] })
+        assert app.composer == ""
+        app.composer = "half an ans"
+        app.apply_provider_event(.Failed("gone"))
+        assert app.composer == "my draft" && app.work.questions.is_empty()
+        // Nobody is asked about a turn that ended.
+        app.apply_turn_event("gone", .QuestionsAsked { id: "q2", questions: [question("db", ["A"])] })
+        assert app.work.question_answers[0].answers.is_empty()
+    }
+}
+
+test "going back keeps both answers" {
+    provide { std.sys.Clock.Test } {
+        let app = asking_app()
+        type_keys(mut app, "own")
+        hit_enter(mut app)
+        type_keys(mut app, "1")
+        app.click_question(.Previous)
+        assert app.composer == "own" && app.work.questions[0].index == 0
+        app.click_question(.Next)
+        app.click_question(.Next)
+        assert app.work.question_answers[0].answers[0].text == "own" && app.work.question_answers[0].answers[1].text == "Go"
+    }
+}
+
+test "the answer command needs every answer" {
+    provide { std.sys.Clock.Test } {
+        let app = asking_app()
+        app.composer = "/answer db=x"
+        app.submit_composer()
+        assert app.status == .Some("More answers needed") && app.work.question_answers.is_empty()
+        app.composer = "/answer nonsense"
+        app.submit_composer()
+        assert app.status == .Some("Use /answer key=value")
+        app.composer = "/answer lang=c"
+        app.submit_composer()
+        assert app.work.question_answers[0].answers[0].text == "x"
+        app.composer = "/answer a=b"
+        app.submit_composer()
+        assert app.status == .Some("No pending questions")
+    }
+}
+
+fn plan_app() -> AppState needs { std.sys.Clock } {
+    let app = busy_app([.PlanProposed("# Ship it\n\n- step **one**"), .Completed])
+    app.draft_interaction = .Plan
+    app
+}
+
+test "an empty answer implements the plan and a text refines it" {
+    provide { std.sys.Clock.Test } {
+        let app = plan_app()
+        let shown = render_text(mut app, 120, 40)
+        assert shown.contains(" plan ·")
+        assert shown.contains("plan ready")
+        assert shown.contains("leave this blank to implement it")
+        let refined = plan_app()
+        refined.composer = "smaller"
+        refined.submit_composer()
+        assert refined.active_turns.len() == 1 && refined.draft_interaction == .Plan
+        assert refined.take_pending() is .Some(turn) && turn.request.prompt == "smaller" && turn.request.interaction_mode == .Plan
+
+        app.submit_composer()
+        assert app.take_pending() is .Some(turn) && turn.request.interaction_mode == .Default
+            && turn.request.prompt == "PLEASE IMPLEMENT THIS PLAN:\n# Ship it\n\n- step **one**"
+        assert app.open_plan().is_none()
+        app.apply_provider_event(.Completed)
+        app.draft_interaction = .Plan
+        assert !app.asks_about_plan()
+    }
+}
+
+test "the implement command leaves the prompt in the composer" {
+    provide { std.sys.Clock.Test } {
+        let app = plan_app()
+        app.composer = "/implement-plan"
+        app.submit_composer()
+        assert app.composer.starts_with("PLEASE IMPLEMENT THIS PLAN:\n# Ship it") && app.active_turns.is_empty()
+        let none = busy_app([.Completed])
+        none.composer = "/implement-plan"
+        none.submit_composer()
+        assert none.status == .Some("No plan ready") && none.composer == ""
+    }
+}
+
+test "the plan panel shows the steps and the plan" {
+    provide { std.sys.Clock.Test } {
+        let app = busy_app([.PlanProposed("# Ship it\n\n## Summary\n\nbody text"), .PlanUpdated { explanation: "because", steps: [
+            provider.PlanStep { text: "first", status: .Completed }, provider.PlanStep { text: "second", status: .InProgress },
+        ] }])
+        app.run_command("plan.toggle")
+        let shown = render_text(mut app, 140, 40)
+        for text in ["PLAN", "because", "STEPS", "✓ first", "↻ second", "SHIP IT", "body text"] { assert shown.contains(text) }
+        // Every size draws, with the panel beside or instead of the conversation.
+        let widths: Vec<u16> = [1, 20, 50, 80, 200]
+        for cols in widths { assert !render_text(mut app, cols, 12).is_empty() }
+        let empty = busy_app([])
+        empty.run_command("plan.toggle")
+        assert render_text(mut empty, 140, 40).contains("No active plan yet.")
+    }
+}
+
+test "tool calls are single rows of the latest turn" {
+    provide { std.sys.Clock.Test } {
+        let long = std.text.repeat("x", 300)
+        let app = busy_app([
+            .Tool(provider.WorkItem { title: "Ran command", item_type: "command_execution", command: "ls\n$long" }),
+            .Tool(provider.WorkItem { title: "File change completed", item_type: "file_change", files: ["a.ts", "b.ts"] }),
+        ])
+        let shown = render_text(mut app, 120, 40)
+        assert shown.contains("Ran command - ls xxx") && shown.contains("x…") && shown.contains("File change - a.ts +1 more")
+        app.apply_provider_event(.Completed)
+        app.composer = "next"
+        app.submit_composer()
+        assert !render_text(mut app, 120, 40).contains("Ran command")
+    }
+}
+
+test "approve commands decide, and allow only a request that was read" {
+    provide { std.sys.Clock.Test } {
+        let ask = backend.ProviderEvent.ApprovalRequested { id: "r1", summary: "Run command:\nrm x", kind: "command" }
+        // Typed before it opened, so it cannot be meant for it.
+        let early = busy_app([])
+        early.composer = "/approve accept"
+        early.apply_provider_event(ask.clone())
+        let _ = render_text(mut early, 120, 40)
+        hit_enter(mut early)
+        assert early.take_approval_answer().is_none() && early.approval.is_some()
+
+        let app = busy_app([ask.clone()])
+        // Not drawn yet.
+        type_keys(mut app, "/approve accept")
+        hit_enter(mut app)
+        assert app.take_approval_answer().is_none() && app.approval.is_some()
+        assert render_text(mut app, 120, 40).contains("command · Allow this action?")
+        type_keys(mut app, "/approve always")
+        hit_enter(mut app)
+        assert app.take_approval_answer() is .Some(answer) && answer.decision == .AcceptForSession && answer.id == "r1"
+
+        let denied = busy_app([ask])
+        type_keys(mut denied, "/approve no")
+        hit_enter(mut denied)
+        assert denied.approval.is_some()
+        type_keys(mut denied, "/approve cancel")
+        hit_enter(mut denied)
+        assert denied.take_approval_answer() is .Some(answer) && answer.decision == .Cancel
+    }
+}
+
+fn line_text(line: Line) -> str {
+    let out = ""
+    for s in line.spans { out.push(s.text) }
+    out
+}
+
+test "markdown loses its markers and no text" {
+    let palette = present.Palette.default_dark()
+    let lines: Vec<Line> = []
+    markdown_lines("## Title\na **bold** `co*de` b\n*.ts and 2 ** 3\n- x", palette.text, 80, palette, mut lines)
+    let rows: Vec<str> = lines.map { l => line_text(l) }
+    assert rows == ["Title", "a bold co*de b", "*.ts and 2 ** 3", "- x"]
+    assert lines[0].spans[0].bold && lines[1].spans[1].bold && !lines[1].spans[2].bold
+    // Wrapping keeps every word and its style.
+    let wrapped = wrap_spans(inline_spans("one **two three four** five", palette.text, palette), 9)
+    let wrapped_rows: Vec<str> = wrapped.map { l => line_text(l) }
+    assert wrapped_rows == ["one two", "three", "four five"]
+    assert wrapped[1].spans[0].bold
+}

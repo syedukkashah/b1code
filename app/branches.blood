@@ -1,0 +1,276 @@
+// Branches and worktrees: listing, checkout, and making and removing worktrees.
+// Ported from t1code `apps/server/src/git/Layers/GitCore.ts`. Runs on a worker task; `workspace.blood`
+// queues the jobs and applies the reports.
+//
+// Nothing here forces git. A checkout that would overwrite a file fails, also for ignored files, and
+// a worktree with uncommitted changes is not removed.
+namespace app
+
+const WORKTREES_DIR: str = "worktrees"
+/// t1code's prefix for the branches it makes itself.
+const WORKTREE_BRANCH_PREFIX: str = "t3code"
+const BRANCH_LIST_NS: u64 = 10_000_000_000
+/// A checkout can write a whole large repository.
+const CHECKOUT_NS: u64 = 300_000_000_000
+const BRANCH_LIST_BYTES: u64 = 4_194_304
+const NOT_A_REPOSITORY: str = "not a git repository"
+const NO_BASE_BRANCH: str = "Select a base branch before sending in New worktree mode"
+
+@derive(Eq, Show)
+pub struct Branch {
+    pub name: str,
+    /// Checked out in the folder that was listed.
+    pub current: bool = false,
+    pub remote: bool = false,
+    pub is_default: bool = false,
+    /// Where it is checked out, if that folder still exists.
+    pub worktree: Option<str> = .None,
+    committed: i64 = 0,
+}
+
+@derive(Eq, Show)
+struct BranchList { is_repo: bool = false, head: Option<str> = .None, branches: Vec<Branch> = [] }
+
+/// A worktree and a folder of the same repository to run git in.
+@derive(Eq, Show)
+pub struct Removal { root: str, path: str }
+
+enum BranchJob {
+    List { id: u64, root: str },
+    /// Check `branch` out in `folder`. `worktree` is where the thread works afterwards.
+    Checkout { thread_id: str, folder: str, branch: str, worktree: Option<str> },
+    /// Make a worktree for a thread. An empty `base` means the branch checked out in `root`.
+    Create { thread_id: str, root: str, base: str, branch: str },
+    Remove(Vec<Removal>),
+}
+
+enum BranchReport {
+    Listed { id: u64, list: BranchList },
+    CheckedOut { thread_id: str, branch: Option<str>, worktree: Option<str> },
+    CheckoutFailed(str),
+    Created { thread_id: str, branch: str, path: str },
+    /// The project is not in a git repository.
+    NoRepository { thread_id: str },
+    CreateFailed { thread_id: str, message: str },
+    Renamed { thread_id: str, path: str, from: str, to: str },
+    Removed { count: u64, problems: Vec<str> },
+}
+
+/// Run git and return what it printed.
+fn git_said(setup: SnapshotSetup, folder: str, args: Vec<str>, timeout_ns: u64) -> str needs { std.sys.Process } fails { SnapshotError } {
+    let output = run_git(setup, folder, [], args, timeout_ns, BRANCH_LIST_BYTES)?
+    if !git_succeeded(output) { fail git_failure(output) }
+    std.text.from_utf8_lossy(output.stdout)
+}
+
+/// The branch checked out in `folder`; `.None` for a detached HEAD.
+fn head_branch(setup: SnapshotSetup, folder: str) -> Option<str> needs { std.sys.Process } {
+    let name = git_said(setup, folder, ["symbolic-ref", "--short", "-q", "HEAD"], BRANCH_LIST_NS) catch { _ => return .None }
+    if name.trim().is_empty() { .None } else { .Some(name.trim().clone()) }
+}
+
+/// Read the lines of `for-each-ref` with `BRANCH_FORMAT`.
+const BRANCH_FORMAT: str = "--format=%(refname)%00%(HEAD)%00%(committerdate:unix)%00%(worktreepath)%00%(symref)"
+
+fn read_branches(text: str) -> Vec<Branch> {
+    let found: Vec<Branch> = []
+    let default_ref = ""
+    for line in text.lines() {
+        let parts = line.split("\u{0}")
+        if parts.len() < 5 { continue }
+        if parts[0] == "refs/remotes/origin/HEAD" { default_ref = parts[4].clone() }
+        // `origin/HEAD` and other names for a branch are not branches.
+        if !parts[4].trim().is_empty() { continue }
+        let committed = std.num.parse_i64(parts[2]) catch { _ => 0 }
+        if parts[0].starts_with("refs/heads/") {
+            found.push(Branch {
+                name: parts[0]["refs/heads/".len()..parts[0].len()].clone(),
+                current: parts[1] == "*",
+                worktree: if parts[3].is_empty() { .None } else { .Some(parts[3].clone()) },
+                committed,
+            })
+        } else if parts[0].starts_with("refs/remotes/") {
+            found.push(Branch { name: parts[0]["refs/remotes/".len()..parts[0].len()].clone(), remote: true, committed })
+        }
+    }
+    let prefix = "refs/remotes/origin/"
+    if default_ref.starts_with(prefix) {
+        let name = default_ref[prefix.len()..default_ref.len()].clone()
+        for branch in mut found { if !branch.remote && branch.name == name { branch.is_default = true } }
+    }
+    found
+}
+
+fn branch_rank(branch: Branch) -> u64 {
+    if branch.remote { 3 } else if branch.current { 0 } else if branch.is_default { 1 } else { 2 }
+}
+
+fn compare_branches(a: Branch, b: Branch) -> std.Ordering {
+    if branch_rank(a) != branch_rank(b) { return if branch_rank(a) < branch_rank(b) { .Less } else { .Greater } }
+    if a.committed != b.committed { return if a.committed > b.committed { .Less } else { .Greater } }
+    if a.name < b.name { .Less } else if a.name == b.name { .Equal } else { .Greater }
+}
+
+/// t1code's order: the current branch, the default one, the newest; remote ones last. A branch of
+/// `origin` that also exists locally is left out.
+fn arrange_branches(move found: Vec<Branch>) -> Vec<Branch> {
+    let local: Set<str> = Set.new()
+    for branch in found { if !branch.remote { local.insert(branch.name.clone()) } }
+    found.retain { b => !b.remote || !b.name.starts_with("origin/") || !local.contains(b.name["origin/".len()..b.name.len()].clone()) }
+    found.sort_by { a, b => compare_branches(a, b) }
+    found
+}
+
+fn list_branches(setup: SnapshotSetup, root: str) -> BranchList needs { std.sys.Process, std.sys.Fs } {
+    let folder = absolute_path(root, setup.base, setup.home)
+    let text = git_said(setup, folder, ["for-each-ref", BRANCH_FORMAT, "refs/heads", "refs/remotes"], BRANCH_LIST_NS) catch { _ => return BranchList {} }
+    let found = read_branches(text)
+    for branch in mut found {
+        if branch.worktree.clone() is .Some(path) { if !is_directory(path) { branch.worktree = .None } }
+    }
+    BranchList { is_repo: true, head: head_branch(setup, folder), branches: arrange_branches(move found) }
+}
+
+fn ref_exists(setup: SnapshotSetup, folder: str, name: str) -> bool needs { std.sys.Process } {
+    let _ = git_said(setup, folder, ["show-ref", "--verify", "--quiet", name.clone()], BRANCH_LIST_NS) catch { _ => return false }
+    true
+}
+
+/// The local branch that follows the remote branch `name`.
+fn tracking_branch(setup: SnapshotSetup, folder: str, name: str) -> Option<str> needs { std.sys.Process } {
+    let text = git_said(setup, folder, ["for-each-ref", "--format=%(refname:lstrip=2)%00%(upstream:lstrip=2)", "refs/heads"], BRANCH_LIST_NS) catch { _ => return .None }
+    for line in text.lines() {
+        let parts = line.split("\u{0}")
+        if parts.len() == 2 && parts[1] == name { return .Some(parts[0].clone()) }
+    }
+    .None
+}
+
+/// Switch `folder` to `name`, local or remote. Returns the branch it is on afterwards. Git carries
+/// uncommitted changes over, or fails when the switch would overwrite them.
+fn checkout_branch(setup: SnapshotSetup, root: str, name: str) -> Option<str> needs { std.sys.Process } fails { SnapshotError } {
+    let folder = absolute_path(root, setup.base, setup.home)
+    let args: Vec<str> = ["checkout", "--no-overwrite-ignore"]
+    let target = name.clone()
+    if !ref_exists(setup, folder, "refs/heads/$name") && ref_exists(setup, folder, "refs/remotes/$name") {
+        if tracking_branch(setup, folder, name) is .Some(local) {
+            target = local.clone()
+        } else {
+            let slash = name.find("/") catch { _ => name.len() }
+            let local = name[std.num.min(slash + 1, name.len())..name.len()].clone()
+            // As in t1code: a local branch of that name that follows something else is left alone.
+            if !ref_exists(setup, folder, "refs/heads/$local") { args.push("--track") }
+        }
+    }
+    args.push(target)
+    // Without this a file with the branch's name makes the command ambiguous.
+    args.push("--")
+    let _ = git_said(setup, folder, args, CHECKOUT_NS)?
+    head_branch(setup, folder)
+}
+
+fn worktree_folder(setup: SnapshotSetup, project: str, branch: str) -> str {
+    let flavor = std.path.host_flavor()
+    let name = std.path.file_name_in(flavor, project) catch { _ => "project" }
+    let data_dir = std.path.parent_in(flavor, setup.dir) catch { _ => setup.base.clone() }
+    std.path.join(std.path.join(std.path.join(data_dir, WORKTREES_DIR), name), branch.replace("/", "-"))
+}
+
+fn create_worktree(setup: SnapshotSetup, thread_id: str, root: str, base: str, branch: str) -> BranchReport needs { std.sys.Process } {
+    let folder = absolute_path(root, setup.base, setup.home)
+    try {
+        let _ = git_said(setup, folder, ["rev-parse", "--git-dir"], BRANCH_LIST_NS)?
+        let from = base.clone()
+        if from.is_empty() {
+            let .Some(head) = head_branch(setup, folder) else {
+                return .CreateFailed { thread_id: thread_id.clone(), message: NO_BASE_BRANCH }
+            }
+            from = head
+        }
+        let path = worktree_folder(setup, folder, branch)
+        // The new branch must not follow its base, or a push could go there.
+        let _ = git_said(setup, folder, ["worktree", "add", "--no-track", "-b", branch.clone(), path.clone(), from], CHECKOUT_NS)?
+        .Created { thread_id: thread_id.clone(), branch: branch.clone(), path }
+    } catch {
+        SnapshotError { message } => if message.contains(NOT_A_REPOSITORY) {
+            .NoRepository { thread_id: thread_id.clone() }
+        } else {
+            .CreateFailed { thread_id: thread_id.clone(), message: message.clone() }
+        }
+    }
+}
+
+/// Remove a worktree, but not its branch. Git refuses when it has uncommitted changes. Commits made
+/// without a branch would be lost too, so then this refuses.
+fn remove_worktree(setup: SnapshotSetup, removal: Removal) needs { std.sys.Process } fails { SnapshotError } {
+    if head_branch(setup, removal.path).is_none() { fail SnapshotError { message: "it is not on a branch" } }
+    let _ = git_said(setup, absolute_path(removal.root, setup.base, setup.home), ["worktree", "remove", removal.path.clone()], CHECKOUT_NS)?
+}
+
+fn answer_branch_job(setup: SnapshotSetup, job: BranchJob) -> BranchReport needs { std.sys.Process, std.sys.Fs } {
+    match job {
+        .List { id, root } => .Listed { id, list: list_branches(setup, root) }
+        .Checkout { thread_id, folder, branch, worktree } => try {
+            .CheckedOut { thread_id: thread_id.clone(), branch: checkout_branch(setup, folder, branch)?, worktree: worktree.clone() }
+        } catch { SnapshotError { message } => .CheckoutFailed(message.clone()) }
+        .Create { thread_id, root, base, branch } => create_worktree(setup, thread_id, root, base, branch)
+        .Remove(removals) => {
+            let count: u64 = 0
+            let problems: Vec<str> = []
+            for removal in removals {
+                try {
+                    remove_worktree(setup, removal)?
+                    count += 1
+                } catch { SnapshotError { message } => problems.push("${plain(removal.path)}: $message") }
+            }
+            .Removed { count, problems }
+        }
+    }
+}
+
+/// Answer jobs until `jobs` closes.
+fn run_branch_jobs(setup: SnapshotSetup, jobs: std.sync.Channel<BranchJob>, reports: std.sync.Channel<BranchReport>) needs {
+    std.sys.Process, std.sys.Fs,
+} {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let _ = reports.send(answer_branch_job(setup, job))
+    }
+}
+
+// --- Names for the branches of new worktrees ---
+
+/// Name the branch after the prompt, as t1code's `ProviderCommandReactor` does. `.None` leaves the
+/// branch as it is: the CLI gave no name, or the agent has changed the branch itself.
+fn name_worktree_branch(setup: SnapshotSetup, job: BranchNameJob) -> Option<BranchReport> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let temp_dir = std.path.parent_in(std.path.host_flavor(), setup.dir) catch { _ => return .None }
+    let request = backend.TextGeneration {
+        setup: job.setup.clone(), model: job.model.clone(), cwd: job.path.clone(), temp_dir,
+    }
+    let fragment = backend.generate_branch_name(request, job.prompt) catch { _ => return .None }
+    rename_worktree_branch(setup, job, fragment)
+}
+
+fn rename_worktree_branch(setup: SnapshotSetup, job: BranchNameJob, fragment: str) -> Option<BranchReport> needs { std.sys.Process } {
+    let wanted = "$WORKTREE_BRANCH_PREFIX/$fragment"
+    let name = wanted.clone()
+    let suffix: u64 = 0
+    while ref_exists(setup, job.path, "refs/heads/$name") {
+        suffix += 1
+        if suffix > 100 { return .None }
+        name = "$wanted-$suffix"
+    }
+    if head_branch(setup, job.path) != Option.Some(job.branch.clone()) { return .None }
+    let _ = git_said(setup, job.path, ["branch", "-m", "--", job.branch.clone(), name.clone()], BRANCH_LIST_NS) catch { _ => return .None }
+    .Some(.Renamed { thread_id: job.thread_id.clone(), path: job.path.clone(), from: job.branch.clone(), to: name })
+}
+
+/// Name branches until `jobs` closes. Apart from `run_branch_jobs`, because a name can take minutes.
+fn run_branch_names(setup: SnapshotSetup, jobs: std.sync.Channel<BranchNameJob>, reports: std.sync.Channel<BranchReport>) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        if name_worktree_branch(setup, job) is .Some(report) { let _ = reports.send(report) }
+    }
+}

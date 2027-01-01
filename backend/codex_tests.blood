@@ -1,68 +1,60 @@
 namespace backend
 
-fn run_codex(lines: Vec<str>) -> Vec<ProviderEvent> {
-    events_of(.Codex(CodexState.new()), lines)
+const CODEX_FULL_STARTED: str = r#"{"id":2,"result":{"thread":{"id":"th-1"},"approvalPolicy":"never","approvalsReviewer":"user","reasoningEffort":"medium"}}"#
+const CODEX_DONE: str = r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t","status":"completed","error":null}}}"#
+
+/// A turn of Codex with full access. `allow` answers what it asks.
+fn run_codex(request: TurnRequest, lines: Vec<str>, allow: bool) -> Ran {
+    let all: Vec<str> = [CODEX_FULL_STARTED.clone()]
+    for line in lines { all.push(line.clone()) }
+    all.push(CODEX_DONE.clone())
+    run_asked(.Codex { available: true }, request, all, allow, true)
 }
 
-test "parses a codex exec session" {
-    let events = run_codex([
-        r#"{"type":"thread.started","thread_id":"abc"}"#,
-        r#"{"type":"turn.started"}"#,
-        r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"hi"}}"#,
-        r#"{"type":"turn.completed","usage":{}}"#,
-    ])
-    assert events == [
-        ProviderEvent.SessionReady { session_id: .Some("abc") },
-        ProviderEvent.AssistantDelta("hi"),
-        ProviderEvent.Completed,
-    ]
+test "codex with full access never asks for approval" {
+    let request = sample_request(.FullAccess)
+    let ran = run_codex(request, [], false)
+    assert ran.events == [ProviderEvent.SessionReady { session_id: .Some("th-1") }, ProviderEvent.Completed]
+    assert ran.sent[0].contains(r#""sandbox":"danger-full-access","approvalPolicy":"never""#)
+    assert ran.sent[1].contains(r#""sandboxPolicy":{"type":"dangerFullAccess"},"approvalPolicy":"never""#)
 }
 
-test "streams agent message as incremental deltas" {
-    let events = run_codex([
-        r#"{"type":"item.started","item":{"id":"m1","type":"agent_message","text":"Hel"}}"#,
-        r#"{"type":"item.updated","item":{"id":"m1","type":"agent_message","text":"Hello"}}"#,
-        r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Hello!"}}"#,
-    ])
-    assert deltas_of(events) == ["Hel", "lo", "!"]
+test "codex gets the mode with every turn, and the thread's effort unless one is chosen" {
+    let request = sample_request(.FullAccess)
+    let plain = codex_turn_start(request, "th-1", .Some("medium"))
+    std.json.Value.parse(plain)?
+    assert plain.contains(r#""collaborationMode":{"mode":"default","settings":{"model":"the-model","reasoning_effort":"medium","developer_instructions":null}}"#)
+    request.interaction_mode = .Plan
+    assert codex_turn_start(request, "th-1", .None).contains(r#""mode":"plan","settings":{"model":"the-model","reasoning_effort":null"#)
+    let chosen_effort = set_up(.FullAccess, [chosen("effort", "high")])
+    assert codex_turn_start(chosen_effort, "th-1", .Some("low")).contains(r#""reasoning_effort":"high""#)
 }
 
-test "maps command execution to activity" {
-    let events = run_codex([
-        r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"cargo test"}}"#,
-    ])
-    assert events[0] == ProviderEvent.Activity { tone: "tool", summary: "$$ cargo test" }
+test "codex streams a message as incremental deltas" {
+    let ran = run_codex(sample_request(.FullAccess), [
+        r#"{"method":"item/started","params":{"threadId":"th-1","item":{"type":"agentMessage","id":"m1","text":""}}}"#,
+        r#"{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m1","delta":"Hel"}}"#,
+        r#"{"method":"item/agentMessage/delta","params":{"threadId":"th-1","itemId":"m1","delta":"lo"}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"th-1","item":{"type":"agentMessage","id":"m1","text":"Hello!"}}}"#,
+    ], false)
+    assert std.text.join(deltas_of(ran.events), "") == "Hello!"
 }
 
-test "codex failures use the nested then the flat message" {
-    assert run_codex([r#"{"type":"turn.failed","error":{"message":"nested"},"message":"flat"}"#])
-        == [ProviderEvent.Failed("nested")]
-    assert run_codex([r#"{"type":"error","message":"flat"}"#]) == [ProviderEvent.Failed("flat")]
-    assert run_codex([r#"{"type":"turn.failed"}"#]) == [ProviderEvent.Failed("Codex turn failed")]
-}
-
-test "codex command line follows the runtime mode" {
-    let full = codex_command(sample_request(.FullAccess))
-    assert full.program == "codex"
-    assert full.cwd == "C:\\work dir"
-    assert full.args == [
-        "exec", "--json", "--skip-git-repo-check", "-m", "the-model",
-        "--dangerously-bypass-approvals-and-sandbox", "say \"hi\"",
-    ]
-    let limited = codex_command(sample_request(.ApprovalRequired))
-    assert limited.args == [
-        "exec", "--json", "--skip-git-repo-check", "-m", "the-model", "-s", "read-only", "say \"hi\"",
-    ]
-}
-
-test "codex resumes a session with the same model and runtime" {
-    assert codex_command(resuming(.FullAccess, "abc-1")).args == [
-        "exec", "resume", "--json", "--skip-git-repo-check", "-m", "the-model",
-        "--dangerously-bypass-approvals-and-sandbox", "abc-1", "say \"hi\"",
-    ]
-    assert codex_command(resuming(.ApprovalRequired, "abc-1")).args == [
-        "exec", "resume", "--json", "--skip-git-repo-check", "-m", "the-model",
-        "-c", "sandbox_mode=read-only", "abc-1", "say \"hi\"",
-    ]
-    assert codex_command(resuming(.FullAccess, "--last")).args == codex_command(sample_request(.FullAccess)).args
+test "codex tool calls, task lists and plans become events" {
+    let ran = run_codex(sample_request(.FullAccess), [
+        r#"{"method":"item/completed","params":{"threadId":"th-1","item":{"type":"commandExecution","id":"c1","command":"/bin/bash -lc 'cargo test'","status":"completed"}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"th-1","item":{"type":"reasoning","id":"r1","summary":["hm"],"content":[]}}}"#,
+        r#"{"method":"turn/plan/updated","params":{"threadId":"th-1","turnId":"t","explanation":"why","plan":[{"step":"a","status":"completed"},{"step":"b","status":"inProgress"},{"step":"c","status":"pending"}]}}"#,
+        r##"{"method":"item/completed","params":{"threadId":"th-1","item":{"type":"plan","id":"p1","text":"# Plan\n- x\n"}}}"##,
+    ], false)
+    assert ran.events.len() == 5
+    assert ran.events[1] == ProviderEvent.Tool(provider.WorkItem {
+        title: "Ran command", item_type: "command_execution", command: "cargo test", detail: "/bin/bash -lc 'cargo test'",
+    })
+    assert ran.events[2] == ProviderEvent.PlanUpdated { explanation: "why", steps: [
+        provider.PlanStep { text: "a", status: .Completed },
+        provider.PlanStep { text: "b", status: .InProgress },
+        provider.PlanStep { text: "c", status: .Pending },
+    ] }
+    assert ran.events[3] == ProviderEvent.PlanProposed("# Plan\n- x")
 }

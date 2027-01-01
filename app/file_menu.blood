@@ -1,5 +1,5 @@
 // The composer's `@` menu: files and folders of the active project.
-// The caret is always at the end of the draft, so only its last word can open the menu.
+// Only the word at the caret can open the menu.
 namespace app
 
 /// The menu's state. `items` answer `query` or an earlier one; `file_menu_items` drops those that no
@@ -19,7 +19,7 @@ pub struct FileMenu {
     dismissed: Option<u64> = .None,
 }
 
-/// The `@` word at the end of a draft: where it starts, and the text after the `@`.
+/// The `@` word at the end of `composer`, the draft up to the caret: where it starts, and the text after the `@`.
 fn file_trigger(composer: str) -> Option<(u64, str)> {
     let bytes: [u8] = composer
     let i = bytes.len()
@@ -30,7 +30,7 @@ fn file_trigger(composer: str) -> Option<(u64, str)> {
 
 /// Open, update or close the menu after the draft, the focus or the project changed.
 fn AppState.sync_file_menu(mut app: AppState) {
-    let trigger: Option<(u64, str)> = if app.focus == .Composer && app.overlay == .None && !app.remote.is_on() { file_trigger(app.composer) } else { .None }
+    let trigger: Option<(u64, str)> = if app.focus == .Composer && app.overlay == .None { file_trigger(app.composer[0..app.caret_at()]) } else { .None }
     let Option.Some((start, query)) = trigger else {
         app.file_menu.open = false
         app.file_menu.searching = false
@@ -51,6 +51,10 @@ fn AppState.sync_file_menu(mut app: AppState) {
     app.file_menu.root = root.clone()
     // Not `next_job_id`: that would make the project prompt's answers stale.
     app.file_menu.id += 1
+    if app.remote.is_on() {
+        app.file_menu.searching = app.search_server_files(app.file_menu.id, root, query)
+        return
+    }
     app.project_entry.lookups.push(.Files { id: app.file_menu.id, root, query, reopened })
 }
 
@@ -72,7 +76,7 @@ fn AppState.apply_found_files(mut app: AppState, id: u64, found: Vec<str>) {
 fn AppState.file_menu_items(app: AppState) -> Vec<str> {
     let shown: Vec<str> = []
     if !app.file_menu.open { return shown }
-    let Option.Some((start, query)) = file_trigger(app.composer) else { return shown }
+    let Option.Some((start, query)) = file_trigger(app.composer[0..app.caret_at()]) else { return shown }
     if start != app.file_menu.start { return shown }
     let needle = file_needle(query)
     for item in app.file_menu.items {
@@ -105,7 +109,7 @@ fn AppState.file_menu_key(mut app: AppState, key: Key) -> bool {
         }
         .Tab | .Enter if !items.is_empty() => {
             let path = items[std.num.min(app.file_menu.index, items.len() - 1)].clone()
-            app.composer = "${app.composer[0..app.file_menu.start]}${file_mention(path)}"
+            app.splice_draft(app.file_menu.start, app.caret_at(), file_mention(path))
             app.file_menu.open = false
             true
         }

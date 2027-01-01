@@ -80,7 +80,7 @@ test "a clone is named after its repository" {
     assert split_clone_args(" u  C:\\a b ") == ("u", "C:\\a b")
 }
 
-test "the palette opens the prompt and a typed path goes straight to it" {
+test "the palette opens the prompt and offers a typed path itself" {
     provide { std.sys.Host } {
         let app = entry_app()
         app.run_command("commandPalette.toggle")
@@ -91,9 +91,11 @@ test "the palette opens the prompt and a typed path goes straight to it" {
         press(mut app, .Esc)
         app.run_command("commandPalette.toggle")
         type_text(mut app, "~/pro")
-        assert app.overlay == .ProjectEntry
-        assert app.project_entry.text == "~/pro"
-        assert render(mut app, 100, 30).contains("Add project")
+        assert app.overlay == .CommandPalette
+        assert render(mut app, 100, 30).contains("Add project from path")
+        press(mut app, .Enter)
+        // It stays open until the folder turns out to be one.
+        assert app.overlay == .CommandPalette && app.project_entry.checking
     }
 }
 
