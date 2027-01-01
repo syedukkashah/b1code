@@ -41,11 +41,12 @@ pub struct Project {
     pub deleted_at: Option<str>,
 }
 
-/// An image the server has stored. `kind` is always `image`.
+/// An image the server has stored. `kind` is always `image`. A client that sends one leaves out the
+/// id and adds the image itself, which the server takes out.
 @derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
 pub struct Attachment {
     @std.Json(rename: "type") pub kind: str = "image",
-    pub id: str,
+    pub id: str = "",
     pub name: str,
     pub mime_type: str,
     pub size_bytes: u64,

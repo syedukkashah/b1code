@@ -1,0 +1,230 @@
+// The one thread that owns every socket: it accepts clients on the loopback address, passes their
+// messages to the engine and sends what the engine answers. Sockets never block here.
+namespace server
+
+const LISTEN_TOKEN: u64 = 1
+const WAKE_TOKEN: u64 = 2
+/// Clients count from here.
+const FIRST_CLIENT: u64 = 16
+/// A client this far behind is dropped. It connects again and gets a snapshot.
+const MAX_BACKLOG: u64 = 268_435_456
+/// Connections that have not shown a token yet.
+const MAX_GUESTS: u64 = 64
+const GUEST_NS: u64 = 10_000_000_000
+
+/// From the sockets to the engine. Clients are numbered and no number is used twice.
+pub enum Inbound {
+    Joined { client: u64 },
+    Left { client: u64 },
+    Message { client: u64, text: str },
+    /// The listener is gone; the server must end.
+    Closed,
+}
+
+/// From the engine to the sockets.
+pub enum Outbound {
+    Send { client: u64, text: str },
+    /// To every client that had its first message.
+    Broadcast { text: str },
+    /// The first message of a client; broadcasts reach it from here on.
+    Welcome { client: u64, text: str },
+    Stop,
+}
+
+struct Peer {
+    id: u64,
+    fd: i32,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    incoming: Incoming = Incoming {},
+    since: u64,
+    open: bool = false,
+    welcomed: bool = false,
+    /// Send what is left, then close.
+    ending: bool = false,
+    gone: bool = false,
+    /// Whether the poller waits for room to write.
+    waits: bool = false,
+}
+
+/// A listener on 127.0.0.1, and its port. Port 0 takes a free one.
+pub fn listen_loopback(port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    let bound = std.sys.Net.local_port(fd) catch { e => {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    } }
+    (fd, bound)
+}
+
+fn would_block(e: std.sys.IoError) -> bool { e.kind == .WouldBlock }
+
+/// Serve until `.Stop`. Takes over the listener `raw`. Sends the handle that wakes it for `outbound`
+/// to `wakers`, which is closed when there will be none. `attachments` is the folder of the images.
+pub fn serve_sockets(
+    raw: i32,
+    wakers: std.sync.Channel<std.sys.Waker>,
+    token: str,
+    attachments: str,
+    inbound: std.sync.Channel<Inbound>,
+    outbound: std.sync.Channel<Vec<Outbound>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let listener = std.os.from_raw(raw)
+    let peers: Vec<Peer> = []
+    let poller = std.sys.Poll.open() catch { _ => {
+        wakers.close()
+        std.sys.Net.close_quiet(move listener)
+        let _ = inbound.send(.Closed)
+        return
+    } }
+    try {
+        let waker = poller.waker(std.sys.Token { raw: WAKE_TOKEN })?
+        // The channel has room for one and `serve` waits for it.
+        match wakers.try_send(move waker) {
+            .Ok(_) => ()
+            .Err(refused) => match move refused { .Full { item } => item.release(), .Closed { item } => item.release() }
+        }
+        std.sys.Net.set_nonblocking(listener, true)?
+        std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let next: u64 = FIRST_CLIENT
+        let running = true
+        while running {
+            let guests = peers.any { p => !p.open }
+            let wait: Option<u64> = if guests { .Some(1_000_000_000) } else { .None }
+            std.sys.Poll.wait(mut poller, mut events, wait)?
+            let now = std.sys.Clock.now()
+            for event in events {
+                if event.token.raw == LISTEN_TOKEN {
+                    accept_all(listener, mut poller, mut peers, mut next, now)
+                } else if event.token.raw >= FIRST_CLIENT && peers.find_index({ p => p.id == event.token.raw }) is .Some(i) {
+                    if event.readable || event.hangup || event.error { peers[i].receive(token, attachments, inbound) }
+                }
+            }
+            while outbound.try_recv() is .Ok(batch) {
+                for out in batch { if out is .Stop { running = false } else { deliver(mut peers, out) } }
+            }
+            for peer in mut peers {
+                if !peer.open && now - peer.since > GUEST_NS { peer.gone = true }
+                peer.flush(mut poller)
+                if peer.gone {
+                    std.sys.Poll.deregister(mut poller, peer.fd) catch { _ => () }
+                    std.sys.Net.close_quiet(std.os.from_raw(peer.fd))
+                    if peer.open { let _ = inbound.send(.Left { client: peer.id }) }
+                }
+            }
+            peers.retain { p => !p.gone }
+        }
+    } catch { _ => () }
+    for peer in peers { std.sys.Net.close_quiet(std.os.from_raw(peer.fd)) }
+    std.sys.Poll.close(mut poller) catch { _ => () }
+    std.sys.Net.close_quiet(move listener)
+    wakers.close()
+    let _ = inbound.send(.Closed)
+}
+
+fn accept_all(listener: std.os.Fd, mut poller: std.sys.Poller, mut peers: Vec<Peer>, mut next: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let fd = std.sys.Net.accept_nonblocking(listener) catch { _ => return }
+        let guests: u64 = 0
+        for peer in peers { if !peer.open { guests += 1 } }
+        if guests >= MAX_GUESTS {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let raw = std.os.into_raw(move fd)
+        try {
+            std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: next }, std.sys.Interest.of(.Readable))?
+            peers.push(Peer { id: next, fd: raw, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), since: now })
+            next += 1
+        } catch { _ => std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    }
+}
+
+fn deliver(mut peers: Vec<Peer>, out: Outbound) {
+    match out {
+        .Send { client, text } => {
+            if peers.find_index({ p => p.id == client }) is .Some(i) { peers[i].queue(text_frame(text).view_of()) }
+        }
+        .Broadcast { text } => {
+            let frame = text_frame(text)
+            for peer in mut peers { if peer.welcomed { peer.queue(frame.view_of()) } }
+        }
+        .Welcome { client, text } => {
+            if peers.find_index({ p => p.id == client }) is .Some(i) {
+                peers[i].queue(text_frame(text).view_of())
+                peers[i].welcomed = true
+            }
+        }
+        .Stop => ()
+    }
+}
+
+fn Peer.queue(mut p: Peer, bytes: [u8]) {
+    if p.tx.len() + bytes.len() > MAX_BACKLOG { p.gone = true } else { p.tx.push_bytes(bytes) }
+}
+
+/// Take in what arrived and pass on each whole message.
+fn Peer.receive(mut p: Peer, token: str, attachments: str, inbound: std.sync.Channel<Inbound>) needs { std.sys.Net, std.sys.Fs } {
+    let fd = std.os.from_raw(p.fd)
+    loop {
+        let n = std.sys.Net.recv(fd, mut p.rx) catch { e => {
+            if !would_block(e) { p.gone = true }
+            break
+        } }
+        if n == 0 { p.gone = true; break }
+        if p.rx.len() > MAX_MESSAGE_BYTES + MAX_HEAD_BYTES { break }
+    }
+    let _ = std.os.into_raw(move fd)
+    if p.ending { p.rx.clear(); return }
+    if !p.open {
+        match read_handshake(p.rx.view_of(), token) {
+            .Waiting => return
+            .Refuse { reply } => { p.tx.push_str(reply); p.ending = true; return }
+            .Attachment { id } => { attachment_reply(mut p.tx, attachments, id); p.ending = true; return }
+            .Open { reply, used } => {
+                p.tx.push_str(reply)
+                p.rx.consume(used)
+                p.open = true
+                let _ = inbound.send(.Joined { client: p.id })
+            }
+        }
+    }
+    let at: u64 = 0
+    loop {
+        match p.incoming.read(p.rx.view_range(at, p.rx.len())) {
+            .Waiting => break
+            .Close => { p.gone = true; break }
+            .Message { text, used } => {
+                at += used
+                let _ = inbound.send(.Message { client: p.id, text })
+            }
+            .Control { reply, used } => {
+                at += used
+                if reply.len() > 0 { p.queue(reply.view_of()) }
+            }
+        }
+    }
+    p.rx.consume(at)
+}
+
+/// Send what the socket takes now.
+fn Peer.flush(mut p: Peer, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if p.gone { return }
+    let sent: u64 = 0
+    let fd = std.os.from_raw(p.fd)
+    while sent < p.tx.len() {
+        sent += std.sys.Net.send_from(fd, p.tx, sent) catch { e => {
+            if !would_block(e) { p.gone = true }
+            break
+        } }
+    }
+    let _ = std.os.into_raw(move fd)
+    p.tx.consume(sent)
+    let more = p.tx.len() > 0
+    if p.ending && !more { p.gone = true }
+    if more == p.waits || p.gone { return }
+    let interest = if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify(mut poller, p.fd, std.sys.Token { raw: p.id }, interest) catch { _ => { p.gone = true } }
+    p.waits = more
+}

@@ -1,0 +1,77 @@
+// Where the server keeps its files, and what it tells clients about itself.
+// After t1code `apps/server/src/{config,environment/ServerEnvironmentDescriptor}.ts`.
+namespace server
+
+pub const SERVER_VERSION: str = "0.0.24"
+
+/// Why a request failed, for the client.
+@derive(Eq, Show)
+pub struct RequestError { pub message: str }
+
+pub struct Config {
+    pub home: str,
+    pub cwd: str,
+    pub token: str,
+    /// 0 takes a free port.
+    pub port: u16 = 0,
+    /// Add the folder the server was started in as a project.
+    pub bootstrap: bool = false,
+}
+
+pub fn Config.state_dir(c: Config) -> str { std.path.join(c.home, "userdata") }
+pub fn Config.file(c: Config, name: str) -> str { std.path.join(c.state_dir(), name) }
+pub fn Config.database(c: Config) -> str { c.file("state.sqlite") }
+pub fn Config.attachments(c: Config) -> str { c.file("attachments") }
+pub fn Config.logs(c: Config) -> str { c.file("logs") }
+
+pub fn Config.make_folders(c: Config) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(c.attachments())?
+    std.sys.Fs.make_dir_all(c.logs())?
+}
+
+@derive(Eq, Show, std.Json)
+struct Platform { os: str, arch: str }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+struct Capabilities { repository_identity: bool }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+struct Environment { environment_id: str, label: str, platform: Platform, server_version: str, capabilities: Capabilities }
+
+/// The last part of a path.
+fn base_name(path: str) -> str {
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == 47 || path.byte(end - 1) == 92) { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != 47 && path.byte(start - 1) != 92 { start -= 1 }
+    path[start..end].clone()
+}
+
+/// This installation, by the id it got when it first ran.
+fn read_environment(c: Config) -> Environment needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let path = c.file("environment-id")
+    let id = (std.sys.Fs.read_text(path) ?? "").trim().clone()
+    if id.is_empty() {
+        id = new_id()
+        std.sys.write_text(path, "$id\n") catch { _ => () }
+    }
+    let windows = (std.os.env("OS") ?? "") == "Windows_NT"
+    let name = base_name(c.cwd)
+    let host = (std.os.env(if windows { "COMPUTERNAME" } else { "HOSTNAME" }) ?? "").clone()
+    Environment {
+        environment_id: id,
+        label: if !host.is_empty() { host } else if !name.is_empty() { name } else { "T3 environment" },
+        platform: Platform { os: if windows { "windows" } else { "linux" }, arch: "x64" },
+        server_version: SERVER_VERSION.clone(),
+        capabilities: Capabilities { repository_identity: true },
+    }
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Welcome {
+    environment: Environment,
+    cwd: str,
+    project_name: str,
+    @std.Json(omit_empty) bootstrap_project_id: Option<str>,
+    @std.Json(omit_empty) bootstrap_thread_id: Option<str>,
+}

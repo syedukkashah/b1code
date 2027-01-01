@@ -1,0 +1,79 @@
+// The images of messages, one file each in the `attachments` folder.
+// After t1code `apps/server/src/{attachmentStore,imageMime}.ts`.
+namespace server
+
+const IMAGE_TYPES: [(str, str); 11] = [
+    ("image/avif", ".avif"), ("image/bmp", ".bmp"), ("image/gif", ".gif"), ("image/heic", ".heic"), ("image/heif", ".heif"),
+    ("image/jpeg", ".jpg"), ("image/jpg", ".jpg"), ("image/png", ".png"), ("image/svg+xml", ".svg"), ("image/tiff", ".tiff"),
+    ("image/webp", ".webp"),
+]
+
+fn is_attachment_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let fits = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if !fits { return false }
+    }
+    true
+}
+
+/// The file of an image and its type. Ids hold no path characters, so this stays in `folder`.
+pub fn find_attachment(folder: str, id: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if !is_attachment_id(id) { return .None }
+    for (mime, extension) in IMAGE_TYPES {
+        let path = std.path.join(folder, "$id$extension")
+        if std.sys.Fs.exists(path) ?? false { return .Some((path, mime.clone())) }
+    }
+    .None
+}
+
+fn attachment_reply(mut tx: std.bytes.Bytes, folder: str, id: str) needs { std.sys.Fs } {
+    let .Some((path, mime)) = find_attachment(folder, id) else { tx.push_str(http_reply("404 Not Found", "Not Found")); return }
+    let bytes = std.sys.Fs.read(path) catch { _ => { tx.push_str(http_reply("404 Not Found", "Not Found")); return } }
+    tx.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: $mime\r\nCache-Control: public, max-age=31536000, immutable\r\nContent-Length: ${bytes.len()}\r\n\r\n")
+    tx.push_bytes(bytes)
+}
+
+/// An image as a client sends it.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Upload { name: str = "", data_url: str = "" }
+
+const MAX_IMAGE_BYTES: u64 = 10_485_760
+
+/// The thread's part of an attachment id: lower case, everything else a dash.
+fn thread_segment(thread_id: str) -> str {
+    let lower = thread_id.trim().lower()
+    let out = ""
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        let plain = (b >= 48 && b <= 57) || (b >= 97 && b <= 122) || b == 95
+        if plain { out.push(lower[i..i + 1]) } else if !out.ends_with("-") { out.push("-") }
+    }
+    let end = if out.len() > 80 { 80 } else { out.len() }
+    while end > 0 && (out.byte(end - 1) == 45 || out.byte(end - 1) == 95) { end -= 1 }
+    let start: u64 = 0
+    while start < end && (out.byte(start) == 45 || out.byte(start) == 95) { start += 1 }
+    out[start..end].clone()
+}
+
+/// Write an image a client sent to the attachments folder.
+fn store_upload(folder: str, thread_id: str, upload: Upload) -> contract.Attachment needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { RequestError } {
+    let bad = RequestError { message: "Invalid image attachment payload for '${upload.name}'." }
+    let url = upload.data_url
+    let comma = url.find(",") ?? fail bad
+    let parts = url[0..comma].lower().split(";")
+    if !parts[0].starts_with("data:image/") || parts[parts.len() - 1].trim() != "base64" { fail bad }
+    let mime = parts[0]["data:".len()..].trim().clone()
+    let bytes = std.enc.base64_decode_vec(url[comma + 1..].trim(), std.enc.Base64.Standard) catch { _ => fail bad }
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES { fail RequestError { message: "Image attachment '${upload.name}' is empty or too large." } }
+    let segment = thread_segment(thread_id)
+    if segment.is_empty() { fail RequestError { message: "Failed to create a safe attachment id." } }
+    let extension = ".bin"
+    for (known, suffix) in IMAGE_TYPES { if known == mime { extension = suffix.clone() } }
+    let stored = contract.Attachment { id: "$segment-${new_id()}", name: upload.name.clone(), mime_type: mime, size_bytes: bytes.len() }
+    std.sys.Fs.write(std.path.join(folder, "${stored.id}$extension"), bytes) catch { _ =>
+        fail RequestError { message: "Failed to persist attachment '${upload.name}'." }
+    }
+    stored
+}
