@@ -1,0 +1,3 @@
+/// The wire contract between the server and its clients, with the rules both apply: what a command
+/// does (decider) and what an event changes (projector). After t1code `packages/contracts/src/orchestration.ts`.
+Package { name: "contract" }

@@ -1,0 +1,172 @@
+// Commands: what clients and the server's reactors ask for. The decider turns one into events.
+// Ported from t1code `packages/contracts/src/orchestration.ts`.
+namespace contract
+
+/// The user message that starts a turn. Its attachments are already stored.
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct TurnMessage { pub message_id: str, pub text: str, pub attachments: Vec<Attachment> = [] }
+
+/// What a command does. Fields that are JSON text and may be absent are empty then.
+@derive(Eq, Show, std.Json) @std.Json(tag: "type", rename_all_fields: "camelCase")
+pub enum Action {
+    @std.Json(rename: "project.create")
+    ProjectCreate { project_id: str, title: str, workspace_root: str, default_model: Option<str> = .None, created_at: str },
+    @std.Json(rename: "project.meta.update")
+    ProjectMetaUpdate {
+        project_id: str,
+        title: Option<str> = .None,
+        workspace_root: Option<str> = .None,
+        default_model: Option<str> = .None,
+        scripts: Option<Vec<ProjectScript>> = .None,
+    },
+    @std.Json(rename: "project.delete")
+    ProjectDelete { project_id: str },
+    @std.Json(rename: "thread.create")
+    ThreadCreate {
+        thread_id: str,
+        project_id: str,
+        title: str,
+        model: str,
+        runtime_mode: RuntimeMode,
+        interaction_mode: InteractionMode = .Default,
+        branch: Option<str>,
+        worktree_path: Option<str>,
+        created_at: str,
+    },
+    @std.Json(rename: "thread.delete")
+    ThreadDelete { thread_id: str },
+    @std.Json(rename: "thread.archive")
+    ThreadArchive { thread_id: str },
+    @std.Json(rename: "thread.unarchive")
+    ThreadUnarchive { thread_id: str },
+    @std.Json(rename: "thread.meta.update")
+    ThreadMetaUpdate {
+        thread_id: str,
+        title: Option<str> = .None,
+        model: Option<str> = .None,
+        @std.Json(raw, omit_empty) branch: str = "",
+        @std.Json(raw, omit_empty) worktree_path: str = "",
+    },
+    @std.Json(rename: "thread.runtime-mode.set")
+    ThreadRuntimeModeSet { thread_id: str, runtime_mode: RuntimeMode, created_at: str },
+    @std.Json(rename: "thread.interaction-mode.set")
+    ThreadInteractionModeSet { thread_id: str, interaction_mode: InteractionMode, created_at: str },
+    @std.Json(rename: "thread.turn.start")
+    ThreadTurnStart {
+        thread_id: str,
+        message: TurnMessage,
+        provider: Option<str> = .None,
+        @std.Json(raw, omit_empty) model_selection: str = "",
+        model: Option<str> = .None,
+        @std.Json(raw, omit_empty) model_options: str = "",
+        @std.Json(raw, omit_empty) provider_options: str = "",
+        assistant_delivery_mode: Option<str> = .None,
+        source_proposed_plan: Option<PlanReference> = .None,
+        created_at: str,
+    },
+    @std.Json(rename: "thread.turn.interrupt")
+    ThreadTurnInterrupt { thread_id: str, turn_id: Option<str> = .None, created_at: str },
+    @std.Json(rename: "thread.approval.respond")
+    ThreadApprovalRespond { thread_id: str, request_id: str, decision: str, created_at: str },
+    @std.Json(rename: "thread.user-input.respond")
+    ThreadUserInputRespond { thread_id: str, request_id: str, @std.Json(raw) answers: str, created_at: str },
+    @std.Json(rename: "thread.checkpoint.revert")
+    ThreadCheckpointRevert { thread_id: str, turn_count: u64, created_at: str },
+    @std.Json(rename: "thread.session.stop")
+    ThreadSessionStop { thread_id: str, created_at: str },
+    @std.Json(rename: "thread.session.set")
+    ThreadSessionSet { thread_id: str, session: Session, created_at: str },
+    @std.Json(rename: "thread.message.assistant.delta")
+    ThreadMessageAssistantDelta { thread_id: str, message_id: str, delta: str, turn_id: Option<str> = .None, created_at: str },
+    @std.Json(rename: "thread.message.assistant.complete")
+    ThreadMessageAssistantComplete { thread_id: str, message_id: str, turn_id: Option<str> = .None, created_at: str },
+    @std.Json(rename: "thread.proposed-plan.upsert")
+    ThreadProposedPlanUpsert { thread_id: str, proposed_plan: ProposedPlan, created_at: str },
+    @std.Json(rename: "thread.turn.diff.complete")
+    ThreadTurnDiffComplete {
+        thread_id: str,
+        turn_id: str,
+        completed_at: str,
+        checkpoint_ref: str,
+        status: CheckpointStatus,
+        files: Vec<CheckpointFile>,
+        assistant_message_id: Option<str> = .None,
+        checkpoint_turn_count: u64,
+        created_at: str,
+    },
+    @std.Json(rename: "thread.activity.append")
+    ThreadActivityAppend { thread_id: str, activity: Activity, created_at: str },
+    @std.Json(rename: "thread.revert.complete")
+    ThreadRevertComplete { thread_id: str, turn_count: u64, created_at: str },
+}
+
+@derive(Eq, Show)
+pub struct Command { pub command_id: str, pub action: Action }
+
+/// The name of the command's type on the wire.
+pub fn Action.kind(a: Action) -> str {
+    match a {
+        .ProjectCreate { .. } => "project.create"
+        .ProjectMetaUpdate { .. } => "project.meta.update"
+        .ProjectDelete { .. } => "project.delete"
+        .ThreadCreate { .. } => "thread.create"
+        .ThreadDelete { .. } => "thread.delete"
+        .ThreadArchive { .. } => "thread.archive"
+        .ThreadUnarchive { .. } => "thread.unarchive"
+        .ThreadMetaUpdate { .. } => "thread.meta.update"
+        .ThreadRuntimeModeSet { .. } => "thread.runtime-mode.set"
+        .ThreadInteractionModeSet { .. } => "thread.interaction-mode.set"
+        .ThreadTurnStart { .. } => "thread.turn.start"
+        .ThreadTurnInterrupt { .. } => "thread.turn.interrupt"
+        .ThreadApprovalRespond { .. } => "thread.approval.respond"
+        .ThreadUserInputRespond { .. } => "thread.user-input.respond"
+        .ThreadCheckpointRevert { .. } => "thread.checkpoint.revert"
+        .ThreadSessionStop { .. } => "thread.session.stop"
+        .ThreadSessionSet { .. } => "thread.session.set"
+        .ThreadMessageAssistantDelta { .. } => "thread.message.assistant.delta"
+        .ThreadMessageAssistantComplete { .. } => "thread.message.assistant.complete"
+        .ThreadProposedPlanUpsert { .. } => "thread.proposed-plan.upsert"
+        .ThreadTurnDiffComplete { .. } => "thread.turn.diff.complete"
+        .ThreadActivityAppend { .. } => "thread.activity.append"
+        .ThreadRevertComplete { .. } => "thread.revert.complete"
+    }
+}
+
+/// The project or thread the command is about: its kind and id.
+pub fn Action.aggregate(a: Action) -> (str, str) {
+    match a {
+        .ProjectCreate { project_id, .. } => ("project", project_id.clone())
+        .ProjectMetaUpdate { project_id, .. } => ("project", project_id.clone())
+        .ProjectDelete { project_id } => ("project", project_id.clone())
+        .ThreadCreate { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadDelete { thread_id } => ("thread", thread_id.clone())
+        .ThreadArchive { thread_id } => ("thread", thread_id.clone())
+        .ThreadUnarchive { thread_id } => ("thread", thread_id.clone())
+        .ThreadMetaUpdate { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadRuntimeModeSet { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadInteractionModeSet { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadTurnStart { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadTurnInterrupt { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadApprovalRespond { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadUserInputRespond { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadCheckpointRevert { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadSessionStop { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadSessionSet { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadMessageAssistantDelta { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadMessageAssistantComplete { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadProposedPlanUpsert { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadTurnDiffComplete { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadActivityAppend { thread_id, .. } => ("thread", thread_id.clone())
+        .ThreadRevertComplete { thread_id, .. } => ("thread", thread_id.clone())
+    }
+}
+
+/// Whether a client may send this command; the others are the server's own.
+pub fn Action.is_client(a: Action) -> bool {
+    match a {
+        .ThreadSessionSet { .. } | .ThreadMessageAssistantDelta { .. } | .ThreadMessageAssistantComplete { .. }
+        | .ThreadProposedPlanUpsert { .. } | .ThreadTurnDiffComplete { .. } | .ThreadActivityAppend { .. }
+        | .ThreadRevertComplete { .. } => false
+        _ => true
+    }
+}

@@ -1,0 +1,170 @@
+// The read model clients render from, as it travels in a snapshot. Times are ISO 8601 text.
+// Ported from t1code `packages/contracts/src/orchestration.ts`.
+namespace contract
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "kebab-case")
+pub enum RuntimeMode { ApprovalRequired, FullAccess }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "kebab-case")
+pub enum InteractionMode { Default, Plan }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum MessageRole { User, Assistant, System }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum SessionStatus { Idle, Starting, Running, Ready, Interrupted, Stopped, Error }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum TurnState { Running, Interrupted, Completed, Error }
+
+@derive(Copy, Eq, Show, std.Json) @std.Json(rename_all: "lowercase")
+pub enum CheckpointStatus { Ready, Missing, Error }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ProjectScript {
+    pub id: str,
+    pub name: str,
+    pub command: str,
+    pub icon: str = "play",
+    pub run_on_worktree_create: bool = false,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Project {
+    pub id: str,
+    pub title: str,
+    pub workspace_root: str,
+    pub default_model: Option<str>,
+    pub scripts: Vec<ProjectScript> = [],
+    pub created_at: str,
+    pub updated_at: str,
+    pub deleted_at: Option<str>,
+}
+
+/// An image the server has stored. `kind` is always `image`.
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Attachment {
+    @std.Json(rename: "type") pub kind: str = "image",
+    pub id: str,
+    pub name: str,
+    pub mime_type: str,
+    pub size_bytes: u64,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Message {
+    pub id: str,
+    pub role: MessageRole,
+    pub text: str,
+    @std.Json(omit_empty) pub attachments: Option<Vec<Attachment>> = .None,
+    pub turn_id: Option<str>,
+    pub streaming: bool,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ProposedPlan {
+    pub id: str,
+    pub turn_id: Option<str>,
+    pub plan_markdown: str,
+    pub implemented_at: Option<str> = .None,
+    pub implementation_thread_id: Option<str> = .None,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct PlanReference { pub thread_id: str, pub plan_id: str }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Session {
+    pub thread_id: str,
+    pub status: SessionStatus,
+    pub provider_name: Option<str>,
+    @std.Json(omit_empty) pub provider_instance_id: Option<str> = .None,
+    pub runtime_mode: RuntimeMode = .FullAccess,
+    pub active_turn_id: Option<str>,
+    pub last_error: Option<str>,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CheckpointFile { pub path: str, pub kind: str, pub additions: u64, pub deletions: u64 }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Checkpoint {
+    pub turn_id: str,
+    pub checkpoint_turn_count: u64,
+    pub checkpoint_ref: str,
+    pub status: CheckpointStatus,
+    pub files: Vec<CheckpointFile>,
+    pub assistant_message_id: Option<str>,
+    pub completed_at: str,
+}
+
+/// An entry of a thread's work log. `payload` is the JSON text of whatever the kind carries.
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Activity {
+    pub id: str,
+    pub tone: str,
+    pub kind: str,
+    pub summary: str,
+    @std.Json(raw) pub payload: str = "null",
+    pub turn_id: Option<str>,
+    @std.Json(omit_empty) pub sequence: Option<u64> = .None,
+    pub created_at: str,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct LatestTurn {
+    pub turn_id: str,
+    pub state: TurnState,
+    pub requested_at: str,
+    pub started_at: Option<str>,
+    pub completed_at: Option<str>,
+    pub assistant_message_id: Option<str>,
+    @std.Json(omit_empty) pub source_proposed_plan: Option<PlanReference> = .None,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct Thread {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+    pub model: str,
+    pub runtime_mode: RuntimeMode,
+    pub interaction_mode: InteractionMode = .Default,
+    pub branch: Option<str>,
+    pub worktree_path: Option<str>,
+    pub latest_turn: Option<LatestTurn>,
+    pub created_at: str,
+    pub updated_at: str,
+    pub archived_at: Option<str> = .None,
+    pub deleted_at: Option<str>,
+    pub messages: Vec<Message>,
+    pub proposed_plans: Vec<ProposedPlan> = [],
+    pub activities: Vec<Activity>,
+    pub checkpoints: Vec<Checkpoint>,
+    pub session: Option<Session>,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ReadModel {
+    pub snapshot_sequence: u64 = 0,
+    pub projects: Vec<Project> = [],
+    pub threads: Vec<Thread> = [],
+    pub updated_at: str,
+}
+
+pub fn ReadModel.project_index(m: ReadModel, id: str) -> Option<u64> { m.projects.find_index { p => p.id == id } }
+
+pub fn ReadModel.thread_index(m: ReadModel, id: str) -> Option<u64> { m.threads.find_index { t => t.id == id } }
+
+pub fn RuntimeMode.text(m: RuntimeMode) -> str {
+    match m { .ApprovalRequired => "approval-required", .FullAccess => "full-access" }
+}
+
+pub fn InteractionMode.text(m: InteractionMode) -> str {
+    match m { .Default => "default", .Plan => "plan" }
+}

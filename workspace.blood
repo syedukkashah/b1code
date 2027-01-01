@@ -1,5 +1,5 @@
 Workspace {
-    members: ["provider", "orchestration", "backend", "input", "present", "app"]
+    members: ["contract", "provider", "orchestration", "backend", "input", "present", "app"]
     // Transitive dependencies of `http`, for the connection to a T3 Code server.
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
