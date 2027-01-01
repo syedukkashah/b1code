@@ -1,0 +1,378 @@
+// The hosts of repositories: which of their tools are installed and signed in, and making or finding a
+// repository. Ported from t1code `apps/server/src/sourceControl/*` and `git/Layers/{GitHub,GitLab,AzureDevOps}Cli.ts`.
+//
+// Arguments go to the tools as a list, never through a shell. Azure's CLI is a `.cmd` on Windows, which
+// needs `cmd.exe`; then an argument with a character that means something to it is refused.
+namespace app
+
+const HOST_CLI_NS: u64 = 60_000_000_000
+/// t1code gives up after 5 seconds, which the first start of `az` can take longer than.
+const HOST_PROBE_NS: u64 = 15_000_000_000
+const HOST_CLI_BYTES: u64 = 1_048_576
+const BITBUCKET_API: str = "https://api.bitbucket.org/2.0"
+const BITBUCKET_HINT: str = "Set T3CODE_BITBUCKET_EMAIL and T3CODE_BITBUCKET_API_TOKEN, or T3CODE_BITBUCKET_ACCESS_TOKEN."
+const NOT_ON_PATH: str = "Hosting integration command was not found on the server PATH."
+
+/// A variable of the environment that git and the tools run in, or empty.
+fn setup_value(setup: SnapshotSetup, name: str) -> str {
+    let prefix = "$name=".upper()
+    let found = ""
+    for entry in setup.env { if entry.upper().starts_with(prefix) { found = entry[prefix.len()..entry.len()].trim().clone() } }
+    found
+}
+
+/// Run a tool found on PATH, never one from the repository.
+fn run_host_tool(setup: SnapshotSetup, folder: str, program: str, args: Vec<str>, timeout_ns: u64) -> std.sys.BytesOutput needs { std.sys.Process, std.sys.Fs } fails { SnapshotError } {
+    let windows = std.os.target() == .Windows
+    let .Some(path) = find_program(program, setup_value(setup, "PATH"), windows) else { fail SnapshotError { message: "`$program` is not installed or not on PATH." } }
+    let command = std.sys.command(path)
+    command.args = args.clone()
+    if windows && !path.lower().ends_with(".exe") {
+        let all: Vec<str> = ["/d", "/c", "call", path.clone()]
+        for arg in args { all.push(arg.clone()) }
+        for arg in all { for sign in SHELL_SIGNS { if arg.contains(sign) { fail SnapshotError { message: "`$program` cannot be given \"${plain(arg)}\"" } } } }
+        command = std.sys.command("cmd.exe")
+        command.args = all
+    }
+    command.cwd = folder.clone()
+    command.env = .Some(setup.env.clone())
+    command.timeout_ns = timeout_ns
+    std.sys.run_bytes(command, HOST_CLI_BYTES) catch {
+        e => {
+            if e.kind == .TimedOut { fail SnapshotError { message: "`$program` took longer than ${timeout_ns / 1_000_000_000} seconds" } }
+            fail SnapshotError { message: "Could not run `$program`: ${e.kind.message()}" }
+        }
+    }
+}
+
+/// What the tool printed; its error text when it failed.
+fn host_said(setup: SnapshotSetup, folder: str, program: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { SnapshotError } {
+    let output = run_host_tool(setup, folder, program, args, HOST_CLI_NS)?
+    if !git_succeeded(output) {
+        let said = plain(std.text.from_utf8_lossy(output.stderr).trim())
+        fail SnapshotError { message: if said.is_empty() { "`$program` failed" } else { said } }
+    }
+    std.text.from_utf8_lossy(output.stdout)
+}
+
+// --- Discovery ---
+
+@derive(Copy, Eq, Show)
+enum SignIn { Yes, No, Unknown }
+
+@derive(Eq, Show)
+struct HostAuth { sign_in: SignIn = .Unknown, account: str = "", host: str = "", detail: str = "" }
+
+/// A tool as the Source Control view shows it. `auth` is `.None` for a version control system.
+@derive(Eq, Show)
+struct FoundTool {
+    label: str,
+    hint: str,
+    implemented: bool = true,
+    available: bool = false,
+    version: str = "",
+    detail: str = "",
+    auth: Option<HostAuth> = .None,
+}
+
+@derive(Eq, Show)
+struct Discovery { systems: Vec<FoundTool> = [], hosts: Vec<FoundTool> = [] }
+
+fn first_text_line(text: str) -> str {
+    for line in text.replace("\r", "\n").lines() { if !line.trim().is_empty() { return plain(line.trim()) } }
+    ""
+}
+
+/// The lines that may be shown: none with a token.
+fn safe_auth_lines(text: str) -> Vec<str> {
+    let kept: Vec<str> = []
+    for line in text.replace("\r", "\n").lines() {
+        let words = line.trim().lower()
+        while words.starts_with("-") || words.starts_with(" ") { words = words[1..words.len()].clone() }
+        if line.trim().is_empty() || words.starts_with("token:") || words.starts_with("token scope") { continue }
+        kept.push(plain(line.trim()))
+    }
+    kept
+}
+
+/// The line that is only a host name.
+fn auth_host(text: str) -> str {
+    for line in safe_auth_lines(text) {
+        let fine = !line.is_empty()
+        for b in std.bytes.of_str(line) {
+            fine = fine && ((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 58) || b == 45 || b == 46)
+        }
+        if fine && !line.starts_with("-") && !line.starts_with(".") { return line.clone() }
+    }
+    ""
+}
+
+/// The word after `marker`, without what follows an opening parenthesis.
+fn account_after(text: str, marker: str) -> str {
+    for line in safe_auth_lines(text) {
+        let at = line.find(marker) catch { _ => continue }
+        let rest = line[at + marker.len()..line.len()].trim()
+        let word = rest[0..rest.find(" ") ?? rest.len()].clone()
+        word = word[0..word.find("(") ?? word.len()].clone()
+        if !word.is_empty() { return word }
+    }
+    ""
+}
+
+/// Read `gh auth status` or `glab auth status`. `marker` stands before the account's name.
+fn read_auth(ok: bool, text: str, marker: str) -> HostAuth {
+    let lower = text.lower()
+    let lines = safe_auth_lines(text)
+    let detail = if lines.is_empty() { "" } else { lines[0].clone() }
+    if !ok || lower.contains("not logged") || lower.contains("failed to authenticate") || lower.contains("no token") { return HostAuth { sign_in: .No, detail } }
+    HostAuth { sign_in: .Yes, account: account_after(text, marker), host: auth_host(text), detail }
+}
+
+fn read_azure_auth(ok: bool, said: str, errors: str) -> HostAuth {
+    let account = first_text_line(said)
+    if ok && !account.is_empty() { return HostAuth { sign_in: .Yes, account, host: "dev.azure.com", detail: "Azure CLI account is active." } }
+    let lines = safe_auth_lines("$said\n$errors")
+    HostAuth { sign_in: .No, detail: if lines.is_empty() { "Azure CLI is not authenticated." } else { lines[0].clone() } }
+}
+
+fn bitbucket_auth(setup: SnapshotSetup) -> HostAuth {
+    if !setup_value(setup, "T3CODE_BITBUCKET_ACCESS_TOKEN").is_empty() {
+        return HostAuth { host: "bitbucket.org", detail: "Bitbucket access token is configured." }
+    }
+    let email = setup_value(setup, "T3CODE_BITBUCKET_EMAIL")
+    if !email.is_empty() && !setup_value(setup, "T3CODE_BITBUCKET_API_TOKEN").is_empty() {
+        return HostAuth { account: email, host: "bitbucket.org", detail: "Bitbucket API token is configured." }
+    }
+    HostAuth { sign_in: .No, host: "bitbucket.org", detail: BITBUCKET_HINT.clone() }
+}
+
+fn probe_tool(setup: SnapshotSetup, program: str, mut tool: FoundTool) needs { std.sys.Process, std.sys.Fs } {
+    let output = run_host_tool(setup, setup.base, program, ["--version"], HOST_PROBE_NS) catch {
+        e => {
+            tool.detail = e.message.clone()
+            return
+        }
+    }
+    if !git_succeeded(output) {
+        tool.detail = "`$program --version` failed"
+        return
+    }
+    tool.available = true
+    let said = first_text_line(std.text.from_utf8_lossy(output.stdout))
+    tool.version = if said.is_empty() { first_text_line(std.text.from_utf8_lossy(output.stderr)) } else { said }
+}
+
+fn probe_host(setup: SnapshotSetup, host: HostKind, program: str, hint: str) -> FoundTool needs { std.sys.Process, std.sys.Fs } {
+    let tool = FoundTool { label: host_label(host), hint: hint.clone(), auth: .Some(HostAuth { detail: NOT_ON_PATH.clone() }) }
+    probe_tool(setup, program, mut tool)
+    if !tool.available { return tool }
+    let args: Vec<str> = if host == .AzureDevOps { ["account", "show", "--query", "user.name", "--output", "tsv"] } else { ["auth", "status"] }
+    let output = run_host_tool(setup, setup.base, program, args, HOST_PROBE_NS) catch {
+        e => {
+            tool.auth = .Some(HostAuth { detail: e.message.clone() })
+            return tool
+        }
+    }
+    let ok = git_succeeded(output)
+    let said = std.text.from_utf8_lossy(output.stdout)
+    let errors = std.text.from_utf8_lossy(output.stderr)
+    tool.auth = .Some(match host {
+        .AzureDevOps => read_azure_auth(ok, said, errors)
+        .GitLab => read_auth(ok, "$said\n$errors", " as ")
+        _ => read_auth(ok, "$said\n$errors", "account ")
+    })
+    tool
+}
+
+fn host_label(host: HostKind) -> str {
+    match host {
+        .GitHub => "GitHub"
+        .GitLab => "GitLab"
+        .AzureDevOps => "Azure DevOps"
+        .Bitbucket => "Bitbucket"
+    }
+}
+
+fn discover(setup: SnapshotSetup) -> Discovery needs { std.sys.Process, std.sys.Fs } {
+    let git = FoundTool { label: "Git", hint: "Install Git and make sure `git` is available on PATH." }
+    probe_tool(setup, "git", mut git)
+    let jj = FoundTool {
+        label: "Jujutsu", hint: "Install Jujutsu with `brew install jj` or from https://github.com/jj-vcs/jj.", implemented: false,
+    }
+    probe_tool(setup, "jj", mut jj)
+    Discovery {
+        systems: [git, jj],
+        hosts: [
+            probe_host(setup, .GitHub, "gh", "Install GitHub CLI and run `gh auth login`."),
+            probe_host(setup, .GitLab, "glab", "Install GitLab CLI and run `glab auth login`."),
+            probe_host(setup, .AzureDevOps, "az", "Install Azure CLI, install the Azure DevOps extension, and run `az login`."),
+            FoundTool {
+                label: host_label(.Bitbucket), hint: BITBUCKET_HINT.clone(), available: true,
+                detail: "Configured through server environment variables.", auth: .Some(bitbucket_auth(setup)),
+            },
+        ],
+    }
+}
+
+/// Probe the tools for each job, on a worker of its own: `az` alone can take seconds.
+fn run_discovery(setup: SnapshotSetup, jobs: std.sync.Channel<u64>, reports: std.sync.Channel<Discovery>) needs { std.sys.Process, std.sys.Fs } {
+    loop {
+        let _ = jobs.recv() catch { _ => break }
+        let _ = reports.send(discover(setup))
+    }
+}
+
+// --- Repositories ---
+
+@derive(Eq, Show)
+struct HostRepository { name: str, url: str, ssh_url: str }
+
+fn host_json(text: str, host: HostKind) -> std.json.Value fails { SnapshotError } {
+    std.json.Value.parse(text) catch { _ => fail SnapshotError { message: "${host_label(host)} returned invalid repository JSON." } }
+}
+
+/// Read a repository as each host's tool describes it.
+fn read_host_repository(host: HostKind, text: str) -> HostRepository fails { SnapshotError } {
+    let value = host_json(text, host)?
+    let found = match host {
+        .GitHub => HostRepository { name: json_text(value, "nameWithOwner"), url: json_text(value, "url"), ssh_url: json_text(value, "sshUrl") }
+        .GitLab => HostRepository { name: json_text(value, "path_with_namespace"), url: json_text(value, "web_url"), ssh_url: json_text(value, "ssh_url_to_repo") }
+        .AzureDevOps => {
+            let project = if value.get_view("project") is .Some(p) { json_text(p, "name") } else { "" }
+            let name = json_text(value, "name")
+            HostRepository { name: if project.is_empty() { name } else { "$project/$name" }, url: json_text(value, "remoteUrl"), ssh_url: json_text(value, "sshUrl") }
+        }
+        .Bitbucket => read_bitbucket(value)
+    }
+    if found.name.is_empty() || found.url.is_empty() || found.ssh_url.is_empty() {
+        fail SnapshotError { message: "${host_label(host)} returned invalid repository JSON." }
+    }
+    found
+}
+
+fn read_bitbucket(value: std.json.Value) -> HostRepository {
+    let https = ""
+    let ssh = ""
+    if value.get_view("links") is .Some(links) {
+        if links.get_view("html") is .Some(html) { https = json_text(html, "href") }
+        if links.get_view("clone") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(entry) = list.at_view(i) else { continue }
+                match json_text(entry, "name").lower() {
+                    "https" => { https = json_text(entry, "href") }
+                    "ssh" => { ssh = json_text(entry, "href") }
+                    _ => ()
+                }
+            }
+        }
+    }
+    HostRepository { name: json_text(value, "full_name"), url: https.clone(), ssh_url: if ssh.is_empty() { https } else { ssh } }
+}
+
+/// `gh repo create` prints only the new repository's address.
+fn created_on_github(said: str, repository: str) -> HostRepository {
+    let host = "github.com"
+    for line in said.lines() {
+        let text = line.trim()
+        if !text.starts_with("https://") { continue }
+        let rest = text[8..text.len()].clone()
+        let at = rest.find("/") ?? rest.len()
+        if at > 0 { host = rest[0..at].clone() }
+        break
+    }
+    HostRepository { name: repository.clone(), url: "https://$host/$repository", ssh_url: "git@$host:$repository.git" }
+}
+
+fn find_host_repository(setup: SnapshotSetup, folder: str, host: HostKind, repository: str) -> HostRepository needs { std.sys.Process, std.sys.Fs, http.Client } fails { SnapshotError } {
+    let text = match host {
+        .GitHub => host_said(setup, folder, "gh", ["repo", "view", repository.clone(), "--json", "nameWithOwner,url,sshUrl"])?
+        .GitLab => host_said(setup, folder, "glab", ["api", "projects/${repository.replace("/", "%2F")}"])?
+        .AzureDevOps => host_said(setup, folder, "az", [
+            "repos", "show", "--detect", "true", "--repository", repository.clone(), "--only-show-errors", "--output", "json",
+        ])?
+        .Bitbucket => ask_bitbucket(setup, repository, .None)?
+    }
+    read_host_repository(host, text)?
+}
+
+fn create_host_repository(setup: SnapshotSetup, folder: str, request: PublishRequest) -> HostRepository needs { std.sys.Process, std.sys.Fs, http.Client } fails { SnapshotError } {
+    let visibility = if request.public { "public" } else { "private" }
+    let parts = request.repository.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let text = match request.host {
+        .GitHub => return created_on_github(host_said(setup, folder, "gh", ["repo", "create", request.repository.clone(), "--$visibility"])?, request.repository)
+        .GitLab => {
+            let space = request.repository[0..request.repository.len() - name.len() - 1].clone().replace("/", "%2F")
+            let id = json_number(host_json(host_said(setup, folder, "glab", ["api", "namespaces/$space"])?, .GitLab)?, "id")
+            if id == 0 { fail SnapshotError { message: "GitLab CLI returned invalid namespace JSON." } }
+            host_said(setup, folder, "glab", [
+                "api", "--method", "POST", "projects", "--raw-field", "path=$name", "--raw-field", "name=$name",
+                "--raw-field", "visibility=$visibility", "--raw-field", "namespace_id=$id",
+            ])?
+        }
+        .AzureDevOps => host_said(setup, folder, "az", [
+            "repos", "create", "--detect", "true", "--name", name, "--project", parts[parts.len() - 2].clone(), "--only-show-errors", "--output", "json",
+        ])?
+        .Bitbucket => ask_bitbucket(setup, request.repository, .Some(!request.public))?
+    }
+    read_host_repository(request.host, text)?
+}
+
+/// Get a repository from Bitbucket's API, or make it: `create` then says whether it is private.
+fn ask_bitbucket(setup: SnapshotSetup, repository: str, create: Option<bool>) -> str needs { http.Client } fails { SnapshotError } {
+    let parts = repository.split("/")
+    let base = setup_value(setup, "T3CODE_BITBUCKET_API_BASE_URL")
+    if base.is_empty() { base = BITBUCKET_API.clone() }
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let token = setup_value(setup, "T3CODE_BITBUCKET_ACCESS_TOKEN")
+    let email = setup_value(setup, "T3CODE_BITBUCKET_EMAIL")
+    let secret = setup_value(setup, "T3CODE_BITBUCKET_API_TOKEN")
+    let signed = if !token.is_empty() { "Bearer $token" } else if !email.is_empty() && !secret.is_empty() {
+        "Basic ${std.enc.base64_str(std.bytes.of_str("$email:$secret"), .Standard)}"
+    } else { "" }
+    let url = "$base/repositories/${parts[parts.len() - 2]}/${parts[parts.len() - 1]}"
+    let reply: Result<(bool, str), str> = try {
+        let asked = if create is .Some(private) {
+            http.ClientRequest.post(url).with_json_body("{\"scm\":\"git\",\"is_private\":$private}")
+        } else { http.ClientRequest.get(url) }
+        asked = asked.with_max_response_bytes(HOST_CLI_BYTES).with_header("accept", "application/json")?
+        if !signed.is_empty() { asked = asked.with_header("authorization", signed)? }
+        let response = http.Client.execute(asked)?
+        .Ok((response.is_ok(), response.text()?))
+    } catch { _ => .Err("Could not reach Bitbucket.") }
+    match reply {
+        .Err(message) => fail SnapshotError { message: message.clone() }
+        .Ok((true, text)) => text.clone()
+        .Ok((false, text)) => fail SnapshotError { message: "Bitbucket refused: ${if text.trim().is_empty() { "no reason given" } else { plain(first_text_line(text)) }}" }
+    }
+}
+
+// --- The browser ---
+
+/// Whether `url` is a plain web address. It comes from a tool's output and is handed to the system.
+fn is_web_url(url: str) -> bool {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    for b in std.bytes.of_str(url) { if b <= 32 || b >= 127 || b == 34 || b == 39 || b == 60 || b == 62 || b == 92 || b == 94 || b == 96 { return false } }
+    true
+}
+
+/// Show `url` in the user's browser.
+fn open_url(setup: SnapshotSetup, folder: str, url: str) needs { std.sys.Process, std.sys.Fs } fails { SnapshotError } {
+    if !is_web_url(url) { fail SnapshotError { message: "The PR's address is not a web address" } }
+    let path_list = setup_value(setup, "PATH")
+    let tries: Vec<(str, Vec<str>)> = match std.os.target() {
+        // t1code runs `start`, for which `cmd.exe` would read the address.
+        .Windows => [("rundll32", ["url.dll,FileProtocolHandler", url.clone()])]
+        .MacOs => [("open", [url.clone()])]
+        _ => [("wslview", [url.clone()]), ("xdg-open", [url.clone()]), ("gio", ["open", url.clone()]), ("sensible-browser", [url.clone()])]
+    }
+    for t in tries {
+        let .Some(path) = find_program(t.0, path_list, std.os.target() == .Windows) else { continue }
+        let command = std.sys.command(path)
+        command.args = t.1.clone()
+        command.cwd = folder.clone()
+        command.env = .Some(setup.env.clone())
+        if run_starter(command) == .Some(0) { return }
+    }
+    fail SnapshotError { message: "Unable to open PR." }
+}
