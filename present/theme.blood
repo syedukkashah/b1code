@@ -43,7 +43,7 @@ pub fn parse_hex_color(value: str) -> ui.tokens.PackedColor {
 
 /// The full color palette (every key from `DEFAULT_DARK_PALETTE`) plus the
 /// theme-detail colors the renderer needs.
-@derive(Copy, Show)
+@derive(Copy, Eq, Show)
 pub struct Palette {
     pub mode: ThemeMode,
     // Surfaces

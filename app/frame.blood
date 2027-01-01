@@ -58,14 +58,14 @@ fn framed_header(left: Vec<Span>, buttons: Vec<Span>, width: u64, height: u64, p
     fit_block([blank_line(), row, line_of(span(std.text.repeat("─", width), palette.divider))], width, height, palette.main)
 }
 
-/// The visible part of `lines` in a pane with a row free above and below, two cells at each side and
-/// a scroll bar when they do not fit. `scroll` must be clamped to `scrolled_past`.
-fn scrolled_pane(lines: Vec<Line>, scroll: u64, width: u64, height: u64, palette: present.Palette) -> Vec<Line> {
+/// The `shown` rows of a text of `total` rows, from `scroll` on, in a pane with a row free above and
+/// below, two cells at each side and a scroll bar when the text does not fit. `scroll` must be clamped.
+fn scrolled_pane(shown: Vec<Line>, total: u64, scroll: u64, width: u64, height: u64, palette: present.Palette) -> Vec<Line> {
     let rows = pane_rows(height)
     let inner = pane_cells(width)
     let above = (height - rows) / 2
-    let hidden = sub_sat(lines.len(), rows)
-    let thumb = if hidden == 0 { 0 } else { std.num.max(1, rows * rows / lines.len()) }
+    let hidden = sub_sat(total, rows)
+    let thumb = if hidden == 0 { 0 } else { std.num.max(1, rows * rows / total) }
     let start = if hidden == 0 { 0 } else { sub_sat(rows, thumb) * std.num.min(scroll, hidden) / hidden }
     let block: Vec<Line> = []
     for row in 0..height {
@@ -75,7 +75,7 @@ fn scrolled_pane(lines: Vec<Line>, scroll: u64, width: u64, height: u64, palette
         }
         let y = row - above
         let spans: Vec<Span> = [Span { text: "  " }]
-        let source = if scroll + y < lines.len() { lines[scroll + y].clone() } else { blank_line() }
+        let source = if y < shown.len() { shown[y].clone() } else { blank_line() }
         for s in fit_line(source, inner, palette.main).spans { spans.push(s.clone()) }
         if hidden > 0 {
             let on = y >= start && y < start + thumb

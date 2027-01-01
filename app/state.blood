@@ -152,6 +152,8 @@ pub struct AppState {
     /// The view in the main area and each view's state (main_view.blood).
     pub views: MainViews = MainViews {},
     pub plan_panel: PlanPanel = PlanPanel {},
+    /// Laid-out rows of finished replies (timeline_cache.blood).
+    timeline_cache: TimelineCache = TimelineCache {},
     /// Branches and worktrees (workspace.blood).
     pub workspace: WorkspaceState = WorkspaceState {},
     /// The git menu and the repository's status (git_menu.blood).

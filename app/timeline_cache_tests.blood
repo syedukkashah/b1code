@@ -1,0 +1,70 @@
+namespace app
+
+/// A conversation of `turns` finished replies with prose, a list and code.
+fn long_talk(turns: u64) -> AppState needs { std.sys.Clock } {
+    let app = demo()
+    for i in 0..turns {
+        app.composer = "question $i"
+        app.submit_composer()
+        app.apply_provider_event(.AssistantDelta("## Part $i\n\nSome **bold** words that go on for long enough to wrap in a narrow pane.\n\n- a\n- b\n\n```ts\nconst a = $i;\n```\nend $i"))
+        app.apply_provider_event(.Completed)
+    }
+    app
+}
+
+fn same_lines(a: Vec<Line>, b: Vec<Line>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].right != b[i].right || a[i].hit != b[i].hit || a[i].spans.len() != b[i].spans.len() { return false }
+        for j in 0..a[i].spans.len() {
+            let (x, y) = (a[i].spans[j].clone(), b[i].spans[j].clone())
+            if x.text != y.text || x.fg != y.fg || x.bg != y.bg || x.bold != y.bold || x.attrs != y.attrs || x.hit != y.hit { return false }
+        }
+    }
+    true
+}
+
+/// The timeline drawn with the kept rows and drawn anew: text, colors and scroll must agree.
+fn same_as_fresh(mut app: AppState, width: u64, height: u64, scroll: u64) -> bool needs { std.sys.Clock } {
+    app.timeline_scroll = scroll
+    let kept = timeline_block(mut app, width, height)
+    let (at, bottom) = (app.timeline_scroll, app.timeline_bottom)
+    app.timeline_cache = TimelineCache {}
+    app.timeline_scroll = scroll
+    let fresh = timeline_block(mut app, width, height)
+    same_lines(kept, fresh) && at == app.timeline_scroll && bottom == app.timeline_bottom
+}
+
+test "kept rows draw the same timeline at every scroll offset and size" {
+    provide { std.sys.Clock.Fixed } {
+        let app = long_talk(4)
+        let sizes: Vec<(u64, u64)> = [(80, 20), (30, 9), (80, 3), (120, 200)]
+        for size in sizes {
+            timeline_block(mut app, size.0, size.1)
+            for scroll in 0..app.timeline_bottom + 2 { assert same_as_fresh(mut app, size.0, size.1, scroll) }
+        }
+    }
+}
+
+test "a finished reply is laid out once until its text, the width, the theme or the thread changes" {
+    provide { std.sys.Clock.Fixed } {
+        let app = long_talk(3)
+        for _i in 0..5 { timeline_block(mut app, 80, 20) }
+        assert app.timeline_cache.laid_out == 3
+        timeline_block(mut app, 60, 20)
+        assert app.timeline_cache.laid_out == 6
+        app.palette = present.Palette.default_light()
+        timeline_block(mut app, 60, 20)
+        assert app.timeline_cache.laid_out == 9
+        app.composer = "more"
+        app.submit_composer()
+        app.prefs.enableAssistantStreaming = true
+        app.apply_provider_event(.AssistantDelta("unfinished"))
+        timeline_block(mut app, 60, 20)
+        assert app.timeline_cache.laid_out == 9
+        app.apply_provider_event(.AssistantDelta(" and done"))
+        app.apply_provider_event(.Completed)
+        let text = render_text(mut app, 120, 40)
+        assert text.contains("unfinished and done")
+    }
+}

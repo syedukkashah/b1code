@@ -213,24 +213,16 @@ fn user_message_lines(message: orchestration.Message, width: u64, hours24: bool,
     lines.push(blank_line())
 }
 
-fn assistant_message_lines(
-    message: orchestration.Message,
-    width: u64,
-    hours24: bool,
-    palette: present.Palette,
-    mut lines: Vec<Line>,
-) needs { std.sys.Clock } {
-    markdown_lines(message.text, palette.text, width, palette, mut lines)
-    lines.push(message_line(message.created_at, hours24, palette, false))
-    lines.push(blank_line())
-}
-
 /// A timeline entry: which list it is in, and where.
 @derive(Copy)
 enum TimelineItem { Message(u64), Plan(u64), Activity(u64) }
 
 /// Messages, plans and tool calls of a thread, interleaved by creation time.
-fn build_timeline_lines(thread: orchestration.Thread, width: u64, hours24: bool, palette: present.Palette) -> Vec<Line> needs { std.sys.Clock } {
+/// Finished replies are left in `cache`. `lines` are the rows above the thread's.
+fn build_timeline(
+    mut cache: TimelineCache, move lines: Vec<Line>, thread: orchestration.Thread, width: u64, hours24: bool, palette: present.Palette,
+) -> TimelineRows needs { std.sys.Clock } {
+    cache.start(thread.id, width, palette)
     let items: Vec<(u64, TimelineItem)> = []
     for i in 0..thread.messages.len() { items.push((thread.messages[i].created_at, .Message(i))) }
     for i in 0..thread.plans.len() { items.push((thread.plans[i].created_at, .Plan(i))) }
@@ -239,7 +231,7 @@ fn build_timeline_lines(thread: orchestration.Thread, width: u64, hours24: bool,
     }
     items.sort_by_key { item => item.0 }
 
-    let lines: Vec<Line> = []
+    let rows = TimelineRows {}
     let after_activity = false
     for item in items {
         // Tool calls stand together, a row apart from what follows.
@@ -252,7 +244,17 @@ fn build_timeline_lines(thread: orchestration.Thread, width: u64, hours24: bool,
                 let message = thread.messages[i]
                 match message.role {
                     .User => user_message_lines(message, width, hours24, palette, mut lines)
-                    .Assistant => assistant_message_lines(message, width, hours24, palette, mut lines)
+                    .Assistant => {
+                        if message.streaming {
+                            markdown_lines(message.text, palette.text, width, palette, mut lines)
+                        } else {
+                            let count = cache.keep_reply(message, width, palette)
+                            rows.push_lines(std.mem.replace(mut lines, []))
+                            rows.push_reply(message.id, count)
+                        }
+                        lines.push(message_line(message.created_at, hours24, palette, false))
+                        lines.push(blank_line())
+                    }
                     .System => {
                         for paragraph in plain(message.text).split("\n") {
                             for row in wrap_cells(paragraph, width) { lines.push(line_of(span(row, palette.subtle))) }
@@ -263,7 +265,11 @@ fn build_timeline_lines(thread: orchestration.Thread, width: u64, hours24: bool,
             .Activity(i) => lines.push(activity_line(thread.activities[i], width, palette))
         }
     }
-    lines
+    // The blank row after the last message is the pane's own margin. A reply never ends the rows: its
+    // time follows it.
+    while !lines.is_empty() && lines[lines.len() - 1].spans.is_empty() { let _ = lines.pop() catch { _ => break } }
+    rows.push_lines(lines)
+    rows
 }
 
 /// The visible part of the timeline, `height` rows with its margins (frame.blood). Clamps the scroll
@@ -271,21 +277,18 @@ fn build_timeline_lines(thread: orchestration.Thread, width: u64, hours24: bool,
 fn timeline_block(mut app: AppState, width: u64, height: u64) -> Vec<Line> needs { std.sys.Clock } {
     let palette = app.palette
     let inner = pane_cells(width)
-    let lines: Vec<Line> = match app.active_thread() {
-        .Some(thread) => {
-            let rows = waiting_lines(app, inner)
-            rows.append_move(build_timeline_lines(thread, inner, app.shows_24h(), palette))
-            rows
-        }
-        .None => []
+    let cache = std.mem.replace(mut app.timeline_cache, TimelineCache {})
+    let rows = match app.active_thread() {
+        .Some(thread) => build_timeline(mut cache, waiting_lines(app, inner), thread, inner, app.shows_24h(), palette)
+        .None => TimelineRows {}
     }
-    // The blank row after the last message is the pane's own margin.
-    while !lines.is_empty() && lines[lines.len() - 1].spans.is_empty() { let _ = lines.pop() catch { _ => break } }
-    let bottom = sub_sat(lines.len(), pane_rows(height))
+    let bottom = sub_sat(rows.total, pane_rows(height))
     let following = app.timeline_scroll >= app.timeline_bottom
     app.timeline_scroll = if following { bottom } else { std.num.min(app.timeline_scroll, bottom) }
     app.timeline_bottom = bottom
-    scrolled_pane(lines, app.timeline_scroll, width, height, palette)
+    let shown = rows.slice(cache, app.timeline_scroll, pane_rows(height))
+    app.timeline_cache = cache
+    scrolled_pane(shown, rows.total, app.timeline_scroll, width, height, palette)
 }
 
 // --- Composer ---

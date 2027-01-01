@@ -1,0 +1,79 @@
+// Laid-out rows of finished replies. The timeline is drawn on every tick and key press; parsing and
+// wrapping a long conversation each time cost more than the rest of the frame together.
+namespace app
+
+/// What the rows depend on besides the message.
+struct ReplyLayout { width: u64, palette: present.Palette }
+
+struct CachedReply { text: str, rows: Vec<Line> }
+
+/// The rows of the finished replies of the thread last drawn, by message id.
+pub struct TimelineCache {
+    thread_id: str = "",
+    layout: Option<ReplyLayout> = .None,
+    replies: std.Map<str, CachedReply> = std.Map.new(),
+    /// How many replies were laid out, for tests.
+    laid_out: u64 = 0,
+}
+
+/// Call before laying out a thread: rows of another thread, width or theme are dropped.
+fn TimelineCache.start(mut cache: TimelineCache, thread_id: str, width: u64, palette: present.Palette) {
+    let same = if cache.layout is .Some(layout) { layout.width == width && layout.palette == palette } else { false }
+    if same && cache.thread_id == thread_id { return }
+    cache.thread_id = thread_id.clone()
+    cache.layout = .Some(ReplyLayout { width, palette })
+    cache.replies = std.Map.new()
+}
+
+/// Lay out a finished reply unless its rows are kept. Returns how many rows it has.
+fn TimelineCache.keep_reply(mut cache: TimelineCache, message: orchestration.Message, width: u64, palette: present.Palette) -> u64 {
+    if cache.replies.get_view(message.id) is .Some(kept) && kept.text == message.text { return kept.rows.len() }
+    let rows: Vec<Line> = []
+    markdown_lines(message.text, palette.text, width, palette, mut rows)
+    cache.laid_out += 1
+    let count = rows.len()
+    cache.replies.insert(message.id.clone(), CachedReply { text: message.text.clone(), rows })
+    count
+}
+
+/// Consecutive rows of the timeline: its own, or the cached ones of a reply.
+enum RowBlock { Lines(Vec<Line>), Reply { message_id: str, count: u64 } }
+
+/// A thread's timeline without copies of the cached rows.
+struct TimelineRows { blocks: Vec<RowBlock> = [], total: u64 = 0 }
+
+fn TimelineRows.push_lines(mut rows: TimelineRows, move lines: Vec<Line>) {
+    rows.total += lines.len()
+    rows.blocks.push(.Lines(lines))
+}
+
+fn TimelineRows.push_reply(mut rows: TimelineRows, message_id: str, count: u64) {
+    rows.total += count
+    rows.blocks.push(.Reply { message_id: message_id.clone(), count })
+}
+
+/// At most `count` rows from row `from` on.
+fn TimelineRows.slice(rows: TimelineRows, cache: TimelineCache, from: u64, count: u64) -> Vec<Line> {
+    let shown: Vec<Line> = []
+    let first: u64 = 0
+    for block in rows.blocks {
+        match block {
+            .Lines(lines) => {
+                copy_rows(lines, first, from, count, mut shown)
+                first += lines.len()
+            }
+            .Reply { message_id, count: length } => {
+                if cache.replies.get_view(message_id) is .Some(kept) { copy_rows(kept.rows, first, from, count, mut shown) }
+                first += length
+            }
+        }
+    }
+    shown
+}
+
+/// Copy the rows of a block starting at row `first` that lie in `from..from + count`.
+fn copy_rows(lines: Vec<Line>, first: u64, from: u64, count: u64, mut shown: Vec<Line>) {
+    let start = sub_sat(from, first)
+    let end = std.num.min(sub_sat(from + count, first), lines.len())
+    if start < end { for i in start..end { shown.push(lines[i].clone()) } }
+}
