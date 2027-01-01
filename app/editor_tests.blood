@@ -31,11 +31,11 @@ test "the file button and the editor key ask for the right path" {
         app.views.keybindings.source.path = .Some("/data/keybindings.json")
         app.open_main_view(.Keybindings)
         app.click_keybindings_view(.OpenFile)
-        assert app.editor_jobs[0].path == "/data/keybindings.json" && !app.editor_jobs[0].code_only
+        assert app.editor_jobs[0].path == "/data/keybindings.json" && app.editor_jobs[0].with == .EditorOrFolder
         app.editor_jobs = []
         app.run_command("editor.openFavorite")
         assert app.editor_jobs[0].path == app.thread_cwd(app.selected_thread.clone() ?? "") || app.selected_thread.is_none()
-        assert app.editor_jobs[0].code_only
+        assert app.editor_jobs[0].with == .Editor
         // A server's folder is not on this computer.
         app.editor_jobs = []
         app.connect_server(a_server())

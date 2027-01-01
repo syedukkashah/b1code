@@ -37,6 +37,8 @@ fn palette_actions() -> Vec<PaletteAction> {
         PaletteAction { label: "Thread menu (rename, copy, archive, delete)", command: "thread.menu" },
         PaletteAction { label: "Project menu (archive, remove)", command: "project.menu" },
         PaletteAction { label: "Show archived threads and projects", command: "archived.show" },
+        PaletteAction { label: "Open in Editor", command: "editor.openFavorite" },
+        PaletteAction { label: "Open Folder", command: "folder.open" },
         PaletteAction { label: "Stop the running turn", command: "turn.interrupt" },
         PaletteAction { label: "Quit b1code", command: "app.quit" },
     ]
@@ -516,7 +518,8 @@ pub fn AppState.run_command(mut app: AppState, command: str) needs { std.sys.Clo
         "diff.toggle" => app.toggle_diff()
         "git.menu" => app.toggle_git_menu()
         "plan.toggle" => app.toggle_plan_panel()
-        "editor.openFavorite" => app.open_workspace_in_editor()
+        "editor.openFavorite" => app.open_workspace(.Editor)
+        "folder.open" => app.open_workspace(.Folder)
         "settings.open" => app.open_main_view(.Providers)
         "connections.open" => app.open_main_view(.Connections)
         "turn.interrupt" => { let _ = app.apply_inline_command("/stop") }

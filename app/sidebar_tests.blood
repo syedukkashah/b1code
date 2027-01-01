@@ -8,7 +8,7 @@ test "keys open the menus and cancel is the default answer" {
         let text = render_text(mut app, 120, 40)
         assert text.contains("Open thread")
         assert text.contains("$DELETE_GLYPH Delete")
-        for _ in 0..6 { press(mut app, .Down) }
+        for _ in 0..8 { press(mut app, .Down) }
         press(mut app, .Enter)
         assert app.sidebar.popup is .Confirm { .. }
         press(mut app, .Enter)
@@ -25,8 +25,7 @@ test "the palette reaches both menus and the Archive view" {
     provide { std.sys.Clock.Fixed } {
         let app = two_threads()
         app.run_command("project.menu")
-        press(mut app, .Down)
-        press(mut app, .Down)
+        for _ in 0..4 { press(mut app, .Down) }
         press(mut app, .Enter)
         assert app.engine.model().projects[0].archived
         assert app.selected_project.is_none()

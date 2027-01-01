@@ -181,10 +181,10 @@ test "a double click on a menu's Delete does not confirm the deletion" {
         // Find where Delete is drawn in the question, and open the menu so that its Delete lies there.
         app.confirm_delete(thread)
         let (col, row) = cell_of(mut app, "Cancel   Delete")
-        app.open_menu(thread, .Some((col + 6, row - 7)))
+        app.open_menu(thread, .Some((col + 6, row - 9)))
         let spot = (col + 11, row)
         render_text(mut app, COLS, ROWS)
-        assert app.hits.at(spot.0, spot.1) == Hit.MenuItem(6)
+        assert app.hits.at(spot.0, spot.1) == Hit.MenuItem(8)
         report(mut app, 0, spot)
         render_text(mut app, COLS, ROWS)
         assert app.hits.at(spot.0, spot.1) == Hit.ConfirmButton(true)

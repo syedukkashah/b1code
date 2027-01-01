@@ -61,4 +61,4 @@ fn AppState.reload_keybindings(mut app: AppState) needs { std.sys.Clock, std.sys
 }
 
 /// Open the file in the user's editor.
-fn AppState.open_keybindings_file(mut app: AppState, path: str) { app.open_in_editor(path, false) }
+fn AppState.open_keybindings_file(mut app: AppState, path: str) { app.open_path_with(path, .EditorOrFolder) }

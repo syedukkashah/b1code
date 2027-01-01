@@ -1,6 +1,6 @@
 // The sidebar's rows and what can be done with them: menus for threads and projects, the delete
-// confirmation, and which items are archived (archive_view.blood lists them). Ported from t1code `sidebarContextMenu.ts`, without
-// the entries that open an editor or a file manager. t1code cannot archive a project;
+// confirmation, and which items are archived (archive_view.blood lists them). Ported from t1code
+// `sidebarContextMenu.ts`. t1code cannot archive a project;
 // here a project can be archived like a thread.
 //
 // Every menu opens by right click (mouse.blood) and by key: M in the sidebar, or the command palette.
@@ -21,7 +21,7 @@ pub enum SidebarItem {
 
 @derive(Copy, Eq, Show)
 pub enum SidebarAction {
-    Open, Rename, MarkUnread, CopyPath, CopyThreadId, NewThread, ToggleExpanded, Archive, Unarchive, Delete, ShowArchived,
+    Open, Rename, MarkUnread, CopyPath, CopyThreadId, OpenEditor, OpenFolder, NewThread, ToggleExpanded, Archive, Unarchive, Delete, ShowArchived,
 }
 
 /// The popup the sidebar has open. It takes all keys and clicks.
@@ -164,12 +164,12 @@ fn is_archived(app: AppState, item: SidebarItem) -> bool {
 
 fn menu_actions(app: AppState, item: SidebarItem) -> Vec<SidebarAction> {
     if is_archived(app, item) {
-        if item is .Thread(_) { return [.Unarchive, .Rename, .CopyPath, .CopyThreadId, .Delete] }
+        if item is .Thread(_) { return [.Unarchive, .Rename, .OpenEditor, .OpenFolder, .CopyPath, .CopyThreadId, .Delete] }
         return [.Unarchive, .Delete]
     }
     match item {
-        .Project(_) => [.NewThread, .ToggleExpanded, .Archive, .Delete, .ShowArchived]
-        .Thread(_) => [.Open, .Rename, .MarkUnread, .CopyPath, .CopyThreadId, .Archive, .Delete, .ShowArchived]
+        .Project(_) => [.NewThread, .ToggleExpanded, .OpenEditor, .OpenFolder, .Archive, .Delete, .ShowArchived]
+        .Thread(_) => [.Open, .Rename, .MarkUnread, .OpenEditor, .OpenFolder, .CopyPath, .CopyThreadId, .Archive, .Delete, .ShowArchived]
         .Threads(_) => [.MarkUnread, .Archive, .Delete]
     }
 }
@@ -183,6 +183,8 @@ fn action_label(app: AppState, item: SidebarItem, action: SidebarAction) -> str 
         .Open => "Open thread"
         .Rename => "Rename thread"
         .MarkUnread => "Mark unread"
+        .OpenEditor => "Open in Editor"
+        .OpenFolder => "Open Folder"
         .CopyPath => "Copy Path"
         .CopyThreadId => "Copy Thread ID"
         .NewThread => "New thread"
@@ -222,6 +224,8 @@ fn AppState.run_sidebar_action(mut app: AppState, item: SidebarItem, action: Sid
             .Threads(ids) => app.mark_unread(ids)
             .Project(_) => ()
         }
+        .OpenEditor => app.open_item_folder(item, .Editor)
+        .OpenFolder => app.open_item_folder(item, .Folder)
         .CopyPath => if item is .Thread(id) { app.copy_thread_path(id) }
         .CopyThreadId => if item is .Thread(id) { app.copy_text(one_row(id), "Thread ID copied") }
         .NewThread => if item is .Project(id) {

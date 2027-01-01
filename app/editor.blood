@@ -10,8 +10,12 @@ const WINDOWS_ENDINGS: [str; 3] = [".exe", ".cmd", ".bat"]
 /// What `cmd.exe` reads as more than text, even between quotes.
 const SHELL_SIGNS: [str; 10] = ["%", "!", "&", "|", "<", ">", "^", "\"", "\n", "\r"]
 
-/// The path to open. `code_only` leaves out the file manager.
-struct EditorJob { path: str, code_only: bool }
+/// What opens a path: an editor, the file manager, an editor or else the file manager, or the system's
+/// program for the file.
+@derive(Copy, Eq, Show)
+enum Opener { Editor, Folder, EditorOrFolder, Viewer }
+
+struct EditorJob { path: str, with: Opener }
 
 fn editors() -> Vec<Editor> {
     let all: Vec<Vec<str>> = [["cursor"], ["trae"], ["code"], ["code-insiders"], ["codium"], ["zed", "zeditor"], ["agy"], ["idea"]]
@@ -52,8 +56,10 @@ fn editor_command(program: str, folder: str, name: str, windows: bool) -> Option
     let command = std.sys.command(if windows { "cmd.exe" } else { "/bin/sh" })
     if windows {
         for sign in SHELL_SIGNS { if name.contains(sign) || program.contains(sign) { return .None } }
+        // `std.path.join` puts in a "/", which cmd takes for the start of an option.
+        let file = program.replace("/", "\\")
         // The scripts return at once by themselves; `start` does so for a program.
-        command.args = if program.lower().ends_with(".exe") { ["/d", "/c", "start", "", program.clone(), target] } else { ["/d", "/c", "call", program.clone(), target] }
+        command.args = if file.lower().ends_with(".exe") { ["/d", "/c", "start", "", file, target] } else { ["/d", "/c", "call", file, target] }
     } else {
         command.args = ["-c", "\"$$@\" >/dev/null 2>&1 &", "sh", program.clone(), target]
     }
@@ -82,15 +88,30 @@ fn run_starter(command: std.sys.Command) -> Option<i64> needs { std.sys.Process 
 fn open_path(job: EditorJob, path_list: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let windows = std.os.target() is .Windows
     let is_folder = (try std.sys.Fs.list(job.path)).is_ok()
+    // Given a missing path, Explorer opens some other folder.
+    if job.with == .Folder && !is_folder { return "Path unavailable" }
+    if job.with == .Viewer && !(std.sys.Fs.exists(job.path) catch { _ => false }) { return "The image is gone" }
     let folder = if is_folder { job.path.clone() } else { std.path.parent(job.path) catch { _ => return "Path unavailable" } }
     let name = if is_folder { "." } else { std.path.file_name(job.path) catch { _ => return "Path unavailable" } }
-    let found = find_editor(path_list, windows)
-    let manager = found.is_none()
-    if manager && job.code_only { return "No editor found" }
-    let program = found ?? if windows { "explorer.exe" } else if std.os.target() is .MacOs { "open" } else { "xdg-open" }
-    let .Some(command) = editor_command(program, folder, name, windows) else { return "The editor cannot be given this path" }
-    if run_starter(command) == .Some(0) { return "Opened in editor" }
-    if manager { "No available editors found." } else { "Unable to open editor" }
+    let editor: Option<str> = if job.with == .Editor || job.with == .EditorOrFolder { find_editor(path_list, windows) } else { .None }
+    let by_system = editor.is_none()
+    if by_system && job.with == .Editor { return "No editor found" }
+    // The system's file manager also opens a file, with the program for its kind.
+    // By full path: Windows would look in the folder first, whose files are not ours to run.
+    let manager = find_program(if windows { "explorer" } else if std.os.target() is .MacOs { "open" } else { "xdg-open" }, path_list, windows)
+    let found = if by_system { manager } else { editor }
+    let .Some(program) = found else { return "No file manager found" }
+    let .Some(command) = editor_command(program, folder, name, windows) else { return "This path cannot be opened" }
+    if windows {
+        let .Some(shell) = find_program("cmd", path_list, true) else { return "cmd.exe was not found" }
+        command.program = shell.replace("/", "\\")
+    }
+    let opened = run_starter(command) == .Some(0)
+    match job.with {
+        .Folder => if opened { "Opened folder" } else { "Unable to open folder" }
+        .Viewer => if opened { "Opened image" } else { "Unable to open image" }
+        _ => if opened { "Opened in editor" } else if by_system { "No available editors found." } else { "Unable to open editor" }
+    }
 }
 
 /// Open paths until `jobs` closes.
@@ -101,22 +122,34 @@ fn run_editor_jobs(path_list: str, jobs: std.sync.Channel<EditorJob>, reports: s
     }
 }
 
-fn AppState.open_in_editor(mut app: AppState, path: str, code_only: bool) {
-    app.editor_jobs.push(EditorJob { path: path.clone(), code_only })
+fn AppState.open_path_with(mut app: AppState, path: str, with: Opener) {
+    app.editor_jobs.push(EditorJob { path: path.clone(), with })
     app.status = .Some("Opening...")
 }
 
 /// Open the folder of the active thread, or of the selected project.
-fn AppState.open_workspace_in_editor(mut app: AppState) {
+fn AppState.open_workspace(mut app: AppState, with: Opener) {
+    let item: SidebarItem = if app.active_thread() is .Some(thread) { .Thread(thread.id.clone()) } else { .Project(app.selected_project.clone() ?? "") }
+    app.open_item_folder(item, with)
+}
+
+/// Open the folder of a sidebar entry.
+fn AppState.open_item_folder(mut app: AppState, item: SidebarItem, with: Opener) {
     if app.remote.is_on() {
         app.status = .Some("The folder is on the server: /disconnect first")
         return
     }
-    let folder = if app.active_thread() is .Some(thread) { app.thread_cwd(thread.id) } else if app.engine.model().project(app.selected_project.clone() ?? "") is .Some(project) { project.workspace_root.clone() } else {
+    let folder = match item {
+        .Thread(id) => app.thread_cwd(id)
+        .Project(id) => if app.engine.model().project(id) is .Some(project) { project.workspace_root.clone() } else { "" }
+        .Threads(_) => ""
+    }
+    // `thread_cwd` answers "." for a thread without a project.
+    if folder.is_empty() || folder == "." {
         app.status = .Some("Path unavailable")
         return
     }
-    app.open_in_editor(folder, true)
+    app.open_path_with(folder, with)
 }
 
 fn AppState.sync_editor(mut app: AppState, jobs: std.sync.Channel<EditorJob>, reports: std.sync.Channel<str>) {
