@@ -1,0 +1,429 @@
+// What the git menu does to a repository: status, commit, push, pull request and pull. Ported from t1code
+// `apps/server/src/git/Layers/{GitCore,GitManager}.ts`. Runs on a worker; `git_menu.blood` has the UI.
+//
+// Nothing here forces a push or discards a change: a push names one branch without `+`, and a pull only
+// fast-forwards, so git refuses both when they would lose commits or uncommitted work.
+namespace app
+
+const GIT_STATUS_NS: u64 = 30_000_000_000
+/// A fetch for the status line must not hold it up.
+const GIT_FETCH_NS: u64 = 5_000_000_000
+const GIT_NETWORK_NS: u64 = 300_000_000_000
+/// Commit hooks can run a whole test suite.
+const GIT_COMMIT_NS: u64 = 600_000_000_000
+const PR_FIELDS: str = "number,title,url,baseRefName,headRefName,state,mergedAt,updatedAt"
+
+enum GitJob {
+    /// `early` also reports what is known before the network is asked, for a folder not seen before.
+    Status { id: u64, folder: str, fetch: bool, early: bool },
+    Act { folder: str, action: GitAction, text: backend.CliSetup, model: str },
+    Pull { folder: str },
+    Publish { folder: str, request: PublishRequest },
+    /// Ask a host's CLI for the URL to clone.
+    FindClone { folder: str, request: CloneLookup },
+    OpenUrl { folder: str, url: str },
+}
+
+@derive(Eq, Show)
+enum GitReport {
+    /// `last` is false for an early answer.
+    Status { id: u64, folder: str, state: GitState, last: bool },
+    /// What a running action is at.
+    Progress(str),
+    /// An action ended, well or not.
+    Done(str),
+    CloneFound { url: str, folder: str },
+    /// The end of something that is no action.
+    Said(str),
+}
+
+/// What is known about a folder. `status` is `.None` when git could not tell, and `error` says why.
+@derive(Eq, Show)
+struct GitState { is_repo: bool = false, has_origin: bool = false, status: Option<GitStatus> = .None, error: str = "" }
+
+/// A single value that git prints, or empty.
+fn git_value(setup: SnapshotSetup, folder: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let text = git_said(setup, folder, args, GIT_STATUS_NS) catch { _ => return "" }
+    text.trim().clone()
+}
+
+/// The remote and the ref there that `branch` follows, like `origin` and `refs/heads/main`.
+@derive(Eq, Show)
+struct Tracked { remote: str, ref: str }
+
+fn tracked_branch(setup: SnapshotSetup, folder: str, branch: str) -> Option<Tracked> needs { std.sys.Process } {
+    let remote = git_value(setup, folder, ["config", "--get", "branch.$branch.remote"])
+    let ref = git_value(setup, folder, ["config", "--get", "branch.$branch.merge"])
+    // `.` is the repository itself: the branch follows another local one.
+    if remote.is_empty() || remote == "." || !ref.starts_with("refs/heads/") { return .None }
+    .Some(Tracked { remote, ref })
+}
+
+/// Bring the remote-tracking ref of the current branch up to date, silently and without any questions.
+fn fetch_upstream(setup: SnapshotSetup, folder: str) needs { std.sys.Process } {
+    let .Some(branch) = head_branch(setup, folder) else { return }
+    let .Some(upstream) = tracked_branch(setup, folder, branch) else { return }
+    let local = git_value(setup, folder, ["rev-parse", "--symbolic-full-name", "@{upstream}"])
+    if !local.starts_with("refs/remotes/") { return }
+    let quiet = setup.clone()
+    let env: Vec<str> = []
+    for entry in setup.env { if !entry.starts_with("SSH_ASKPASS_REQUIRE=") { env.push(entry.clone()) } }
+    env.push("SSH_ASKPASS_REQUIRE=never")
+    env.push("GCM_INTERACTIVE=never")
+    quiet.env = env
+    let _ = git_said(quiet, folder, ["fetch", "--quiet", "--no-tags", "--", upstream.remote.clone(), "+${upstream.ref}:$local"], GIT_FETCH_NS) catch { _ => "" }
+}
+
+fn has_remote(setup: SnapshotSetup, folder: str, name: str) -> bool needs { std.sys.Process } {
+    !git_value(setup, folder, ["remote", "get-url", name.clone()]).is_empty()
+}
+
+/// `origin`, else the first remote, else empty.
+fn primary_remote(setup: SnapshotSetup, folder: str) -> str needs { std.sys.Process } {
+    if has_remote(setup, folder, "origin") { return "origin" }
+    for line in git_value(setup, folder, ["remote"]).lines() { if !line.trim().is_empty() { return line.trim().clone() } }
+    ""
+}
+
+/// Where a branch without an upstream goes.
+fn push_remote(setup: SnapshotSetup, folder: str, branch: str) -> str needs { std.sys.Process } {
+    for key in ["branch.$branch.pushRemote", "remote.pushDefault"] {
+        let name = git_value(setup, folder, ["config", "--get", key.clone()])
+        if !name.is_empty() { return name }
+    }
+    primary_remote(setup, folder)
+}
+
+/// The default branch of `remote` as its clone recorded it, or empty.
+fn default_branch(setup: SnapshotSetup, folder: str, remote: str) -> str needs { std.sys.Process } {
+    let prefix = "refs/remotes/$remote/"
+    let ref = git_value(setup, folder, ["symbolic-ref", "-q", "${prefix}HEAD"])
+    if ref.starts_with(prefix) { ref[prefix.len()..ref.len()].clone() } else { "" }
+}
+
+/// What a branch without an upstream is compared with, or empty.
+fn base_branch(setup: SnapshotSetup, folder: str, branch: str) -> str needs { std.sys.Process } {
+    let remote = primary_remote(setup, folder)
+    let configured = git_value(setup, folder, ["config", "--get", "branch.$branch.gh-merge-base"])
+    for candidate in [configured, if remote.is_empty() { "" } else { default_branch(setup, folder, remote) }, "main", "master"] {
+        let prefix = "$remote/"
+        let name = if !remote.is_empty() && candidate.starts_with(prefix) { candidate[prefix.len()..candidate.len()].clone() } else { candidate.clone() }
+        if name.is_empty() || name == branch { continue }
+        if ref_exists(setup, folder, "refs/heads/$name") { return "refs/heads/$name" }
+        if !remote.is_empty() && ref_exists(setup, folder, "refs/remotes/$remote/$name") { return "refs/remotes/$remote/$name" }
+    }
+    ""
+}
+
+/// The status without the pull request, which takes the network.
+fn local_status(setup: SnapshotSetup, folder: str) -> GitStatus needs { std.sys.Process } fails { SnapshotError } {
+    let status = parse_status(git_said(setup, folder, ["status", "--porcelain=2", "--branch"], GIT_STATUS_NS)?)
+    status.has_origin = has_remote(setup, folder, "origin")
+    if status.branch is .Some(branch) {
+        let known = default_branch(setup, folder, "origin")
+        status.is_default = if known.is_empty() { branch == "main" || branch == "master" } else { branch == known }
+        if status.upstream.is_none() {
+            let base = base_branch(setup, folder, branch)
+            if !base.is_empty() { status.ahead = std.num.parse_u64(git_value(setup, folder, ["rev-list", "--count", "$base..HEAD"])) ?? 0 }
+        }
+    }
+    status
+}
+
+fn branch_head(setup: SnapshotSetup, folder: str, branch: str, upstream: Option<str>) -> PrHead needs { std.sys.Process } {
+    let remote = git_value(setup, folder, ["config", "--get", "branch.$branch.remote"])
+    let url = if remote.is_empty() { "" } else { git_value(setup, folder, ["config", "--get", "remote.$remote.url"]) }
+    pr_head(branch, upstream, remote, url, git_value(setup, folder, ["config", "--get", "remote.origin.url"]))
+}
+
+/// The pull requests from any of `head`'s names, as `gh` knows them.
+fn find_pull_requests(setup: SnapshotSetup, folder: str, head: PrHead, state: str) -> Vec<PullRequest> needs { std.sys.Process, std.sys.Fs } fails { SnapshotError } {
+    let found: Vec<PullRequest> = []
+    for name in head.selectors {
+        let text = host_said(setup, folder, "gh", ["pr", "list", "--head", name.clone(), "--state", state.clone(), "--limit", "20", "--json", PR_FIELDS.clone()])?
+        let .Some(all) = parse_pull_requests(text) else { fail SnapshotError { message: "GitHub CLI returned invalid PR list JSON." } }
+        for pr in all { found.push(pr.clone()) }
+        if state == "open" && !found.is_empty() { break }
+    }
+    found
+}
+
+/// What is known about `folder` without the network.
+fn local_git_state(setup: SnapshotSetup, folder: str) -> GitState needs { std.sys.Process } {
+    if git_value(setup, folder, ["rev-parse", "--is-inside-work-tree"]) != "true" { return GitState {} }
+    let state = GitState { is_repo: true, has_origin: has_remote(setup, folder, "origin") }
+    let status = local_status(setup, folder) catch {
+        e => {
+            state.error = e.message.clone()
+            return state
+        }
+    }
+    state.status = .Some(status)
+    state
+}
+
+fn read_git_state(setup: SnapshotSetup, folder: str, fetch: bool) -> GitState needs { std.sys.Process, std.sys.Fs } {
+    if fetch { fetch_upstream(setup, folder) }
+    let state = local_git_state(setup, folder)
+    let .Some(status) = state.status.clone() else { return state }
+    if status.branch is .Some(branch) && !primary_remote(setup, folder).is_empty() {
+        // Without `gh` or a GitHub remote there is none to show.
+        let all = find_pull_requests(setup, folder, branch_head(setup, folder, branch, status.upstream), "all") catch { _ => [] }
+        status.pr = latest_pull_request(all)
+        if (branch == "main" || branch == "master") && status.open_pr().is_none() { status.pr = .None }
+    }
+    state.status = .Some(status)
+    state
+}
+
+// --- The steps of an action ---
+
+/// Run `git commit` and pass on what its hooks print.
+fn commit_with_progress(
+    setup: SnapshotSetup, folder: str, args: Vec<str>, reports: std.sync.Channel<GitReport>,
+) needs { std.sys.Process, std.sys.Clock } fails { SnapshotError } {
+    let command = std.sys.command("git")
+    command.args = args.clone()
+    command.cwd = folder.clone()
+    command.env = .Some(setup.env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .MergeStdout
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        e => fail SnapshotError { message: "Could not start git: ${e.kind.message()}" }
+    }
+    let output = std.bytes.Bytes.new()
+    let ended = false
+    let shown = ""
+    let started = std.sys.Clock.now()
+    while !ended && std.sys.Clock.now() - started < GIT_COMMIT_NS {
+        try {
+            if child.read_stdout_within(mut output, PROGRESS_EVERY_NS)? == 0 { ended = true }
+        } catch {
+            // Anything but a pause means that the read failed or the app is quitting.
+            e => if e.kind != .TimedOut { break }
+        }
+        output.consume(sub_sat(output.len(), CLONE_OUTPUT_BYTES))
+        let line = last_line(std.text.from_utf8_lossy(output.view_of()))
+        if !ended && !line.is_empty() && line != shown {
+            let _ = reports.send(.Progress(line.clone()))
+            shown = line
+        }
+    }
+    if !ended {
+        std.sys.IoChild.abort(move child)
+        fail SnapshotError { message: "git commit did not finish. The changes are still there, staged." }
+    }
+    let ok = try { std.sys.IoChild.close_exit(move child)? == .Code { code: 0 } } catch { _ => false }
+    if !ok {
+        let said = clone_error(std.text.from_utf8_lossy(output.view_of()))
+        fail SnapshotError { message: if said.is_empty() { "git commit failed" } else { said } }
+    }
+}
+
+fn text_request(setup: SnapshotSetup, folder: str, text: backend.CliSetup, model: str) -> backend.TextGeneration fails { SnapshotError } {
+    let temp_dir = std.path.parent_in(std.path.host_flavor(), setup.dir) catch { _ => fail SnapshotError { message: "There is no data directory" } }
+    backend.TextGeneration { setup: text.clone(), model: model.clone(), cwd: folder.clone(), temp_dir }
+}
+
+/// Stage everything and commit it with a message by Codex. Returns the commit, or empty if nothing changed.
+fn commit_all(
+    setup: SnapshotSetup, folder: str, text: backend.CliSetup, model: str, reports: std.sync.Channel<GitReport>,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let _ = reports.send(.Progress("Generating commit message..."))
+    let _ = git_said(setup, folder, ["add", "-A"], GIT_NETWORK_NS)?
+    let files = git_said(setup, folder, ["diff", "--cached", "--name-status"], GIT_STATUS_NS)?.trim().clone()
+    if files.is_empty() { return "" }
+    let patch = git_said(setup, folder, ["diff", "--cached", "--no-ext-diff", "--patch", "--minimal"], GIT_STATUS_NS)?
+    let request = text_request(setup, folder, text, model)?
+    let message = backend.generate_commit_message(request, head_branch(setup, folder), files, patch) catch {
+        e => fail SnapshotError { message: e.message.clone() }
+    }
+    let _ = reports.send(.Progress("Committing..."))
+    let args: Vec<str> = ["commit", "-m", message.subject.clone()]
+    if !message.body.trim().is_empty() {
+        args.push("-m")
+        args.push(message.body.trim().clone())
+    }
+    commit_with_progress(setup, folder, args, reports)?
+    git_said(setup, folder, ["rev-parse", "HEAD"], GIT_STATUS_NS)?.trim().clone()
+}
+
+/// Push the current branch to the one it follows, or make that one. Returns whether there was anything to push.
+fn push_branch(setup: SnapshotSetup, folder: str) -> bool needs { std.sys.Process } fails { SnapshotError } {
+    fetch_upstream(setup, folder)
+    let status = local_status(setup, folder)?
+    let .Some(branch) = status.branch.clone() else { fail SnapshotError { message: "Cannot push from detached HEAD." } }
+    if status.upstream.is_some() {
+        if status.ahead == 0 && status.behind == 0 && !git_value(setup, folder, ["rev-parse", "-q", "--verify", "@{upstream}"]).is_empty() { return false }
+        let .Some(upstream) = tracked_branch(setup, folder, branch) else {
+            fail SnapshotError { message: "${plain(branch)} follows a local branch. Set a remote one before pushing." }
+        }
+        let _ = git_said(setup, folder, ["push", "--", upstream.remote.clone(), "HEAD:${upstream.ref}"], GIT_NETWORK_NS)?
+        return true
+    }
+    let remote = push_remote(setup, folder, branch)
+    if status.ahead == 0 && !base_branch(setup, folder, branch).is_empty() {
+        if remote.is_empty() || ref_exists(setup, folder, "refs/remotes/$remote/$branch") { return false }
+    }
+    if remote.is_empty() { fail SnapshotError { message: "Cannot push because no git remote is configured for this repository." } }
+    let _ = git_said(setup, folder, ["push", "-u", "--", remote, "HEAD:refs/heads/$branch"], GIT_NETWORK_NS)?
+    true
+}
+
+/// The branch on the host that a pull request goes into.
+fn pull_request_base(setup: SnapshotSetup, folder: str, branch: str, upstream: str, head: PrHead) -> str needs { std.sys.Process, std.sys.Fs } {
+    let configured = git_value(setup, folder, ["config", "--get", "branch.$branch.gh-merge-base"])
+    if !configured.is_empty() { return configured }
+    if !head.from_fork && !upstream.is_empty() && upstream != branch { return upstream.clone() }
+    let known = host_said(setup, folder, "gh", ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"]) catch { _ => "" }
+    if known.trim().is_empty() { "main" } else { known.trim().clone() }
+}
+
+/// Open a pull request for the pushed branch unless there is one. Returns its number when `gh` lists it.
+fn open_pull_request(
+    setup: SnapshotSetup, folder: str, text: backend.CliSetup, model: str,
+) -> Option<u64> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let status = local_status(setup, folder)?
+    let .Some(branch) = status.branch.clone() else { fail SnapshotError { message: "Cannot create a pull request from detached HEAD." } }
+    if status.upstream.is_none() { fail SnapshotError { message: "Current branch has not been pushed. Push before creating a PR." } }
+    let head = branch_head(setup, folder, branch, status.upstream)
+    let open = find_pull_requests(setup, folder, head, "open")?
+    if !open.is_empty() { return .Some(open[0].number) }
+
+    let base = pull_request_base(setup, folder, branch, head.branch, head)
+    // The base may only be known from the remote.
+    let remote = primary_remote(setup, folder)
+    let from = if ref_exists(setup, folder, "refs/remotes/$remote/$base") { "refs/remotes/$remote/$base" } else { "refs/heads/$base" }
+    let range = "$from..HEAD"
+    let commits = git_said(setup, folder, ["log", "--oneline", range.clone()], GIT_STATUS_NS)?
+    let stat = git_said(setup, folder, ["diff", "--stat", range.clone()], GIT_STATUS_NS)?
+    let patch = git_said(setup, folder, ["diff", "--no-ext-diff", "--patch", "--minimal", range], GIT_STATUS_NS)?
+    let request = text_request(setup, folder, text, model)?
+    let body_path = std.path.join(request.temp_dir, "pr-body-${std.sys.Clock.now()}.md")
+    let written = backend.generate_pull_request(request, base, head.branch, commits, stat, patch) catch {
+        e => fail SnapshotError { message: e.message.clone() }
+    }
+    std.sys.Fs.write(body_path, std.bytes.of_str(written.body)) catch {
+        e => fail SnapshotError { message: "Failed to write the pull request body: ${e.kind.message()}" }
+    }
+    let made = try host_said(setup, folder, "gh", [
+        "pr", "create", "--base", base, "--head", head.preferred.clone(), "--title", written.title.clone(), "--body-file", body_path.clone(),
+    ])
+    std.sys.Fs.remove(body_path) catch { _ => () }
+    if made is .Err(SnapshotError { message }) { fail SnapshotError { message: message.clone() } }
+    let now_open = find_pull_requests(setup, folder, head, "open") catch { _ => [] }
+    if now_open.is_empty() { .None } else { .Some(now_open[0].number) }
+}
+
+/// Commit, then push and open a pull request as far as `action` goes. Returns the line for the status.
+fn run_git_action(
+    setup: SnapshotSetup, folder: str, action: GitAction, text: backend.CliSetup, model: str, reports: std.sync.Channel<GitReport>,
+) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    if action != .Commit && head_branch(setup, folder).is_none() { fail SnapshotError { message: "Cannot push from detached HEAD." } }
+    let commit = commit_all(setup, folder, text, model, reports)?
+    if action == .Commit { return action_summary(action, commit, false, .None) }
+    let _ = reports.send(.Progress("Pushing..."))
+    let pushed = push_branch(setup, folder)?
+    if action == .CommitPush { return action_summary(action, commit, pushed, .None) }
+    let _ = reports.send(.Progress("Creating PR..."))
+    let number = open_pull_request(setup, folder, text, model)?
+    action_summary(action, commit, pushed, .Some(number))
+}
+
+fn pull_branch(setup: SnapshotSetup, folder: str) -> str needs { std.sys.Process } fails { SnapshotError } {
+    let status = local_status(setup, folder)?
+    if status.branch.is_none() { fail SnapshotError { message: "Cannot pull from detached HEAD." } }
+    if status.upstream.is_none() { fail SnapshotError { message: "Current branch has no upstream configured. Push with upstream first." } }
+    let before = git_value(setup, folder, ["rev-parse", "HEAD"])
+    // `--no-rebase` and `--no-autostash` keep the user's settings from rewriting commits or moving changes.
+    let _ = git_said(setup, folder, ["pull", "--ff-only", "--no-rebase", "--no-autostash"], GIT_NETWORK_NS)?
+    if git_value(setup, folder, ["rev-parse", "HEAD"]) == before { "Already up to date" } else { "Pulled" }
+}
+
+/// Add `url` as a remote unless there is one for it, and return its name. An existing remote is kept.
+fn ensure_remote(setup: SnapshotSetup, folder: str, preferred: str, url: str) -> str needs { std.sys.Process } fails { SnapshotError } {
+    let remotes = parse_remotes(git_said(setup, folder, ["remote", "-v"], GIT_STATUS_NS)?)
+    for r in remotes { if same_remote(r.1, url) { return r.0.clone() } }
+    let wanted = remote_name(preferred)
+    let name = wanted.clone()
+    let suffix: u64 = 0
+    while remotes.any({ r => r.0 == name }) {
+        suffix += 1
+        name = "$wanted-$suffix"
+    }
+    let _ = git_said(setup, folder, ["remote", "add", "--", name.clone(), url.clone()], GIT_STATUS_NS)?
+    name
+}
+
+/// Make the repository on its host, add it as a remote, and push the current branch if it has commits.
+fn publish(setup: SnapshotSetup, folder: str, request: PublishRequest) -> str needs { std.sys.Process, std.sys.Fs, http.Client } fails { SnapshotError } {
+    let made = create_host_repository(setup, folder, request)?
+    let name = plain(made.name)
+    let pushed = try {
+        let url = if request.https { made.url.clone() } else { made.ssh_url.clone() }
+        let safe = clone_url(url) catch { e => fail SnapshotError { message: e.message.clone() } }
+        let remote = ensure_remote(setup, folder, request.remote, safe)?
+        if git_value(setup, folder, ["rev-parse", "-q", "--verify", "HEAD"]).is_empty() { return "Created $name; remote $remote added" }
+        let branch = head_branch(setup, folder) ?? "main"
+        let _ = git_said(setup, folder, ["push", "-u", "--", remote, "HEAD:refs/heads/$branch"], GIT_NETWORK_NS)?
+        "Published $name on ${plain(branch)}"
+    }
+    match pushed {
+        .Ok(text) => text.clone()
+        // The repository exists by now; a second /publish would fail on that.
+        .Err(SnapshotError { message }) => fail SnapshotError { message: "Created $name, but could not push to it: $message" }
+    }
+}
+
+/// Do git jobs until `jobs` closes, one at a time.
+fn run_git_jobs(setup: SnapshotSetup, jobs: std.sync.Channel<GitJob>, reports: std.sync.Channel<GitReport>) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client,
+} {
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        let _ = reports.send(answer_git_job(setup, job, reports))
+    }
+}
+
+fn answer_git_job(setup: SnapshotSetup, job: GitJob, reports: std.sync.Channel<GitReport>) -> GitReport needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client,
+} {
+    match job {
+        .Status { id, folder, fetch, early } => {
+            let path = absolute_path(folder, setup.base, setup.home)
+            if early { let _ = reports.send(.Status { id, folder: folder.clone(), state: local_git_state(setup, path), last: false }) }
+            .Status { id, folder: folder.clone(), state: read_git_state(setup, path, fetch), last: true }
+        }
+        .Act { folder, action, text, model } => {
+            let said = try run_git_action(setup, absolute_path(folder, setup.base, setup.home), action, text, model, reports)
+            .Done(git_outcome(said))
+        }
+        .Pull { folder } => {
+            let said = try pull_branch(setup, absolute_path(folder, setup.base, setup.home))
+            .Done(git_outcome(said))
+        }
+        .Publish { folder, request } => {
+            let said = try publish(setup, absolute_path(folder, setup.base, setup.home), request)
+            .Done(git_outcome(said))
+        }
+        .FindClone { folder, request } => {
+            let found = try find_host_repository(setup, absolute_path(folder, setup.base, setup.home), request.host, request.repository)
+            match found {
+                .Ok(r) => .CloneFound { url: if request.https { r.url.clone() } else { r.ssh_url.clone() }, folder: request.folder.clone() }
+                .Err(SnapshotError { message }) => .Done("⚠ ${plain(message)}")
+            }
+        }
+        .OpenUrl { folder, url } => {
+            let said = try open_url(setup, absolute_path(folder, setup.base, setup.home), url)
+            .Said(if said is .Err(SnapshotError { message }) { "⚠ ${plain(message)}" } else { "Opened PR" })
+        }
+    }
+}
+
+fn git_outcome(said: Result<str, SnapshotError>) -> str {
+    match said {
+        .Ok(text) => text.clone()
+        .Err(e) => "⚠ ${plain(e.message)}"
+    }
+}
