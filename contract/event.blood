@@ -1,0 +1,341 @@
+// Domain events: what happened, as stored in `orchestration_events` and pushed to clients.
+// Ported from t1code `packages/contracts/src/orchestration.ts`.
+namespace contract
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ProjectCreated {
+    pub project_id: str,
+    pub title: str,
+    pub workspace_root: str,
+    pub default_model: Option<str>,
+    pub scripts: Vec<ProjectScript>,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+/// A field that is absent is unchanged. A field that can also be cleared holds its JSON text: empty
+/// for absent, `null` for cleared (see `patched`).
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ProjectMetaUpdated {
+    pub project_id: str,
+    @std.Json(omit_empty) pub title: Option<str> = .None,
+    @std.Json(omit_empty) pub workspace_root: Option<str> = .None,
+    @std.Json(raw, omit_empty) pub default_model: str = "",
+    @std.Json(omit_empty) pub scripts: Option<Vec<ProjectScript>> = .None,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ProjectDeleted { pub project_id: str, pub deleted_at: str }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadCreated {
+    pub thread_id: str,
+    pub project_id: str,
+    pub title: str,
+    pub model: str,
+    pub runtime_mode: RuntimeMode = .FullAccess,
+    pub interaction_mode: InteractionMode = .Default,
+    pub branch: Option<str>,
+    pub worktree_path: Option<str>,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadDeleted { pub thread_id: str, pub deleted_at: str }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadArchived { pub thread_id: str, pub archived_at: str, pub updated_at: str }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadUnarchived { pub thread_id: str, pub updated_at: str }
+
+/// See `ProjectMetaUpdated` for `branch` and `worktree_path`.
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadMetaUpdated {
+    pub thread_id: str,
+    @std.Json(omit_empty) pub title: Option<str> = .None,
+    @std.Json(omit_empty) pub model: Option<str> = .None,
+    @std.Json(raw, omit_empty) pub branch: str = "",
+    @std.Json(raw, omit_empty) pub worktree_path: str = "",
+    pub updated_at: str,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadRuntimeModeSet { pub thread_id: str, pub runtime_mode: RuntimeMode, pub updated_at: str }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadInteractionModeSet { pub thread_id: str, pub interaction_mode: InteractionMode = .Default, pub updated_at: str }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadMessageSent {
+    pub thread_id: str,
+    pub message_id: str,
+    pub role: MessageRole,
+    pub text: str,
+    @std.Json(omit_empty) pub attachments: Option<Vec<Attachment>> = .None,
+    pub turn_id: Option<str>,
+    pub streaming: bool,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+/// The three options of a turn are kept as JSON text: only the provider reactor looks inside.
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadTurnStartRequested {
+    pub thread_id: str,
+    pub message_id: str,
+    @std.Json(omit_empty) pub provider: Option<str> = .None,
+    @std.Json(raw, omit_empty) pub model_selection: str = "",
+    @std.Json(omit_empty) pub model: Option<str> = .None,
+    @std.Json(raw, omit_empty) pub model_options: str = "",
+    @std.Json(raw, omit_empty) pub provider_options: str = "",
+    @std.Json(omit_empty) pub assistant_delivery_mode: Option<str> = .None,
+    pub runtime_mode: RuntimeMode = .FullAccess,
+    pub interaction_mode: InteractionMode = .Default,
+    @std.Json(omit_empty) pub source_proposed_plan: Option<PlanReference> = .None,
+    pub created_at: str,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadTurnInterruptRequested {
+    pub thread_id: str,
+    @std.Json(omit_empty) pub turn_id: Option<str> = .None,
+    pub created_at: str,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadApprovalResponseRequested { pub thread_id: str, pub request_id: str, pub decision: str, pub created_at: str }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadUserInputResponseRequested {
+    pub thread_id: str,
+    pub request_id: str,
+    @std.Json(raw) pub answers: str,
+    pub created_at: str,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadCheckpointRevertRequested { pub thread_id: str, pub turn_count: u64, pub created_at: str }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadReverted { pub thread_id: str, pub turn_count: u64 }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadSessionStopRequested { pub thread_id: str, pub created_at: str }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadSessionSet { pub thread_id: str, pub session: Session }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadProposedPlanUpserted { pub thread_id: str, pub proposed_plan: ProposedPlan }
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadTurnDiffCompleted {
+    pub thread_id: str,
+    pub turn_id: str,
+    pub checkpoint_turn_count: u64,
+    pub checkpoint_ref: str,
+    pub status: CheckpointStatus,
+    pub files: Vec<CheckpointFile>,
+    pub assistant_message_id: Option<str>,
+    pub completed_at: str,
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct ThreadActivityAppended { pub thread_id: str, pub activity: Activity }
+
+@derive(Eq, Show)
+pub enum EventPayload {
+    ProjectCreated(ProjectCreated),
+    ProjectMetaUpdated(ProjectMetaUpdated),
+    ProjectDeleted(ProjectDeleted),
+    ThreadCreated(ThreadCreated),
+    ThreadDeleted(ThreadDeleted),
+    ThreadArchived(ThreadArchived),
+    ThreadUnarchived(ThreadUnarchived),
+    ThreadMetaUpdated(ThreadMetaUpdated),
+    ThreadRuntimeModeSet(ThreadRuntimeModeSet),
+    ThreadInteractionModeSet(ThreadInteractionModeSet),
+    ThreadMessageSent(ThreadMessageSent),
+    ThreadTurnStartRequested(ThreadTurnStartRequested),
+    ThreadTurnInterruptRequested(ThreadTurnInterruptRequested),
+    ThreadApprovalResponseRequested(ThreadApprovalResponseRequested),
+    ThreadUserInputResponseRequested(ThreadUserInputResponseRequested),
+    ThreadCheckpointRevertRequested(ThreadCheckpointRevertRequested),
+    ThreadReverted(ThreadReverted),
+    ThreadSessionStopRequested(ThreadSessionStopRequested),
+    ThreadSessionSet(ThreadSessionSet),
+    ThreadProposedPlanUpserted(ThreadProposedPlanUpserted),
+    ThreadTurnDiffCompleted(ThreadTurnDiffCompleted),
+    ThreadActivityAppended(ThreadActivityAppended),
+}
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct EventMetadata {
+    @std.Json(omit_empty) pub provider_turn_id: Option<str> = .None,
+    @std.Json(omit_empty) pub provider_item_id: Option<str> = .None,
+    @std.Json(omit_empty) pub adapter_key: Option<str> = .None,
+    @std.Json(omit_empty) pub request_id: Option<str> = .None,
+    @std.Json(omit_empty) pub ingested_at: Option<str> = .None,
+}
+
+/// An event with its place in the log. `sequence` is 0 until it is stored.
+@derive(Eq, Show)
+pub struct Event {
+    pub sequence: u64 = 0,
+    pub event_id: str,
+    /// `project` or `thread`.
+    pub aggregate_kind: str,
+    pub aggregate_id: str,
+    pub occurred_at: str,
+    pub command_id: Option<str>,
+    pub causation_event_id: Option<str> = .None,
+    pub correlation_id: Option<str> = .None,
+    pub metadata: EventMetadata = EventMetadata {},
+    pub payload: EventPayload,
+}
+
+/// How an event is written in JSON; its payload is JSON text already.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct WireEvent {
+    sequence: u64,
+    event_id: str,
+    aggregate_kind: str,
+    aggregate_id: str,
+    occurred_at: str,
+    command_id: Option<str>,
+    causation_event_id: Option<str>,
+    correlation_id: Option<str>,
+    metadata: EventMetadata = EventMetadata {},
+    @std.Json(rename: "type") kind: str,
+    @std.Json(raw) payload: str,
+}
+
+/// The name of the event's type on the wire and in the database.
+pub fn EventPayload.kind(p: EventPayload) -> str {
+    match p {
+        .ProjectCreated(_) => "project.created"
+        .ProjectMetaUpdated(_) => "project.meta-updated"
+        .ProjectDeleted(_) => "project.deleted"
+        .ThreadCreated(_) => "thread.created"
+        .ThreadDeleted(_) => "thread.deleted"
+        .ThreadArchived(_) => "thread.archived"
+        .ThreadUnarchived(_) => "thread.unarchived"
+        .ThreadMetaUpdated(_) => "thread.meta-updated"
+        .ThreadRuntimeModeSet(_) => "thread.runtime-mode-set"
+        .ThreadInteractionModeSet(_) => "thread.interaction-mode-set"
+        .ThreadMessageSent(_) => "thread.message-sent"
+        .ThreadTurnStartRequested(_) => "thread.turn-start-requested"
+        .ThreadTurnInterruptRequested(_) => "thread.turn-interrupt-requested"
+        .ThreadApprovalResponseRequested(_) => "thread.approval-response-requested"
+        .ThreadUserInputResponseRequested(_) => "thread.user-input-response-requested"
+        .ThreadCheckpointRevertRequested(_) => "thread.checkpoint-revert-requested"
+        .ThreadReverted(_) => "thread.reverted"
+        .ThreadSessionStopRequested(_) => "thread.session-stop-requested"
+        .ThreadSessionSet(_) => "thread.session-set"
+        .ThreadProposedPlanUpserted(_) => "thread.proposed-plan-upserted"
+        .ThreadTurnDiffCompleted(_) => "thread.turn-diff-completed"
+        .ThreadActivityAppended(_) => "thread.activity-appended"
+    }
+}
+
+pub fn EventPayload.encode(p: EventPayload) -> str {
+    match p {
+        .ProjectCreated(x) => std.json.encode(x)
+        .ProjectMetaUpdated(x) => std.json.encode(x)
+        .ProjectDeleted(x) => std.json.encode(x)
+        .ThreadCreated(x) => std.json.encode(x)
+        .ThreadDeleted(x) => std.json.encode(x)
+        .ThreadArchived(x) => std.json.encode(x)
+        .ThreadUnarchived(x) => std.json.encode(x)
+        .ThreadMetaUpdated(x) => std.json.encode(x)
+        .ThreadRuntimeModeSet(x) => std.json.encode(x)
+        .ThreadInteractionModeSet(x) => std.json.encode(x)
+        .ThreadMessageSent(x) => std.json.encode(x)
+        .ThreadTurnStartRequested(x) => std.json.encode(x)
+        .ThreadTurnInterruptRequested(x) => std.json.encode(x)
+        .ThreadApprovalResponseRequested(x) => std.json.encode(x)
+        .ThreadUserInputResponseRequested(x) => std.json.encode(x)
+        .ThreadCheckpointRevertRequested(x) => std.json.encode(x)
+        .ThreadReverted(x) => std.json.encode(x)
+        .ThreadSessionStopRequested(x) => std.json.encode(x)
+        .ThreadSessionSet(x) => std.json.encode(x)
+        .ThreadProposedPlanUpserted(x) => std.json.encode(x)
+        .ThreadTurnDiffCompleted(x) => std.json.encode(x)
+        .ThreadActivityAppended(x) => std.json.encode(x)
+    }
+}
+
+/// The payload of an event of type `kind`. `.None` for a type this version does not know.
+pub fn decode_payload(kind: str, json: str) -> Option<EventPayload> fails { std.json.Bad } {
+    let payload: EventPayload = match kind {
+        "project.created" => .ProjectCreated(std.json.decode(json)?)
+        "project.meta-updated" => .ProjectMetaUpdated(std.json.decode(json)?)
+        "project.deleted" => .ProjectDeleted(std.json.decode(json)?)
+        "thread.created" => .ThreadCreated(std.json.decode(json)?)
+        "thread.deleted" => .ThreadDeleted(std.json.decode(json)?)
+        "thread.archived" => .ThreadArchived(std.json.decode(json)?)
+        "thread.unarchived" => .ThreadUnarchived(std.json.decode(json)?)
+        "thread.meta-updated" => .ThreadMetaUpdated(std.json.decode(json)?)
+        "thread.runtime-mode-set" => .ThreadRuntimeModeSet(std.json.decode(json)?)
+        "thread.interaction-mode-set" => .ThreadInteractionModeSet(std.json.decode(json)?)
+        "thread.message-sent" => .ThreadMessageSent(std.json.decode(json)?)
+        "thread.turn-start-requested" => .ThreadTurnStartRequested(std.json.decode(json)?)
+        "thread.turn-interrupt-requested" => .ThreadTurnInterruptRequested(std.json.decode(json)?)
+        "thread.approval-response-requested" => .ThreadApprovalResponseRequested(std.json.decode(json)?)
+        "thread.user-input-response-requested" => .ThreadUserInputResponseRequested(std.json.decode(json)?)
+        "thread.checkpoint-revert-requested" => .ThreadCheckpointRevertRequested(std.json.decode(json)?)
+        "thread.reverted" => .ThreadReverted(std.json.decode(json)?)
+        "thread.session-stop-requested" => .ThreadSessionStopRequested(std.json.decode(json)?)
+        "thread.session-set" => .ThreadSessionSet(std.json.decode(json)?)
+        "thread.proposed-plan-upserted" => .ThreadProposedPlanUpserted(std.json.decode(json)?)
+        "thread.turn-diff-completed" => .ThreadTurnDiffCompleted(std.json.decode(json)?)
+        "thread.activity-appended" => .ThreadActivityAppended(std.json.decode(json)?)
+        _ => return .None
+    }
+    .Some(payload)
+}
+
+/// The event as clients get it. `payload` is `e.payload.encode()`, which the caller also stores.
+pub fn Event.encode_with(e: Event, payload: str) -> str {
+    std.json.encode(WireEvent {
+        sequence: e.sequence,
+        event_id: e.event_id.clone(),
+        aggregate_kind: e.aggregate_kind.clone(),
+        aggregate_id: e.aggregate_id.clone(),
+        occurred_at: e.occurred_at.clone(),
+        command_id: e.command_id.clone(),
+        causation_event_id: e.causation_event_id.clone(),
+        correlation_id: e.correlation_id.clone(),
+        metadata: e.metadata.clone(),
+        kind: e.payload.kind(),
+        payload: payload.clone(),
+    })
+}
+
+/// Read an event back. `.None` for a type this version does not know.
+pub fn decode_event(json: str) -> Option<Event> fails { std.json.Bad } {
+    let wire: WireEvent = std.json.decode(json)?
+    let .Some(payload) = decode_payload(wire.kind, wire.payload)? else { return .None }
+    .Some(Event {
+        sequence: wire.sequence,
+        event_id: wire.event_id.clone(),
+        aggregate_kind: wire.aggregate_kind.clone(),
+        aggregate_id: wire.aggregate_id.clone(),
+        occurred_at: wire.occurred_at.clone(),
+        command_id: wire.command_id.clone(),
+        causation_event_id: wire.causation_event_id.clone(),
+        correlation_id: wire.correlation_id.clone(),
+        metadata: wire.metadata.clone(),
+        payload,
+    })
+}
+
+/// The new value of a field that can be cleared, from its JSON text in an update.
+pub fn patched(old: Option<str>, patch: str) -> Option<str> {
+    if patch.is_empty() { return old.clone() }
+    let text: Option<str> = std.json.decode(patch) catch { _ => return old.clone() }
+    text
+}
