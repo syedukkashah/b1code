@@ -31,19 +31,14 @@ enum HomeNews {
     Waiting { reason: str },
     /// Not connected, and trying again would not help.
     Failed { reason: str },
-    /// The project and the thread the server made for the current folder.
-    Welcome { project: Option<str>, thread: Option<str> },
     Snapshot(RemoteSnapshot),
     Changes(HomeChanges),
     /// The server carried out a command, or refused it with a reason.
     Done { command: str, problem: Option<str> },
-    /// The whole answer to a call, or why there is none.
-    Answer { tag: CallTag, answer: Result<str, str> },
-    Diff { id: u64, outcome: DiffOutcome },
 }
 
 /// A request that waits for its answer.
-enum HomeAsk { Snapshot, Command(str), Call(CallTag), Diff(u64) }
+enum HomeAsk { Snapshot, Command(str) }
 
 @derive(std.Json)
 struct HomeEnvelope {
@@ -53,9 +48,6 @@ struct HomeEnvelope {
     @std.Json(raw) data: str = "",
     @std.Json(raw) result: str = "",
 }
-
-@derive(std.Json) @std.Json(rename_all: "camelCase")
-struct HomeWelcome { bootstrap_project_id: Option<str> = .None, bootstrap_thread_id: Option<str> = .None }
 
 struct HomeFeed {
     /// The folder with the server's images.
@@ -104,17 +96,11 @@ fn HomeFeed.receive(mut f: HomeFeed, text: str) -> Option<str> {
                 f.flush()
                 f.news.push(.Done { command, problem })
             }
-            .Call(tag) => f.news.push(.Answer { tag, answer: if problem is .Some(reason) { .Err(reason.clone()) } else { .Ok(text.clone()) } })
-            .Diff(number) => f.news.push(.Diff { id: number, outcome: read_diff_answer(text, problem) })
         }
         return .None
     }
     let channel = envelope.channel ?? ""
-    if channel == "server.welcome" {
-        let welcome: HomeWelcome = std.json.decode(envelope.data) catch { _ => HomeWelcome {} }
-        f.news.push(.Welcome { project: welcome.bootstrap_project_id, thread: welcome.bootstrap_thread_id })
-        return .Some(f.ask_snapshot())
-    }
+    if channel == server.SERVER_WELCOME { return .Some(f.ask_snapshot()) }
     if channel != DOMAIN_EVENT_CHANNEL { return .None }
     let decoded: Option<contract.Event> = contract.decode_event(envelope.data) catch { _ => .None }
     let .Some(event) = decoded else {

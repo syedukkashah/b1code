@@ -76,9 +76,11 @@ fn head_end(rx: [u8]) -> Option<u64> {
 }
 
 /// What came in. `parts` holds the start of a message sent in several frames.
-struct Incoming { parts: Vec<u8> = [], in_message: bool = false }
+///
+/// `masked` is how the other side must send: clients mask, servers do not.
+pub struct Incoming { priv parts: Vec<u8> = [], priv in_message: bool = false, priv masked: bool = true }
 
-enum FrameResult {
+pub enum FrameResult {
     Waiting,
     Message { text: str, used: u64 },
     /// Nothing to pass on; `reply` is a frame to send back, or empty.
@@ -86,14 +88,16 @@ enum FrameResult {
     Close,
 }
 
+/// For the client's side of a connection.
+pub fn Incoming.from_server() -> Incoming { Incoming { masked: false } }
+
 /// Read one frame at the start of `rx`.
-fn Incoming.read(mut i: Incoming, rx: [u8]) -> FrameResult {
+pub fn Incoming.read(mut i: Incoming, rx: [u8]) -> FrameResult {
     match http.ws_decode_frame(rx, MAX_MESSAGE_BYTES) {
         .Incomplete => .Waiting
         .TooLarge { .. } | .Malformed => .Close
         .Frame { frame, consumed } => {
-            // Clients must mask what they send.
-            if !frame.masked { return .Close }
+            if frame.masked != i.masked { return .Close }
             if frame.opcode == http.WS_OPCODE_PING {
                 return .Control { reply: http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload, .None), used: consumed }
             }

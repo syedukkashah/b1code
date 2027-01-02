@@ -13,6 +13,7 @@ const PS_ARGS: str = "pid=,ppid=,pgid=,stat=,pcpu=,rss=,etime=,command="
 
 pub shareable extern service OwnProcess {
     fn pid() -> u32 = "b1_own_pid"
+    fn path(mut into: [u8]) -> u64 = "b1_own_path"
     /// Interrupt or kill a process; Windows can only kill. Returns 0, or an error number.
     fn signal(pid: u32, kill: i32) -> i32 = "b1_signal"
 }

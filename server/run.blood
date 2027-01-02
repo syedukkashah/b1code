@@ -49,7 +49,8 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
     let raw = std.os.into_raw(move listener)
     let wakers = std.sync.Channel.new<std.sys.Waker>(1)
     defer wakers.close_drain(|move w: std.sys.Waker| { w.release() })
-    std.sys.Stdio.eprintln("listening on 127.0.0.1:$port")
+    // The app waits for this line (app/home_link.blood).
+    std.sys.Stdio.write_out("$LISTENING$port\n") catch { _ => () }
     let inbound = std.sync.Channel.unbounded<Inbound>()
     defer inbound.close_drain(|move _m: Inbound| ())
     let outbound = std.sync.Channel.unbounded<Vec<Outbound>>()

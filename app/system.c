@@ -32,6 +32,14 @@ int b1_clock_24h(void) {
 #ifdef _WIN32
 unsigned int b1_own_pid(void) { return GetCurrentProcessId(); }
 
+size_t b1_own_path(unsigned char *into, size_t room) {
+    WCHAR wide[32768];
+    DWORD n = GetModuleFileNameW(NULL, wide, 32768);
+    if (n == 0 || n >= 32768) return 0;
+    int got = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, (int)n, (char *)into, (int)room, NULL, NULL);
+    return got > 0 ? (size_t)got : 0;
+}
+
 int b1_signal(unsigned int pid, int kill_it) {
     (void)kill_it;
     HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
@@ -45,7 +53,24 @@ int b1_signal(unsigned int pid, int kill_it) {
 #include <signal.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <stdint.h>
+#include <string.h>
+#endif
+
 unsigned int b1_own_pid(void) { return (unsigned int)getpid(); }
+
+// The path of this executable in UTF-8, without a final zero. 0 if it is not known or has no room.
+size_t b1_own_path(unsigned char *into, size_t room) {
+#ifdef __APPLE__
+    uint32_t size = (uint32_t)room;
+    return _NSGetExecutablePath((char *)into, &size) == 0 ? strlen((char *)into) : 0;
+#else
+    ssize_t n = readlink("/proc/self/exe", (char *)into, room);
+    return n > 0 && (size_t)n < room ? (size_t)n : 0;
+#endif
+}
 
 int b1_signal(unsigned int pid, int kill_it) { return kill((pid_t)pid, kill_it ? SIGKILL : SIGINT) == 0 ? 0 : errno; }
 #endif

@@ -44,6 +44,9 @@ struct Capabilities { repository_identity: bool }
 @derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
 struct Environment { environment_id: str, label: str, platform: Platform, server_version: str, capabilities: Capabilities }
 
+/// What the server says once clients can connect, before the port.
+pub const LISTENING: str = "listening on 127.0.0.1:"
+
 /// Holds the token clients connect with, unless it is on the command line.
 pub const TOKEN_VARIABLE: str = "B1CODE_AUTH_TOKEN"
 

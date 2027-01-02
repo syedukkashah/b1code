@@ -12,6 +12,8 @@ struct RequestedApproval {
     @std.Json(omit_empty) request_kind: str,
     request_type: str,
     @std.Json(omit_empty) detail: str,
+    /// Not in t1code: the whole request where `detail` is cut short, so that nobody allows what they cannot see.
+    @std.Json(omit_empty) full_detail: str,
 }
 
 @derive(std.Json) @std.Json(rename_all: "camelCase")
@@ -173,6 +175,7 @@ fn Server.take_event(mut s: Server, i: u64, event: backend.ProviderEvent) needs 
             s.note(thread_id, turn, "approval", "approval.requested", title, std.json.encode(RequestedApproval {
                 request_id: request.id.clone(), request_kind: if request_type(kind) == "unknown" { "" } else { kind.clone() },
                 request_type: request_type(kind), detail: short_detail(summary),
+                full_detail: if short_detail(summary) == summary { "" } else { summary.clone() },
             }))
             s.turns[i].requests.push(request)
         }

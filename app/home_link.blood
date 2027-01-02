@@ -1,0 +1,335 @@
+// Starts b1code's own server, keeps it running and talks to it. Ported from t1code
+// `apps/tui/src/{serverSupervisor,snapshotRefresh}.ts`.
+//
+// The server is this executable with `serve`. Its token is new each time and is passed in the environment,
+// where other users cannot read it. Everything waits in one poller, so nothing here runs without news.
+namespace app
+
+const HOME_WAKE: u64 = 1
+const HOME_SOCKET: u64 = 2
+const HOME_READY_NS: u64 = 10_000_000_000
+const HOME_RESTART_NS: u64 = 750_000_000
+/// Starts in a row that may fail before the worker gives up.
+const HOME_TRIES: u64 = 5
+const HOME_MESSAGE_BYTES: u64 = 1_073_741_824
+
+enum HomeJob {
+    /// Carry out a command; `id` comes back with `HomeNews.Done`.
+    Command { id: str, text: str },
+    /// Ask for a snapshot.
+    Refresh,
+    Quit,
+}
+
+/// A server that somebody else started, for tests and debugging.
+struct HomeAttach { port: u16, token: str }
+
+struct HomeSetup {
+    program: str,
+    home_dir: str,
+    cwd: str,
+    env: Vec<(str, str)>,
+    images: str,
+    attach: Option<HomeAttach> = .None,
+}
+
+/// Why a connection ended.
+enum HomeEnd { Lost, Quit }
+
+fn variable(vars: Vec<(str, str)>, name: str) -> str {
+    for v in vars { if v.0 == name { return v.1.trim().clone() } }
+    ""
+}
+
+/// The server named by `B1CODE_TUI_ATTACH_ONLY`, `B1CODE_PORT` and `B1CODE_AUTH_TOKEN`, as in t1code.
+/// Only one on this computer: its token would cross the network in cleartext.
+fn attached_server(vars: Vec<(str, str)>) -> Result<Option<HomeAttach>, str> {
+    if !(variable(vars, "B1CODE_TUI_ATTACH_ONLY").lower() is "1" | "true" | "yes" | "on") { return .Ok(.None) }
+    let host = variable(vars, "B1CODE_HOST")
+    if !(host is "" | "127.0.0.1" | "localhost") { return .Err("B1CODE_TUI_ATTACH_ONLY works with 127.0.0.1 only; use /connect for other computers.") }
+    let port: u16 = std.json.decode(variable(vars, "B1CODE_PORT")) catch { _ => 0u16 }
+    if port == 0 { return .Err("B1CODE_TUI_ATTACH_ONLY requires a valid B1CODE_PORT.") }
+    let token = variable(vars, "B1CODE_AUTH_TOKEN")
+    if token.is_empty() { return .Err("B1CODE_TUI_ATTACH_ONLY requires B1CODE_AUTH_TOKEN.") }
+    .Ok(.Some(HomeAttach { port, token }))
+}
+
+/// How to start the server. It gets none of the variables that are meant for the app.
+fn server_command(setup: HomeSetup, port: u16, token: str) -> std.sys.Command {
+    let command = std.sys.command(setup.program)
+    command.args = ["serve", "--auto-bootstrap-project-from-cwd", "--host", "127.0.0.1", "--port", "$port", "--home-dir", setup.home_dir.clone()]
+    command.cwd = setup.cwd.clone()
+    let env: Vec<str> = []
+    for v in setup.env {
+        let name = v.0.upper()
+        if !name.starts_with("B1CODE_") && !name.starts_with("T1CODE_") && !name.starts_with("T3CODE_") { env.push("${v.0}=${v.1}") }
+    }
+    env.push("${server.TOKEN_VARIABLE}=$token")
+    command.env = .Some(env)
+    command
+}
+
+fn random_hex(count: u64) -> Option<str> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(count) catch { _ => return .None }
+    let digits = "0123456789abcdef"
+    let text = ""
+    for b in raw {
+        let (high, low) = (b.to_u64() / 16, b.to_u64() % 16)
+        text.push(digits[high..high + 1])
+        text.push(digits[low..low + 1])
+    }
+    .Some(text)
+}
+
+/// Where news goes, and how the UI learns of it.
+struct HomeOut { news: std.sync.Channel<HomeNews>, waker: terminal.Waker, events: std.sync.Channel<backend.ProviderEvent> }
+
+fn HomeOut.tell(o: HomeOut, move list: Vec<HomeNews>) needs { terminal.TermWakeSys } {
+    if list.is_empty() { return }
+    for news in move list { let _ = o.news.try_send(news) }
+    let _ = o.events.try_send(terminal_news())
+    let _ = o.waker.wake()
+}
+
+/// Keep a server running and stay connected until `.Quit`.
+fn run_home(setup: HomeSetup, jobs: std.sync.Channel<HomeJob>, wakers: std.sync.Channel<std.sys.Waker>, out: HomeOut) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, terminal.TermWakeSys, std.tasks.Tasks,
+} {
+    let poller = std.sys.Poll.open() catch { _ => {
+        wakers.close()
+        return out.tell([.Failed { reason: "the system gave no poller" }])
+    } }
+    defer { std.sys.Poll.close(mut poller) catch { _ => () } }
+    let waker = poller.waker(std.sys.Token { raw: HOME_WAKE }) catch { _ => {
+        wakers.close()
+        return out.tell([.Failed { reason: "the system gave no poller" }])
+    } }
+    match wakers.try_send(move waker) {
+        .Ok(_) => ()
+        .Err(refused) => match move refused { .Full { item } => item.release(), .Closed { item } => item.release() }
+    }
+    if setup.attach is .Some(server) {
+        loop {
+            if talk_home(server.port, server.token, setup.images, mut poller, jobs, out) is .Quit { return }
+            out.tell([.Waiting { reason: "the connection to the server was lost" }])
+            if rest_home(mut poller, jobs, out) is .Quit { return }
+        }
+    }
+    let port: u16 = 0
+    let failures: u64 = 0
+    loop {
+        let run = serve_once(setup, mut port, mut poller, jobs, out)
+        match run {
+            .Quit => return
+            // A server that ran may also have ended for good, but then starting it again will tell.
+            .Ended => failures = 0
+            .Failed(_) => {
+                failures += 1
+                // Another program may have taken the port.
+                port = 0
+            }
+        }
+        let reason = if run is .Failed(said) { said.clone() } else { "the server stopped" }
+        if failures >= HOME_TRIES { return out.tell([.Failed { reason }]) }
+        out.tell([.Waiting { reason }])
+        if rest_home(mut poller, jobs, out) is .Quit { return }
+    }
+}
+
+enum ServerRun { Quit, Ended, Failed(str) }
+
+/// Start the server and talk to it until it ends. `port` is the one to use, 0 for any, and becomes the one it had.
+fn serve_once(setup: HomeSetup, mut port: u16, mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, out: HomeOut) -> ServerRun needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, terminal.TermWakeSys,
+} {
+    let token = random_hex(16) ?? return .Failed("the system gave no random numbers")
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    let child = std.sys.spawn_io(server_command(setup, port, token), options) catch { e => return .Failed("it cannot be started: ${e.kind.message()}") }
+    let said = ""
+    let found = read_port(mut child, mut said)
+    if found == 0 {
+        std.sys.IoChild.abort(move child)
+        return .Failed(if said.is_empty() { "it did not start in time" } else { said })
+    }
+    port = found
+    let tries: u64 = 0
+    loop {
+        if talk_home(port, token, setup.images, mut poller, jobs, out) is .Quit {
+            std.sys.IoChild.abort(move child)
+            return .Quit
+        }
+        // Connect again if only the connection was lost.
+        tries += 1
+        let ended = child.wait_within(20_000_000) catch { _ => .None }
+        if ended.is_some() || tries >= HOME_TRIES { break }
+    }
+    std.sys.IoChild.abort(move child)
+    .Ended
+}
+
+/// Wait until the server tells its port. 0 if it does not; then `said` is what it said instead.
+fn read_port(mut child: std.sys.IoChild, mut said: str) -> u16 needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + HOME_READY_NS
+    let output = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return 0 }
+        let got = child.read_stdout_within(mut output, until - now) catch { _ => return 0 }
+        let text = std.text.from_utf8_lossy(output.view_of())
+        if (try text.find(server.LISTENING)) is .Ok(at) && text[at..].contains("\n") {
+            let rest = text[at + server.LISTENING.len()..]
+            return std.json.decode(rest[0..rest.find("\n") ?? 0].trim()) catch { _ => 0u16 }
+        }
+        if got == 0 { break }
+    }
+    let problem = std.bytes.Bytes.new()
+    while problem.len() < 4096 { if (child.read_stderr_within(mut problem, 200_000_000) catch { _ => 0u64 }) == 0 { break } }
+    said = std.text.from_utf8_lossy(problem.view_of()).trim().clone()
+    0
+}
+
+/// Wait before the next start, without leaving requests unanswered.
+fn rest_home(mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, out: HomeOut) -> HomeEnd needs { std.sys.Poll, std.sys.Clock, terminal.TermWakeSys } {
+    let until = std.sys.Clock.now() + HOME_RESTART_NS
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        while jobs.try_recv() is .Ok(job) {
+            if job is .Quit { return .Quit }
+            out.tell(refuse_job(job))
+        }
+        let now = std.sys.Clock.now()
+        if now >= until { return .Lost }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(until - now)) catch { _ => return .Lost }
+    }
+}
+
+fn refuse_job(job: HomeJob) -> Vec<HomeNews> {
+    let reason = "not connected to b1code's server"
+    match job {
+        .Command { id, .. } => [.Done { command: id.clone(), problem: .Some(reason) }]
+        .Refresh | .Quit => []
+    }
+}
+
+/// An open connection.
+struct HomeSocket {
+    fd: i32,
+    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
+    incoming: server.Incoming = server.Incoming.from_server(),
+    open: bool = false,
+    gone: bool = false,
+    waits: bool = false,
+}
+
+/// Connect and exchange messages until the connection ends.
+fn talk_home(port: u16, token: str, images: str, mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, out: HomeOut) -> HomeEnd needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, terminal.TermWakeSys,
+} {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch { _ => return .Lost }
+    let feed = HomeFeed { images: images.clone() }
+    let end = HomeEnd.Lost
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: HOME_SOCKET }, std.sys.Interest.of(.Readable))?
+        let socket = HomeSocket { fd: fd.borrow().raw_fd() }
+        let key = std.enc.base64_str(std.sys.Random.bytes(16)?.view_of(), .Standard)
+        socket.tx.push_str("GET /?token=$token HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        end = exchange_home(mut socket, key, mut feed, mut poller, jobs, out)?
+        std.sys.Poll.deregister(mut poller, socket.fd)?
+    } catch { _ => () }
+    std.sys.Net.close_quiet(move fd)
+    for asked in feed.asked {
+        match asked.1 {
+            .Snapshot => ()
+            .Command(id) => feed.news.push(.Done { command: id.clone(), problem: .Some("the connection ended before the server confirmed it") })
+        }
+    }
+    out.tell(std.mem.take(mut feed.news))
+    end
+}
+
+fn exchange_home(mut socket: HomeSocket, key: str, mut feed: HomeFeed, mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, out: HomeOut) -> HomeEnd needs {
+    std.sys.Net, std.sys.Poll, std.sys.Random, terminal.TermWakeSys,
+} fails { std.sys.IoError, std.os.Errno } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        socket.flush(mut poller)
+        if socket.gone { return .Lost }
+        std.sys.Poll.wait(mut poller, mut events, .None)?
+        socket.fill()
+        if !socket.open {
+            let text = std.text.from_utf8_lossy(socket.rx.view_of())
+            if (try text.find("\r\n\r\n")) is .Ok(end) {
+                let head = text[0..end].clone()
+                if !head.starts_with("HTTP/1.1 101 ") || !head.contains(http.websocket_accept_key(key)) { return .Lost }
+                socket.rx.consume(end + 4)
+                socket.open = true
+                feed.news.push(.Online)
+            }
+        }
+        if socket.open {
+            let at: u64 = 0
+            loop {
+                match socket.incoming.read(socket.rx.view_range(at, socket.rx.len())) {
+                    .Waiting => break
+                    .Close => { socket.gone = true; break }
+                    .Message { text, used } => {
+                        at += used
+                        if feed.receive(text) is .Some(request) { socket.send(request)? }
+                    }
+                    .Control { used, .. } => at += used
+                }
+            }
+            socket.rx.consume(at)
+            // A job waits here until the connection is ready for it.
+            while jobs.try_recv() is .Ok(job) {
+                match job {
+                    .Command { id, text } => socket.send(feed.ask(.Command(id.clone()), "{\"_tag\":\"orchestration.dispatchCommand\",\"command\":$text}"))?
+                    .Refresh => socket.send(feed.ask_snapshot())?
+                    .Quit => return .Quit
+                }
+            }
+        }
+        feed.flush()
+        out.tell(std.mem.replace(mut feed.news, []))
+    }
+}
+
+fn HomeSocket.send(mut s: HomeSocket, text: str) needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(4)?
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_TEXT, text, .Some([raw[0], raw[1], raw[2], raw[3]]))
+}
+
+/// Take in what arrived.
+fn HomeSocket.fill(mut s: HomeSocket) needs { std.sys.Net } {
+    let fd = std.os.from_raw(s.fd)
+    while s.rx.len() <= HOME_MESSAGE_BYTES {
+        let n = std.sys.Net.recv(fd, mut s.rx) catch { e => {
+            if e.kind != .WouldBlock { s.gone = true }
+            break
+        } }
+        if n == 0 { s.gone = true; break }
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Send what the socket takes now.
+fn HomeSocket.flush(mut s: HomeSocket, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let sent: u64 = 0
+    let fd = std.os.from_raw(s.fd)
+    while sent < s.tx.len() {
+        sent += std.sys.Net.send_from(fd, s.tx, sent) catch { e => {
+            if e.kind != .WouldBlock { s.gone = true }
+            break
+        } }
+    }
+    let _ = std.os.into_raw(move fd)
+    s.tx.consume(sent)
+    let more = s.tx.len() > 0
+    if more == s.waits || s.gone { return }
+    let interest = if more { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify(mut poller, s.fd, std.sys.Token { raw: HOME_SOCKET }, interest) catch { _ => { s.gone = true } }
+    s.waits = more
+}

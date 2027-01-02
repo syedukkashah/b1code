@@ -1,0 +1,46 @@
+namespace app
+
+fn attach_vars(host: str, port: str, token: str) -> Vec<(str, str)> {
+    [("B1CODE_TUI_ATTACH_ONLY", "1"), ("B1CODE_HOST", host.clone()), ("B1CODE_PORT", port.clone()), ("B1CODE_AUTH_TOKEN", token.clone())]
+}
+
+test "the app attaches to another server only when told to, and only on this computer" {
+    let none = attached_server([("B1CODE_PORT", "4000"), ("B1CODE_AUTH_TOKEN", "secret")])
+    assert none is .Ok(.None)
+    let found = attached_server(attach_vars("localhost", " 4000 ", "secret"))
+    assert found is .Ok(.Some(server)) && server.port == 4000 && server.token == "secret"
+    assert attached_server(attach_vars("10.0.0.2", "4000", "secret")) is .Err(_)
+    assert attached_server(attach_vars("", "70000", "secret")) is .Err(_)
+    assert attached_server(attach_vars("", "4000", "")) is .Err(_)
+}
+
+test "the server gets its token in the environment and none of the app's variables" {
+    let setup = HomeSetup {
+        program: "b1code", home_dir: "/home/me/.b1", cwd: "/work", images: "",
+        env: [("PATH", "/bin"), ("B1CODE_MOCK", "1"), ("t1code_home", "/x"), ("T3CODE_PORT", "1"), ("CODEX_HOME", "/c")],
+    }
+    let command = server_command(setup, 4001, "secret")
+    assert command.args[0] == "serve"
+    assert command.args.contains("4001") && command.args.contains("/home/me/.b1")
+    assert !command.args.any({ a => a.contains("secret") })
+    assert command.cwd == "/work"
+    assert (command.env ?? []) == ["PATH=/bin", "CODEX_HOME=/c", "${server.TOKEN_VARIABLE}=secret"]
+}
+
+test "a command that cannot be sent is answered" {
+    let news = refuse_job(.Command { id: "c1", text: "{}" })
+    assert news.len() == 1
+    assert news[0] is .Done { command, problem } && command == "c1" && problem.is_some()
+    assert refuse_job(.Refresh).is_empty()
+}
+
+test "a turn's effort and plan go to the server" {
+    let start = orchestration.Command.ThreadTurnStart {
+        thread_id: "t1", message_id: "m1", text: "go", provider: .Codex, instance: "codex", model: "gpt-5.4",
+        runtime_mode: .FullAccess, interaction_mode: .Default, images: [],
+    }
+    let wire = wire_command(start, "c1", 0, [], true, TurnExtra { effort: .Some("high"), plan: .Some("plan-1") }) ?? ""
+    assert wire.contains("\"high\"") && wire.contains("\"plan-1\"")
+    let bare = wire_command(start, "c1", 0) ?? ""
+    assert !bare.contains("sourceProposedPlan")
+}

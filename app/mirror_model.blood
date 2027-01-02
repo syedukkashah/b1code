@@ -212,6 +212,8 @@ fn open_asks(t: contract.Thread) -> OpenAsks {
         let turn_id = (a.turn_id ?? "").clone()
         match a.kind {
             "approval.requested" => {
+                let whole = payload_text(payload, "fullDetail")
+                if !whole.is_empty() { detail = whole }
                 open.approvals.retain { x => x.request_id != id }
                 open.approvals.push(RemoteApproval {
                     thread_id: t.id.clone(), request_id: id, summary: approval_summary(a.summary, t.title, detail), turn_id, kind: payload_text(payload, "requestKind"), detail,

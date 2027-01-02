@@ -148,7 +148,7 @@ test "an event older than the snapshot is ignored, and answers find their reques
     for text in pushes { assert r.feed.receive(text).is_none() }
     assert r.feed.receive(r.snapshot(1)).is_none()
     r.feed.flush()
-    assert r.feed.news.len() == 2
+    assert r.feed.news.len() == 1
     r.feed.news = []
     let _ = r.feed.ask(.Command("c9"), "{}")
     let _ = r.feed.receive("{\"id\":\"2\",\"error\":{\"message\":\"no\"}}")

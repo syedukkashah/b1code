@@ -156,7 +156,7 @@ fn iso_ms(text: str) -> u64 {
     if at.ns <= 0 { 0 } else { (at.ns / 1_000_000).to_u64() }
 }
 
-fn iso_time(ms: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }) }
+fn iso_time(ms: u64) -> str { server.iso(ms.to_i64()) }
 
 /// A mode b1code does not know counts as the one that asks.
 fn wire_runtime(text: str) -> provider.RuntimeMode {
@@ -373,8 +373,11 @@ fn wire_command_request(id: u64, command: str) -> str {
     wire_request(id, "{\"_tag\":\"orchestration.dispatchCommand\",\"command\":$command}")
 }
 
+/// What else goes with a turn: the chosen effort, and the plan of its thread that it carries out.
+struct TurnExtra { effort: Option<str> = .None, plan: Option<str> = .None }
+
 /// `command` for the server, or `.None` if the server has no such command.
-fn wire_command(command: orchestration.Command, command_id: str, now: u64, images: Vec<Attachment> = [], streaming: bool = true) -> Option<str> {
+fn wire_command(command: orchestration.Command, command_id: str, now: u64, images: Vec<Attachment> = [], streaming: bool = true, extra: TurnExtra = TurnExtra {}) -> Option<str> {
     let o = WireObject {}
     o.put("commandId", command_id)
     match command {
@@ -452,18 +455,31 @@ fn wire_command(command: orchestration.Command, command_id: str, now: u64, image
             o.put("type", "thread.turn.start")
             o.put("threadId", thread_id)
             o.raw("message", message.done())
-            o.put("provider", if kind == .ClaudeAgent { "claudeAgent" } else { "codex" })
+            o.put("provider", kind.id())
             o.put("model", model)
-            if !instance.is_empty() && instance != kind.id() {
+            if (!instance.is_empty() && instance != kind.id()) || extra.effort.is_some() {
                 let selection = WireObject {}
-                selection.put("instanceId", instance)
+                selection.put("instanceId", if instance.is_empty() { kind.id() } else { instance.clone() })
                 selection.put("model", model)
+                if extra.effort is .Some(effort) { selection.raw("options", "[{\"id\":\"effort\",\"value\":${std.json.encode(effort.clone())}}]") }
                 o.raw("modelSelection", selection.done())
             }
             o.put("assistantDeliveryMode", if streaming { "streaming" } else { "buffered" })
             o.put("runtimeMode", runtime_mode.label())
             o.put("interactionMode", interaction_mode.label())
+            if extra.plan is .Some(plan) {
+                let source = WireObject {}
+                source.put("threadId", thread_id)
+                source.put("planId", plan)
+                o.raw("sourceProposedPlan", source.done())
+            }
             o.put("createdAt", iso_time(now))
+        }
+        .ThreadWorkspaceSet { thread_id, branch, worktree_path, .. } => {
+            o.put("type", "thread.meta.update")
+            o.put("threadId", thread_id)
+            o.raw("branch", std.json.encode(branch))
+            o.raw("worktreePath", std.json.encode(worktree_path))
         }
         .ThreadTurnInterrupt { thread_id } => {
             o.put("type", "thread.turn.interrupt")

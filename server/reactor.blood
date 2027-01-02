@@ -100,7 +100,8 @@ fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) ne
         kind = other
     }
     let model = (start.model ?? if selection.model.is_empty() { thread.model } else { selection.model }).clone()
-    if provider_of_model(model, kind) != kind {
+    // Other providers offer the models of many makers.
+    if (kind == .Codex || kind == .ClaudeAgent) && provider_of_model(model, kind) != kind {
         fail TurnRefused { detail: "Model '$model' does not belong to provider '${kind.id()}' for thread '${thread.id}'." }
     }
     if instance.is_empty() && old is .Some(i) && s.sessions[i].provider == kind.id() { instance = s.sessions[i].instance.clone() }
