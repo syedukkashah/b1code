@@ -1,0 +1,382 @@
+// The shells of a server's clients. After t1code `apps/server/src/terminal/Layers/Manager.ts`. All
+// clients share them: each one's requests come here, and what the shells do goes to everybody.
+namespace app
+
+const SHELL_COLS: u64 = 120
+const SHELL_ROWS: u64 = 30
+const SHELL_HISTORY_LINES: u64 = 5000
+/// The history is cut back when it is this much longer, not with every line.
+const SHELL_HISTORY_SLACK: u64 = 1000
+const SHELL_HISTORY_BYTES: u64 = 4_000_000
+/// Output taken from one shell in a turn, so that a flood goes out at a pace clients can take.
+const SHELL_TAKE: u64 = 131_072
+/// How often to look for output: while there is some, and when it was quiet for `SHELL_QUIET_MS`.
+const SHELL_POLL_NS: u64 = 10_000_000
+const SHELL_POLL_QUIET_NS: u64 = 40_000_000
+const SHELL_QUIET_MS: u64 = 1000
+const SHELL_BUSY_MS: u64 = 500
+const SHELL_SAVE_MS: u64 = 1000
+const MAX_ENDED_SHELLS: u64 = 128
+
+/// What a request asks for.
+struct ShellWish { thread_id: str, terminal_id: str, cwd: str, cols: u64, rows: u64, env: Vec<(str, str)> }
+
+struct ServedShell {
+    thread_id: str,
+    terminal_id: str,
+    cwd: str,
+    env: Vec<(str, str)>,
+    cols: u64,
+    rows: u64,
+    /// The pseudo-terminal, or 0.
+    pty: i32 = 0,
+    pid: i64 = 0,
+    status: str = "starting",
+    history: str = "",
+    lines: u64 = 0,
+    /// The start of a character whose end the shell has not written yet.
+    rest: Vec<u8> = [],
+    exit: Option<i64> = .None,
+    signal: Option<i64> = .None,
+    busy: bool = false,
+    changed_at: u64 = 0,
+    /// When the history was last written, and whether it has changed since.
+    saved_at: u64 = 0,
+    unsaved: bool = false,
+}
+
+struct ServedShells { folder: str, vars: Vec<(str, str)>, all: Vec<ServedShell> = [], output_at: u64 = 0, busy_at: u64 = 0 }
+
+// --- The history ---
+
+/// The last `most` lines. The last line counts even without an end.
+fn last_lines(text: str, most: u64) -> str {
+    let bytes: [u8] = text
+    let at = text.len()
+    if text.ends_with("\n") { at -= 1 }
+    let left = most
+    while at > 0 {
+        if bytes[at - 1] == 10 {
+            left -= 1
+            if left == 0 { return text[at..text.len()].clone() }
+        }
+        at -= 1
+    }
+    text.clone()
+}
+
+/// How many of the bytes are whole characters. Bytes that are no UTF-8 at all count as such.
+fn whole_characters(bytes: [u8]) -> u64 {
+    let back: u64 = 1
+    while back <= 3 && back <= bytes.len() {
+        let b = bytes[bytes.len() - back]
+        if b >= 0xC0 {
+            let size: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }
+            return if size > back { bytes.len() - back } else { bytes.len() }
+        }
+        if b < 0x80 { break }
+        back += 1
+    }
+    bytes.len()
+}
+
+fn url_base64(text: str) -> str {
+    let code = std.enc.base64_str(std.bytes.of_str(text), .Standard).replace("+", "-").replace("/", "_")
+    while code.ends_with("=") { code = code[0..code.len() - 1].clone() }
+    code
+}
+
+/// t1code's names of the files.
+fn shell_file(thread_id: str, terminal_id: str) -> str {
+    "terminal_${url_base64(thread_id)}${if terminal_id == SERVER_TERMINAL { "" } else { "_${url_base64(terminal_id)}" }}.log"
+}
+
+fn ServedShell.remember(mut s: ServedShell, text: str) {
+    s.history.push(text)
+    for b in std.bytes.of_str(text) { if b == 10 { s.lines += 1 } }
+    if s.lines > SHELL_HISTORY_LINES + SHELL_HISTORY_SLACK || s.history.len() > SHELL_HISTORY_BYTES * 2 { s.cut_history() }
+    s.unsaved = true
+}
+
+fn ServedShell.cut_history(mut s: ServedShell) {
+    s.history = last_lines(s.history, SHELL_HISTORY_LINES)
+    if s.history.len() > SHELL_HISTORY_BYTES {
+        let from = std.text.floor_char_boundary(s.history, s.history.len() - SHELL_HISTORY_BYTES)
+        s.history = s.history[from..s.history.len()].clone()
+    }
+    s.lines = s.history.split("\n").len() - 1
+}
+
+fn ServedShell.save(mut s: ServedShell, folder: str, now: u64) needs { std.sys.Fs } {
+    s.unsaved = false
+    s.saved_at = now
+    s.cut_history()
+    // Without the file, only what was there before a restart of the server is lost.
+    std.sys.Fs.write_atomic(std.path.join(folder, shell_file(s.thread_id, s.terminal_id)), std.bytes.of_str(s.history)) catch { _ => () }
+}
+
+fn ServedShell.forget_history(mut s: ServedShell, folder: str, now: u64) needs { std.sys.Fs } {
+    s.history = ""
+    s.lines = 0
+    s.rest.clear()
+    s.save(folder, now)
+}
+
+// --- What clients are told ---
+
+fn number_or_null(n: Option<i64>) -> str { if n is .Some(n) { "$n" } else { "null" } }
+
+fn ServedShell.snapshot(s: ServedShell) -> str {
+    let pid = if s.pid > 0 { "${s.pid}" } else { "null" }
+    "{\"threadId\":${std.json.encode(s.thread_id)},\"terminalId\":${std.json.encode(s.terminal_id)},\"cwd\":${std.json.encode(s.cwd)},\"status\":\"${s.status}\",\"pid\":$pid,\"history\":${std.json.encode(last_lines(s.history, SHELL_HISTORY_LINES))},\"exitCode\":${number_or_null(s.exit)},\"exitSignal\":${number_or_null(s.signal)},\"updatedAt\":\"${iso_time(s.changed_at)}\"}"
+}
+
+fn ServedShell.tell(s: ServedShell, tell: std.sync.Channel<server.Inbound>, kind: str, more: str) {
+    let data = "{\"type\":\"$kind\",\"threadId\":${std.json.encode(s.thread_id)},\"terminalId\":${std.json.encode(s.terminal_id)},\"createdAt\":\"${iso_time(s.changed_at)}\"$more}"
+    let _ = tell.try_send(.Push { client: .None, channel: TERMINAL_EVENT_CHANNEL, data })
+}
+
+// --- Starting, feeding and ending them ---
+
+fn ServedShell.stop(mut s: ServedShell) needs { Pty } {
+    if s.pty != 0 { Pty.close(s.pty) }
+    s.pty = 0
+    s.pid = 0
+    s.busy = false
+    s.rest.clear()
+    s.status = "exited"
+}
+
+fn ServedShell.start(mut s: ServedShell, vars: Vec<(str, str)>, event: str, now: u64, tell: std.sync.Channel<server.Inbound>) needs { Pty } {
+    s.exit = .None
+    s.signal = .None
+    s.busy = false
+    s.changed_at = now
+    let windows = std.os.target() == .Windows
+    let env = env_block(shell_env(vars, s.env))
+    let cwd = std.bytes.of_str("${s.cwd}\0")
+    let code: i32 = 0
+    for shell in shell_candidates(windows, env_value(vars, "COMSPEC"), env_value(vars, "SHELL")) {
+        let id = Pty.open(shell_command(shell, windows), cwd, env, s.cols.to_u32(), s.rows.to_u32())
+        if id > 0 {
+            s.pty = id
+            s.pid = Pty.pid(id)
+            s.status = "running"
+            s.tell(tell, event, ",\"snapshot\":${s.snapshot()}")
+            return
+        }
+        code = id
+    }
+    s.status = "error"
+    let why = if code == -1_000_000 { "Too many terminals are open." } else { "Could not start a shell in ${s.cwd} (error ${-code})." }
+    s.tell(tell, "error", ",\"message\":${std.json.encode(why)}")
+}
+
+/// Pass on what the shell wrote and whether it ended. True if there was anything.
+fn ServedShell.pump(mut s: ServedShell, now: u64, tell: std.sync.Channel<server.Inbound>) -> bool needs { Pty } {
+    let bytes = std.mem.take(mut s.rest)
+    let chunk = Vec.zeroed_u8(PUMP_CHUNK)
+    let taken: u64 = 0
+    while taken < SHELL_TAKE {
+        let count = Pty.read(s.pty, mut chunk)
+        if count <= 0 { break }
+        for b in chunk[0..count.to_u64()] { bytes.push(b) }
+        taken += count.to_u64()
+    }
+    let how = Pty.exit(s.pty)
+    let ended = how >= 0 && taken < SHELL_TAKE
+    let whole = if ended { bytes.len() } else { whole_characters(bytes) }
+    for b in bytes[whole..bytes.len()] { s.rest.push(b) }
+    if whole > 0 && (taken > 0 || ended) {
+        s.changed_at = now
+        let text = std.text.from_utf8_lossy(bytes[0..whole])
+        s.tell(tell, "output", ",\"data\":${std.json.encode(text)}")
+        s.remember(text)
+    }
+    if ended {
+        s.stop()
+        let signal = how >> 32
+        s.exit = .Some(exit_code(how).to_i64())
+        s.signal = if signal != 0 { .Some(signal) } else { .None }
+        s.changed_at = now
+        s.tell(tell, "exited", ",\"exitCode\":${number_or_null(s.exit)},\"exitSignal\":${number_or_null(s.signal)}")
+    }
+    taken > 0 || ended
+}
+
+/// Look after all shells once.
+fn ServedShells.pump(mut all: ServedShells, tell: std.sync.Channel<server.Inbound>) needs { Pty, std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let ask_busy = now >= all.busy_at + SHELL_BUSY_MS
+    if ask_busy { all.busy_at = now }
+    for s in mut all.all {
+        if s.pty != 0 {
+            if s.pump(now, tell) { all.output_at = now }
+            if ask_busy && s.pty != 0 && (Pty.busy(s.pty) != 0) != s.busy {
+                s.busy = !s.busy
+                s.changed_at = now
+                s.tell(tell, "activity", ",\"hasRunningSubprocess\":${s.busy}")
+            }
+        }
+        if s.unsaved && (s.pty == 0 || now >= s.saved_at + SHELL_SAVE_MS) { s.save(all.folder, now) }
+    }
+    while all.all.filter({ s => s.pty == 0 }).len() > MAX_ENDED_SHELLS {
+        let oldest: Option<u64> = .None
+        for i in 0..all.all.len() {
+            if all.all[i].pty != 0 { continue }
+            if oldest is .Some(o) && all.all[o].changed_at <= all.all[i].changed_at { continue }
+            oldest = .Some(i)
+        }
+        let _ = try all.all.remove(oldest ?? 0)
+    }
+}
+
+// --- The requests ---
+
+fn read_wish(body: std.json.Value) -> ShellWish {
+    let id = payload_text(body, "terminalId")
+    let env: Vec<(str, str)> = []
+    if body.get_view("env") is .Some(given) {
+        if given is .Object { keys, values } { for i in 0..keys.len() { env.push((keys[i].clone(), values[i].as_str() ?? "")) } }
+    }
+    env.sort_by_key { e => e.0.clone() }
+    ShellWish {
+        thread_id: payload_text(body, "threadId"), terminal_id: if id.is_empty() { SERVER_TERMINAL.clone() } else { id }, cwd: payload_text(body, "cwd"),
+        cols: std.num.min(number_field(body, "cols").to_u64(), MAX_SERVER_COLS), rows: std.num.min(number_field(body, "rows").to_u64(), MAX_SERVER_ROWS), env,
+    }
+}
+
+fn ServedShells.find(all: ServedShells, want: ShellWish) -> Option<u64> { all.all.find_index { s => s.thread_id == want.thread_id && s.terminal_id == want.terminal_id } }
+
+/// The place of a shell that runs.
+fn ServedShells.running(all: ServedShells, want: ShellWish) -> u64 fails { server.RequestError } {
+    let at = all.known(want)?
+    if all.all[at].pty == 0 { fail server.RequestError { message: "Terminal is not running for thread: ${want.thread_id}, terminal: ${want.terminal_id}" } }
+    at
+}
+
+fn ServedShells.known(all: ServedShells, want: ShellWish) -> u64 fails { server.RequestError } {
+    let .Some(at) = all.find(want) else { fail server.RequestError { message: "Unknown terminal thread: ${want.thread_id}, terminal: ${want.terminal_id}" } }
+    at
+}
+
+/// The shell of `want`, as a new one without a history if there was none.
+fn ServedShells.place(mut all: ServedShells, want: ShellWish) -> u64 {
+    if all.find(want) is .Some(at) { return at }
+    all.all.push(ServedShell {
+        thread_id: want.thread_id.clone(), terminal_id: want.terminal_id.clone(), cwd: want.cwd.clone(), env: want.env.clone(),
+        cols: if want.cols == 0 { SHELL_COLS } else { want.cols }, rows: if want.rows == 0 { SHELL_ROWS } else { want.rows },
+    })
+    all.all.len() - 1
+}
+
+fn ServedShells.open(mut all: ServedShells, want: ShellWish, restart: bool, tell: std.sync.Channel<server.Inbound>) -> str needs { Pty, std.sys.Fs, std.sys.Clock } fails { server.RequestError } {
+    if !is_directory(want.cwd) {
+        let there = std.sys.Fs.exists(want.cwd) catch { _ => false }
+        fail server.RequestError { message: if there { "Terminal cwd is not a directory: ${want.cwd}" } else { "Terminal cwd does not exist: ${want.cwd}" } }
+    }
+    let now = now_ms()
+    let is_new = all.find(want).is_none()
+    let at = all.place(want)
+    let folder = all.folder.clone()
+    if is_new && !restart {
+        all.all[at].history = std.sys.Fs.read_text(std.path.join(folder, shell_file(want.thread_id, want.terminal_id))) catch { _ => "" }
+        all.all[at].cut_history()
+    }
+    if want.cols > 0 && want.rows > 0 && (want.cols != all.all[at].cols || want.rows != all.all[at].rows) {
+        all.all[at].cols = want.cols
+        all.all[at].rows = want.rows
+        if all.all[at].pty != 0 { Pty.resize(all.all[at].pty, want.cols.to_u32(), want.rows.to_u32()) }
+    }
+    let moved = all.all[at].cwd != want.cwd || all.all[at].env != want.env
+    if restart || moved || (!is_new && all.all[at].pty == 0) {
+        all.all[at].stop()
+        all.all[at].cwd = want.cwd.clone()
+        all.all[at].env = want.env.clone()
+        all.all[at].forget_history(folder, now)
+    }
+    if all.all[at].pty == 0 { all.all[at].start(all.vars, if restart { "restarted" } else { "started" }, now, tell) }
+    all.output_at = now
+    all.all[at].snapshot()
+}
+
+fn ServedShells.close(mut all: ServedShells, want: ShellWish, whole_thread: bool, delete: bool) needs { Pty, std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    for s in mut all.all {
+        if s.thread_id != want.thread_id || !(whole_thread || s.terminal_id == want.terminal_id) { continue }
+        s.stop()
+        if s.unsaved && !delete { s.save(all.folder, now) }
+    }
+    all.all.retain { s => s.thread_id != want.thread_id || !(whole_thread || s.terminal_id == want.terminal_id) }
+    if !delete { return }
+    let first = shell_file(want.thread_id, SERVER_TERMINAL)
+    let more = "${first[0..first.len() - 4]}_"
+    for item in std.sys.Fs.list(all.folder) catch { _ => return } {
+        let gone = if whole_thread { item.name == first || item.name.starts_with(more) } else { item.name == shell_file(want.thread_id, want.terminal_id) }
+        if gone { std.sys.Fs.remove(std.path.join(all.folder, item.name)) catch { _ => () } }
+    }
+}
+
+fn ServedShells.answer(mut all: ServedShells, ask: server.MachineAsk, tell: std.sync.Channel<server.Inbound>) -> str needs { Pty, std.sys.Fs, std.sys.Clock } fails { server.RequestError } {
+    let body = request_value(ask)?
+    let want = read_wish(body)
+    if want.thread_id.trim().is_empty() { fail server.RequestError { message: "Invalid request format" } }
+    match ask.tag {
+        "terminal.open" => return all.open(want, false, tell)?
+        "terminal.restart" => return all.open(want, true, tell)?
+        "terminal.write" => {
+            let at = all.known(want)?
+            // Typed while the shell ended: nobody is to blame.
+            if all.all[at].status == "exited" { return "null" }
+            let at = all.running(want)?
+            if Pty.write(all.all[at].pty, std.bytes.of_str(payload_text(body, "data"))) == 0 { fail server.RequestError { message: "The shell does not take any more input." } }
+            all.output_at = now_ms()
+        }
+        "terminal.resize" => {
+            let at = all.running(want)?
+            if want.cols == 0 || want.rows == 0 { fail server.RequestError { message: "Invalid request format" } }
+            all.all[at].cols = want.cols
+            all.all[at].rows = want.rows
+            Pty.resize(all.all[at].pty, want.cols.to_u32(), want.rows.to_u32())
+        }
+        "terminal.clear" => {
+            let at = all.known(want)?
+            let now = now_ms()
+            all.all[at].changed_at = now
+            all.all[at].forget_history(all.folder.clone(), now)
+            all.all[at].tell(tell, "cleared", "")
+        }
+        "terminal.close" => all.close(want, payload_text(body, "terminalId").is_empty(), flag(body, "deleteHistory"))
+        other => fail server.RequestError { message: server.unknown_method(other) }
+    }
+    "null"
+}
+
+/// Answer requests and pass on output until `asks` closes, then end the shells.
+fn run_served_shells(asks: std.sync.Channel<server.MachineAsk>, tell: std.sync.Channel<server.Inbound>) needs { Pty, std.sys.Fs, std.sys.Clock } {
+    let first = asks.recv() catch { _ => return }
+    let all = ServedShells { folder: std.path.join(first.config.logs(), "terminals"), vars: first.vars.clone() }
+    std.sys.Fs.make_dir_all(all.folder) catch { _ => () }
+    let next: Option<server.MachineAsk> = .Some(first)
+    loop {
+        if next.clone() is .Some(ask) {
+            let result: Result<str, str> = try { .Ok(all.answer(ask, tell)?) } catch { server.RequestError { message } => .Err(message.clone()) }
+            ask.reply(tell, result)
+        }
+        all.pump(tell)
+        if all.all.any({ s => s.pty != 0 }) {
+            let quiet = now_ms() >= all.output_at + SHELL_QUIET_MS
+            match asks.recv_timeout(if quiet { SHELL_POLL_QUIET_NS } else { SHELL_POLL_NS }) {
+                .Ok(ask) => { next = .Some(ask.clone()) }
+                .Err(.Timeout) => { next = .None }
+                .Err(_) => break
+            }
+        } else { next = .Some(asks.recv() catch { _ => break }) }
+    }
+    let now = now_ms()
+    for s in mut all.all {
+        s.stop()
+        if s.unsaved { s.save(all.folder, now) }
+    }
+    Pty.close_all()
+}

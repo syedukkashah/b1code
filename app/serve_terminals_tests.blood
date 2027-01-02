@@ -1,0 +1,71 @@
+namespace app
+
+/// What the shells of a server did since the last time, one line each.
+fn shell_news(tell: std.sync.Channel<server.Inbound>) -> Vec<str> {
+    let out: Vec<str> = []
+    while tell.try_recv() is .Ok(next) { if next is .Push { channel, data, .. } && channel == "terminal.event" { out.push(data.clone()) } }
+    out
+}
+
+/// Pump until the output of all shells together has `wanted`.
+fn shells_say(mut all: ServedShells, tell: std.sync.Channel<server.Inbound>, wanted: str) -> bool needs { Pty, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let text = ""
+    for _ in 0..1000 {
+        all.pump(tell)
+        for line in shell_news(tell) { text.push(line) }
+        if text.contains(wanted) { return true }
+        let _ = try std.tasks.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+    false
+}
+
+fn shell_told(mut all: ServedShells, tell: std.sync.Channel<server.Inbound>, tag: str, more: str) -> str needs { Pty, std.sys.Fs, std.sys.Clock } {
+    let ask = machine_ask("h", "terminal.$tag", ",\"threadId\":\"t 1\",\"terminalId\":\"default\"$more")
+    try { all.answer(ask, tell)? } catch { server.RequestError { message } => "! $message" }
+}
+
+@timeout(ms: 60000)
+test "clients share the shells of a server, which keeps what they wrote" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Pty } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let tell = std.sync.Channel.unbounded<server.Inbound>()
+        defer tell.close_drain(|move _m: server.Inbound| ())
+        let all = ServedShells { folder: temp.path().clone(), vars: std.sys.Env.vars() }
+        let place = ",\"cwd\":${std.json.encode(temp.path())},\"cols\":90,\"rows\":20,\"env\":{\"B\":\"2\",\"T3CODE_PROJECT_ROOT\":\"r-7\"}"
+        assert shell_told(mut all, tell, "write", ",\"data\":\"x\"") == "! Unknown terminal thread: t 1, terminal: default"
+        assert shell_told(mut all, tell, "open", ",\"cwd\":${std.json.encode(std.path.join(temp.path(), "none"))}").starts_with("! Terminal cwd does not exist: ")
+        let opened = shell_told(mut all, tell, "open", place)
+        assert opened.contains("\"status\":\"running\",\"pid\":") && opened.contains("\"history\":\"\"") && shell_news(tell)[0].starts_with("{\"type\":\"started\",\"threadId\":\"t 1\"")
+        let root = if std.os.target() == .Windows { "%T3CODE_PROJECT_ROOT%" } else { "$$T3CODE_PROJECT_ROOT" }
+        assert shell_told(mut all, tell, "write", ",\"data\":\"echo say-$root\\r\"") == "null"
+        assert shells_say(mut all, tell, "say-r-7")
+        // Another client, or the same one again, gets the shell as it is.
+        let again = shell_told(mut all, tell, "open", place.replace("\"cols\":90", "\"cols\":70"))
+        assert again.contains("say-r-7") && all.all.len() == 1 && all.all[0].cols == 70
+        assert shell_told(mut all, tell, "clear", "") == "null" && all.all[0].history.is_empty() && shell_news(tell).any({ n => n.starts_with("{\"type\":\"cleared\"") })
+
+        shell_told(mut all, tell, "write", ",\"data\":\"echo last-words\\rexit 3\\r\"")
+        assert shells_say(mut all, tell, "\"exitCode\":3,\"exitSignal\":null")
+        assert all.all[0].status == "exited" && shell_told(mut all, tell, "write", ",\"data\":\"x\"") == "null"
+        assert shell_told(mut all, tell, "resize", ",\"cols\":80,\"rows\":20").starts_with("! Terminal is not running")
+        // After a restart of the server the history is still there.
+        let next = ServedShells { folder: temp.path().clone(), vars: std.sys.Env.vars() }
+        assert shell_told(mut next, tell, "open", place).contains("last-words")
+        assert !shell_told(mut next, tell, "restart", place).contains("last-words") && shell_news(tell).any({ n => n.starts_with("{\"type\":\"restarted\"") })
+        assert shell_told(mut next, tell, "close", ",\"deleteHistory\":true") == "null" && next.all.is_empty()
+        assert !std.sys.Fs.exists(std.path.join(temp.path(), shell_file("t 1", "default")))?
+    }
+}
+
+test "the history keeps whole lines and characters" {
+    assert last_lines("a\nb\nc\n", 2) == "b\nc\n" && last_lines("a\nb\nc", 2) == "b\nc" && last_lines("a\n", 2) == "a\n" && last_lines("", 2).is_empty()
+    let bytes = std.bytes.of_str("aé€😀")
+    assert whole_characters(bytes[0..1]) == 1 && whole_characters(bytes[0..2]) == 1 && whole_characters(bytes[0..3]) == 3
+    assert whole_characters(bytes[0..5]) == 3 && whole_characters(bytes[0..6]) == 6 && whole_characters(bytes[0..9]) == 6 && whole_characters(bytes) == 10
+    let s = ServedShell { thread_id: "t", terminal_id: "default", cwd: "", env: [], cols: 1, rows: 1 }
+    for i in 0..13_000 { s.remember("line $i\n") }
+    assert s.lines <= SHELL_HISTORY_LINES + SHELL_HISTORY_SLACK && s.history.ends_with("line 12999\n")
+    assert last_lines(s.history, SHELL_HISTORY_LINES).starts_with("line 8000\n")
+    assert shell_file("t?", "default") == "terminal_dD8.log" && shell_file("t", "b") == "terminal_dA_Yg.log"
+}

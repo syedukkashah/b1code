@@ -1,8 +1,8 @@
 // The C functions of pty.c: shells on pseudo-terminals (ConPTY on Windows, a pty elsewhere). They never
-// block, except `close_all`, which waits for the shells to end.
+// block, except `close_all`, which waits for the shells to end. Any thread may call them: pty.c locks.
 namespace app
 
-pub extern service Pty {
+pub shareable extern service Pty {
     /// Every argument and every `NAME=value` ends in NUL; on Windows `command` is one command line.
     /// Returns an id, or a negative system error code.
     fn open(command: [u8], cwd: [u8], env: [u8], cols: u32, rows: u32) -> i32 = "b1pty_open"
