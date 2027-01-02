@@ -1,5 +1,6 @@
 // b1code: a Blood port of r1code's terminal UI.
 //
+// `b1code.exe serve ...` is the server (server/run.blood), which the UI starts for itself.
 // Run `b1code.exe` in a terminal for the interactive UI. Environment variables:
 // - `B1CODE_MOCK=1`: answer every turn from the offline mock, even when a CLI is installed.
 // - `B1CODE_MOUSE=0`: do not capture the mouse, so the terminal selects text as usual.
@@ -10,6 +11,12 @@
 namespace app
 
 pub fn main() -> u8 {
+    let args = provide { std.sys.Host } { std.os.args() }
+    if args.len() > 1 && args[1] == "serve" {
+        return provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, server.Sqlite, server.FileCopy, backend.SystemAgentProcess, server.NoFallback } {
+            server.run_server(args[2..])
+        }
+    }
     provide {
         std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
         terminal.HostSys, terminal.TermWakeCtlSys, backend.SystemAgentProcess, MockProvider, HeldKeys, SystemClockFormat, OwnProcess,Pty, PtyNews, terminal.TermWakeSys, backend.DenyApprovals,

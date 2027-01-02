@@ -127,7 +127,15 @@ struct MessagePush { data: WireMessageEvent }
 
 /// A question of a provider on the server that nobody has answered yet.
 @derive(Eq, Show)
-struct RemoteApproval { thread_id: str, request_id: str, summary: str }
+struct RemoteApproval {
+    thread_id: str,
+    request_id: str,
+    summary: str,
+    /// Known only where the events are applied here (mirror_model.blood).
+    turn_id: str = "",
+    kind: str = "",
+    detail: str = "",
+}
 
 /// The turn count of a thread after one of its turns.
 @derive(Eq, Show)

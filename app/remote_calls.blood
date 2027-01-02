@@ -23,7 +23,7 @@ struct RemoteEndpoint { label: str, http: str, ws: str, reach: str, status: str,
 struct RemoteEnvironment { id: str, label: str, platform: str, version: str, worktrees: bool }
 
 @derive(Eq, Show)
-struct RemoteQuestions { thread_id: str, request_id: str, questions: Vec<provider.Question> }
+struct RemoteQuestions { thread_id: str, request_id: str, questions: Vec<provider.Question>, turn_id: str = "" }
 
 fn AppState.call_server(mut app: AppState, tag: CallTag, body: str) {
     app.remote.jobs.push(.Call { session: app.remote.session, tag, body: body.clone() })

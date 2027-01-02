@@ -1,0 +1,269 @@
+// The server's read model as the app shows it, for connections that apply the server's events themselves
+// (remote_link.blood). Without any I/O. After t1code `packages/client-core/src/sessionLogic.ts`.
+namespace app
+
+/// What changed in one thread since the last report. `head` has neither messages nor activities unless
+/// `whole`; then it has all of them.
+@derive(Eq, Show)
+struct ThreadChange {
+    head: orchestration.Thread,
+    whole: bool,
+    checkpoints: Vec<RemoteCheckpoint>,
+    /// The open requests, if they may have changed.
+    asks: Option<OpenAsks> = .None,
+}
+
+@derive(Eq, Show)
+struct OpenAsks { approvals: Vec<RemoteApproval> = [], questions: Vec<RemoteQuestions> = [] }
+
+fn mirror_runtime(mode: contract.RuntimeMode) -> provider.RuntimeMode { if mode == .FullAccess { .FullAccess } else { .ApprovalRequired } }
+
+fn mirror_project(p: contract.Project) -> orchestration.Project {
+    orchestration.Project {
+        id: p.id.clone(), title: plain(p.title), workspace_root: p.workspace_root.clone(),
+        scripts: p.scripts.map { s => orchestration.ProjectScript {
+            id: s.id.clone(), name: s.name.clone(), command: s.command.clone(), icon: s.icon.clone(), run_on_worktree_create: s.run_on_worktree_create,
+        } },
+        created_at: iso_ms(p.created_at), updated_at: iso_ms(p.updated_at),
+    }
+}
+
+/// The provider of a thread: the session's, or without one the maker of the model.
+fn mirror_provider(t: contract.Thread) -> provider.ProviderKind {
+    if t.session is .Some(session) && session.provider_name is .Some(name) && provider.ProviderKind.from_id(name) is .Some(kind) { return kind }
+    if t.model.lower().starts_with("claude") { .ClaudeAgent } else { .Codex }
+}
+
+fn mirror_session(s: contract.Session, kind: provider.ProviderKind, instance: str) -> orchestration.Session {
+    orchestration.Session {
+        status: match s.status {
+            .Idle => .Idle, .Starting => .Starting, .Running => .Running, .Ready => .Ready, .Interrupted => .Interrupted, .Stopped => .Stopped, .Error => .Error
+        },
+        provider: kind, runtime_mode: mirror_runtime(s.runtime_mode), active_turn_id: s.active_turn_id.clone(), last_error: s.last_error.clone(),
+        updated_at: iso_ms(s.updated_at), resume_id: .None, instance: instance.clone(),
+    }
+}
+
+/// The latest turn. The session tells whether work goes on, also before the turn exists.
+fn mirror_turn(t: contract.Thread) -> Option<orchestration.LatestTurn> {
+    let busy = if t.session is .Some(session) { session.status == .Starting || session.status == .Running } else { false }
+    if t.latest_turn is .Some(turn) {
+        return .Some(orchestration.LatestTurn {
+            turn_id: turn.turn_id.clone(),
+            state: if busy { .Running } else { match turn.state { .Running => .Running, .Interrupted => .Interrupted, .Error => .Error, .Completed => .Completed } },
+            assistant_message_id: turn.assistant_message_id.clone(),
+            requested_at: iso_ms(turn.requested_at),
+            completed_at: if !busy && turn.completed_at is .Some(at) { .Some(iso_ms(at)) } else { .None },
+        })
+    }
+    if !busy { return .None }
+    .Some(orchestration.LatestTurn { turn_id: "", state: .Running, assistant_message_id: .None, requested_at: iso_ms(t.updated_at), completed_at: .None })
+}
+
+/// A message. `images` is the folder with the server's images; without one only their names are shown.
+fn mirror_message(m: contract.Message, images: str) -> orchestration.Message {
+    let text = m.text.clone()
+    let paths: Vec<str> = []
+    for attachment in m.attachments ?? [] {
+        if images.is_empty() {
+            if !text.is_empty() { text.push("\n") }
+            text.push("[image: ${attachment.name}]")
+        } else {
+            paths.push(std.path.join(images, "${attachment.id}${server.image_extension(attachment.mime_type)}"))
+        }
+    }
+    orchestration.Message {
+        id: m.id.clone(), role: match m.role { .User => .User, .Assistant => .Assistant, .System => .System }, text, images: paths,
+        turn_id: m.turn_id.clone(), streaming: m.streaming, created_at: iso_ms(m.created_at), updated_at: iso_ms(m.updated_at),
+    }
+}
+
+/// Entries that t1code keeps out of the work log.
+fn is_hidden_activity(a: contract.Activity) -> bool {
+    a.kind is "tool.started" | "task.started" | "task.completed" | "context-window.updated" || a.summary == "Checkpoint captured"
+}
+
+fn payload_of(a: contract.Activity) -> std.json.Value { std.json.Value.parse(a.payload) catch { _ => .Null } }
+
+fn text_list(value: std.json.Value, key: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(list) = value.get_view(key) else { return found }
+    let i: u64 = 0
+    while list.at_view(i) is .Some(entry) {
+        i += 1
+        if entry.as_str() is .Some(text) { found.push(text) }
+    }
+    found
+}
+
+/// The command of a tool call, which Codex gives as a text or as its words.
+fn tool_command(data: std.json.Value) -> str {
+    let places: Vec<std.json.Value> = [data.clone()]
+    if data.get_view("item") is .Some(item) {
+        places.push(item.to_owned())
+        if item.get_view("input") is .Some(input) { places.push(input.to_owned()) }
+    }
+    if data.get_view("input") is .Some(input) { places.push(input.to_owned()) }
+    for place in places {
+        let text = payload_text(place, "command")
+        if text.is_empty() { text = std.text.join(text_list(place, "command"), " ") }
+        if !text.trim().is_empty() { return text.trim().clone() }
+    }
+    ""
+}
+
+/// The files a tool call names, wherever its data has them.
+fn collect_files(value: std.json.Value, mut found: Vec<str>, depth: u64) {
+    if depth > 4 || found.len() >= 12 { return }
+    if value is .List { items } {
+        for i in 0..items.len() { collect_files(items[i], mut found, depth + 1) }
+        return
+    }
+    for key in ["path", "filePath", "relativePath", "filename", "newPath", "oldPath"] {
+        let path = payload_text(value, key)
+        if !path.trim().is_empty() && !found.contains(path.trim()) { found.push(path.trim().clone()) }
+    }
+    for key in ["item", "result", "input", "data", "changes", "files", "edits", "patch", "patches", "operations"] {
+        if value.get_view(key) is .Some(inner) { collect_files(inner.to_owned(), mut found, depth + 1) }
+    }
+}
+
+fn mirror_activity(a: contract.Activity) -> orchestration.Activity {
+    let out = orchestration.Activity {
+        id: a.id.clone(), tone: if a.tone == "approval" { "info" } else { a.tone.clone() }, summary: plain(a.summary), turn_id: a.turn_id.clone(), created_at: iso_ms(a.created_at),
+    }
+    if a.payload.len() <= 4 { return out }
+    let payload = payload_of(a)
+    let detail = payload_text(payload, "detail").trim().clone()
+    // What went wrong is in the message of an error.
+    if detail.is_empty() && a.kind.starts_with("runtime.") { detail = payload_text(payload, "message").trim().clone() }
+    let files: Vec<str> = []
+    let command = ""
+    if payload.get_view("data") is .Some(data) {
+        command = tool_command(data.to_owned())
+        collect_files(data.to_owned(), mut files, 0)
+    }
+    let title = payload_text(payload, "title")
+    if title.is_empty() { title = a.summary.clone() }
+    let item = provider.WorkItem { title: plain(title), item_type: payload_text(payload, "itemType"), command, detail, files, request_kind: payload_text(payload, "requestKind") }
+    if a.kind == "tool.updated" || a.kind == "tool.completed" {
+        let id = payload_text(payload, "toolCallId")
+        out.call = if id.is_empty() { "${item.item_type}\u{1f}${work_heading(item.title)}\u{1f}${item.detail}" } else { id }
+        out.open = a.kind == "tool.updated"
+    }
+    out.work = .Some(item)
+    out
+}
+
+/// The task list a `turn.plan.updated` entry carries.
+fn mirror_tasks(a: contract.Activity) -> Option<orchestration.TaskList> {
+    let payload = payload_of(a)
+    let .Some(list) = payload.get_view("plan") else { return .None }
+    let steps: Vec<provider.PlanStep> = []
+    let i: u64 = 0
+    while list.at_view(i) is .Some(entry) {
+        i += 1
+        let status: provider.StepStatus = match payload_text(entry, "status") { "completed" => .Completed, "inProgress" => .InProgress, _ => .Pending }
+        steps.push(provider.PlanStep { text: payload_text(entry, "step"), status })
+    }
+    .Some(orchestration.TaskList { turn_id: (a.turn_id ?? "").clone(), explanation: payload_text(payload, "explanation"), steps, updated_at: iso_ms(a.created_at) })
+}
+
+/// A thread without its messages and activities.
+fn mirror_head(t: contract.Thread) -> orchestration.Thread {
+    let kind = mirror_provider(t)
+    let instance = kind.id()
+    if t.session is .Some(session) && session.provider_instance_id is .Some(id) && provider.is_instance_id(id) { instance = id.clone() }
+    let tasks: Option<orchestration.TaskList> = .None
+    for back in 0..t.activities.len() {
+        let a = t.activities[t.activities.len() - 1 - back]
+        if a.kind == "turn.plan.updated" { tasks = mirror_tasks(a); break }
+    }
+    orchestration.Thread {
+        id: t.id.clone(), project_id: t.project_id.clone(), title: plain(t.title), provider: kind, model: plain(t.model), runtime_mode: mirror_runtime(t.runtime_mode),
+        interaction_mode: if t.interaction_mode == .Plan { .Plan } else { .Default }, messages: [], activities: [], latest_turn: mirror_turn(t),
+        session: if t.session is .Some(session) { .Some(mirror_session(session, kind, instance)) } else { .None }, instance,
+        archived: t.archived_at.is_some(), archived_at: iso_ms(t.archived_at ?? ""), created_at: iso_ms(t.created_at), updated_at: iso_ms(t.updated_at),
+        branch: t.branch.clone(), worktree_path: t.worktree_path.clone(),
+        plans: t.proposed_plans.map { p => orchestration.ProposedPlan {
+            id: p.id.clone(), turn_id: (p.turn_id ?? "").clone(), markdown: p.plan_markdown.clone(), implemented: p.implemented_at.is_some(), created_at: iso_ms(p.created_at),
+        } },
+        tasks,
+    }
+}
+
+fn mirror_thread(t: contract.Thread, images: str) -> orchestration.Thread {
+    let thread = mirror_head(t)
+    for m in t.messages { thread.messages.push(mirror_message(m, images)) }
+    for a in t.activities { if !is_hidden_activity(a) { orchestration.add_activity(mut thread.activities, mirror_activity(a)) } }
+    thread
+}
+
+fn mirror_checkpoints(t: contract.Thread) -> Vec<RemoteCheckpoint> {
+    let found: Vec<RemoteCheckpoint> = []
+    // A stand-in until the server has taken the checkpoint, which then has the same count.
+    for c in t.checkpoints { if c.status != .Missing { found.push(RemoteCheckpoint { thread_id: t.id.clone(), turn_id: c.turn_id.clone(), count: c.checkpoint_turn_count }) } }
+    found
+}
+
+/// Whether an activity asks the user something, or settles that.
+fn is_ask(kind: str) -> bool { kind.starts_with("approval.") || kind.starts_with("user-input.") || kind.starts_with("provider.approval.") || kind.starts_with("provider.user-input.") }
+
+/// The open requests of a thread, oldest first.
+fn open_asks(t: contract.Thread) -> OpenAsks {
+    let open = OpenAsks {}
+    for a in t.activities {
+        if !is_ask(a.kind) { continue }
+        let payload = payload_of(a)
+        let id = payload_text(payload, "requestId")
+        if id.is_empty() { continue }
+        let detail = payload_text(payload, "detail")
+        let turn_id = (a.turn_id ?? "").clone()
+        match a.kind {
+            "approval.requested" => {
+                open.approvals.retain { x => x.request_id != id }
+                open.approvals.push(RemoteApproval {
+                    thread_id: t.id.clone(), request_id: id, summary: approval_summary(a.summary, t.title, detail), turn_id, kind: payload_text(payload, "requestKind"), detail,
+                })
+            }
+            "user-input.requested" => {
+                let questions = read_wire_questions(payload)
+                if questions.is_empty() { continue }
+                open.questions.retain { x => x.request_id != id }
+                open.questions.push(RemoteQuestions { thread_id: t.id.clone(), request_id: id, questions, turn_id })
+            }
+            "approval.resolved" => open.approvals.retain { x => x.request_id != id }
+            "user-input.resolved" => open.questions.retain { x => x.request_id != id }
+            // The provider no longer knows the request, for example after a restart.
+            "provider.approval.respond.failed" => if is_stale_answer(detail) { open.approvals.retain { x => x.request_id != id } }
+            "provider.user-input.respond.failed" => if is_stale_answer(detail) { open.questions.retain { x => x.request_id != id } }
+            _ => ()
+        }
+    }
+    open
+}
+
+fn approval_summary(what: str, title: str, detail: str) -> str {
+    let summary = "$what · $title"
+    if !detail.is_empty() { summary.push("\n\n$detail") }
+    summary
+}
+
+fn is_stale_answer(detail: str) -> bool {
+    let reason = detail.lower()
+    reason.contains("stale pending") || reason.contains("unknown pending")
+}
+
+fn mirror_snapshot(model: contract.ReadModel, images: str) -> RemoteSnapshot {
+    let out = RemoteSnapshot { model: orchestration.ReadModel { snapshot_sequence: model.snapshot_sequence }, approvals: [] }
+    for p in model.projects { if p.deleted_at.is_none() { out.model.projects.push(mirror_project(p)) } }
+    for t in model.threads {
+        if t.deleted_at.is_some() { continue }
+        out.model.threads.push(mirror_thread(t, images))
+        out.checkpoints.append_move(mirror_checkpoints(t))
+        let asks = open_asks(t)
+        out.approvals.append_move(asks.approvals)
+        out.questions.append_move(asks.questions)
+    }
+    out
+}

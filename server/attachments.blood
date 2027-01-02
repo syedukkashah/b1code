@@ -18,6 +18,12 @@ fn is_attachment_id(id: str) -> bool {
     true
 }
 
+/// What the file name of an image of this type ends with.
+pub fn image_extension(mime: str) -> str {
+    for (known, suffix) in IMAGE_TYPES { if known == mime { return suffix.clone() } }
+    ".bin"
+}
+
 /// The file of an image and its type. Ids hold no path characters, so this stays in `folder`.
 pub fn find_attachment(folder: str, id: str) -> Option<(str, str)> needs { std.sys.Fs } {
     if !is_attachment_id(id) { return .None }
@@ -74,8 +80,7 @@ fn store_image(folder: str, thread_id: str, name: str, mime: str, bytes: Vec<u8>
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES { fail RequestError { message: "Image attachment '$name' is empty or too large." } }
     let segment = thread_segment(thread_id)
     if segment.is_empty() { fail RequestError { message: "Failed to create a safe attachment id." } }
-    let extension = ".bin"
-    for (known, suffix) in IMAGE_TYPES { if known == mime { extension = suffix.clone() } }
+    let extension = image_extension(mime)
     let stored = contract.Attachment { id: "$segment-${new_id()}", name: name.clone(), mime_type: mime.clone(), size_bytes: bytes.len() }
     std.sys.Fs.write(std.path.join(folder, "${stored.id}$extension"), bytes) catch { _ =>
         fail RequestError { message: "Failed to persist attachment '$name'." }

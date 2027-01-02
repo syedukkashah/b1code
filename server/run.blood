@@ -92,3 +92,10 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
     }
     server.engine.db.close()
 }
+
+/// Stands in where no offline demo is wanted: the turn says that its provider cannot be used.
+pub layer NoFallback: backend.FallbackProvider {
+    fn run(kind: provider.ProviderKind, request: backend.TurnRequest, emit: |backend.ProviderEvent| -> ()) {
+        emit(.Failed("${kind.display_name()} is disabled in the settings"))
+    }
+}

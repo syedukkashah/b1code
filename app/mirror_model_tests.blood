@@ -1,0 +1,65 @@
+namespace app
+
+fn contract_snapshot() -> contract.ReadModel fails { std.json.Bad } {
+    let text = SNAPSHOT_ANSWER["{\"id\":\"1\",\"result\":".len()..SNAPSHOT_ANSWER.len() - 1]
+    std.json.decode(text)?
+}
+
+fn contract_activity(kind: str, summary: str, payload: str) -> contract.Activity {
+    contract.Activity { id: "$kind-${payload.len()}", tone: "tool", kind: kind.clone(), summary: summary.clone(), payload: payload.clone(), turn_id: .Some("turn-1"), created_at: "2026-12-31T17:12:11.000Z" }
+}
+
+test "the server's model shows the same as its snapshot does" {
+    let old = read_snapshot(SNAPSHOT_ANSWER)?
+    let new = mirror_snapshot(contract_snapshot()?, "")
+    assert new.model.projects == old.model.projects
+    assert new.model.snapshot_sequence == old.model.snapshot_sequence
+    assert new.model.threads.len() == 2
+    let thread = new.model.threads[1]
+    assert thread.messages == old.model.threads[1].messages
+    assert thread.session == old.model.threads[1].session
+    assert thread.latest_turn == old.model.threads[1].latest_turn
+    assert new.approvals.len() == 1 && new.approvals[0].summary == old.approvals[0].summary
+    assert new.approvals[0].kind == "command" && new.approvals[0].detail == "echo mock" && new.approvals[0].turn_id == "turn-1"
+    // Known where the images are, they are shown.
+    let folder = mirror_snapshot(contract_snapshot()?, "/images")
+    assert folder.model.threads[1].messages[0].text == "please approve"
+    assert folder.model.threads[1].messages[0].images == [std.path.join("/images", "i1.png")]
+}
+
+test "reports about one tool call are one row with everything known" {
+    let model = contract_snapshot()?
+    let t = model.threads[1].clone()
+    let item = "\"itemType\":\"command_execution\",\"title\":\"Ran command\""
+    t.activities = [
+        contract_activity("tool.started", "Ran command started", "{$item}"),
+        contract_activity("tool.updated", "Ran command", "{$item,\"data\":{\"item\":{\"command\":[\"ls\",\"-la\"]}}}"),
+        contract_activity("tool.completed", "Ran command", "{$item,\"data\":{\"files\":[{\"path\":\"a.txt\"}]}}"),
+        contract_activity("tool.completed", "Ran command", "{$item,\"data\":{\"command\":\"pwd\"}}"),
+        contract_activity("context-window.updated", "Context window updated", "{\"usedTokens\":5}"),
+        contract_activity("turn.plan.updated", "Plan updated", "{\"explanation\":\"why\",\"plan\":[{\"step\":\"one\",\"status\":\"completed\"},{\"step\":\"two\",\"status\":\"inProgress\"}]}"),
+    ]
+    let thread = mirror_thread(t, "")
+    assert thread.activities.len() == 3
+    assert thread.activities[0].work is .Some(first) && first.command == "ls -la" && first.files == ["a.txt"]
+    assert thread.activities[1].work is .Some(second) && second.command == "pwd"
+    assert thread.tasks is .Some(tasks) && tasks.explanation == "why" && tasks.steps.len() == 2 && tasks.steps[1].status == .InProgress
+}
+
+test "a mirrored thread replaces its old self and keeps its messages" {
+    let model = contract_snapshot()?
+    let engine = orchestration.Engine.mirror(mirror_snapshot(model, "").model.clone(), "r")
+    let head = mirror_head(model.threads[1])
+    head.title = "Renamed"
+    head.activities = [mirror_activity(contract_activity("tool.updated", "Ran command", "{\"itemType\":\"x\",\"title\":\"Ran\"}"))]
+    engine.mirror_thread(head, false)
+    let thread = engine.model().threads[1]
+    assert thread.title == "Renamed" && thread.messages.len() == 1 && thread.activities.len() == 2
+    let fresh = mirror_head(model.threads[0])
+    fresh.id = "t9"
+    fresh.created_at = thread.created_at - 1
+    engine.mirror_thread(fresh, true)
+    assert engine.model().threads.map({ t => t.id.clone() }) == ["t0", "t9", "t1"]
+    engine.forget_thread("t9")
+    assert engine.model().threads.len() == 2
+}

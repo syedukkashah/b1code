@@ -74,6 +74,10 @@ pub struct Activity {
     pub created_at: u64,
     /// What a tool call was about.
     pub work: Option<provider.WorkItem> = .None,
+    /// Set by a mirror: what tells the reports about one tool call apart from those about others, and
+    /// whether more of them may follow.
+    pub call: str = "",
+    pub open: bool = false,
 }
 
 /// A conversation thread.
