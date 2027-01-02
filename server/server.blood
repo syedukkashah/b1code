@@ -243,6 +243,13 @@ pub fn Server.settle(mut s: Server) -> Vec<Outbound> needs { Sqlite, std.sys.Clo
     let out: Vec<Outbound> = []
     let failure: Option<str> = .None
     s.send_streamed()
+    // A reaction can store more events, which have their turn here too.
+    while s.reacted < s.engine.pending().len() {
+        let next = s.engine.pending()[s.reacted].clone()
+        s.reacted += 1
+        if next.ours { s.react(next.event) }
+    }
+    s.reacted = 0
     let events = s.engine.commit() catch { e => { failure = .Some("The database failed: ${e.message}"); [] } }
     if failure.is_some() { s.drop_jobs() }
     for stored in events {

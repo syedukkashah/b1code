@@ -1,0 +1,150 @@
+namespace server
+
+const AT: str = "2026-01-01T00:00:00.000Z"
+
+struct Rig { server: Server, sent: u64 = 0 }
+
+/// A server over a fresh home with one thread. Its jobs are not run: the tests report for them.
+fn open_rig(home: str) -> Rig needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { DbError } {
+    let server = Server.open(Config { home: home.clone(), cwd: home.clone(), token: "0123456789abcdef" })?
+    let r = Rig { server }
+    r.send("{\"type\":\"project.create\",\"projectId\":\"p1\",\"title\":\"Demo\",\"workspaceRoot\":${std.json.encode(home.clone())},\"createdAt\":\"$AT\"}")
+    r.send("{\"type\":\"thread.create\",\"threadId\":\"t1\",\"projectId\":\"p1\",\"title\":\"Named\",\"model\":\"gpt-5.4\",\"runtimeMode\":\"full-access\",\"branch\":null,\"worktreePath\":null,\"createdAt\":\"$AT\"}")
+    r
+}
+
+/// Send a command as a client does, and settle. Answers the error, if any.
+fn Rig.send(mut r: Rig, command: str) -> str needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    r.sent += 1
+    let with_id = "{\"commandId\":\"c${r.server.engine.projection.model.snapshot_sequence}-${r.sent}\",${command[1..]}"
+    r.server.receive(.Message { client: 1, text: "{\"id\":\"1\",\"body\":{\"_tag\":\"orchestration.dispatchCommand\",\"command\":$with_id}}" })
+    for out in r.server.settle() { if out is .Send { text, .. } && text.contains("\"error\"") { return text.clone() } }
+    ""
+}
+
+fn Rig.turn(mut r: Rig, id: str, more: str) -> str needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    r.send("{\"type\":\"thread.turn.start\",\"threadId\":\"t1\",\"message\":{\"messageId\":\"$id\",\"role\":\"user\",\"text\":\"do $id\",\"attachments\":[]}$more,\"createdAt\":\"$AT\"}")
+}
+
+/// Report for the jobs, and settle.
+fn Rig.report(mut r: Rig, move what: JobReport) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    r.server.receive(.Job(what))
+    let _ = r.server.settle()
+}
+
+fn Rig.event(mut r: Rig, turn_id: str, move event: backend.ProviderEvent) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    r.report(.Event { turn_id: turn_id.clone(), event })
+}
+
+fn Rig.thread(r: Rig) -> contract.Thread { r.server.engine.projection.model.threads[0].clone() }
+
+/// The turn that the newest job runs.
+fn Rig.started(r: Rig) -> Option<(str, Option<str>, str)> {
+    for job in r.server.jobs { if job is .Turn(t) { return .Some((t.turn_id.clone(), t.request.resume_id(), t.request.model.clone())) } }
+    .None
+}
+
+fn Rig.kinds(r: Rig) -> Vec<str> { r.thread().activities.map { a => a.kind.clone() } }
+
+test "a turn runs, asks and ends, and the next one continues its session" {
+    provide { std.sys.Host, Sqlite } {
+        let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let r = open_rig(folder.path())?
+        assert r.turn("m1", ",\"assistantDeliveryMode\":\"streaming\"") == ""
+        let .Some((turn, resume, model)) = r.started() else { assert false; return }
+        assert resume.is_none()
+        assert model == "gpt-5.4"
+        assert r.thread().session is .Some(session) && session.status == .Running && session.active_turn_id == .Some(turn.clone())
+        r.server.jobs.clear()
+
+        r.event(turn, .SessionReady { session_id: .Some("codex-1") })
+        r.event(turn, .AssistantDelta("Hel"))
+        r.event(turn, .AssistantDelta("lo"))
+        assert r.thread().messages[1].text == "Hello"
+        assert r.thread().messages[1].streaming
+        r.event(turn, .Tool(provider.WorkItem { title: "Ran command", item_type: "command_execution", command: "ls", detail: "ls" }))
+        assert !r.thread().messages[1].streaming
+        assert r.thread().activities[0].payload == "{\"itemType\":\"command_execution\",\"detail\":\"ls\",\"data\":{\"command\":\"ls\"}}"
+
+        // An approval goes out under an id of its own and comes back under the adapter's.
+        r.event(turn, .ApprovalRequested { id: "0", summary: "rm x", kind: "command" })
+        let asked = std.json.Value.parse(r.thread().activities[1].payload)?
+        let id = asked.get("requestId")?.as_str() ?? ""
+        assert id.len() == 36
+        let answer = "{\"type\":\"thread.approval.respond\",\"threadId\":\"t1\",\"requestId\":\"$id\",\"decision\":\"accept\",\"createdAt\":\"$AT\"}"
+        assert r.send(answer) == ""
+        assert r.server.orders.len() == 1
+        assert r.server.orders[0] is .Decide { id: given, decision, .. } && given == "0" && decision == .Accept
+        assert r.send(answer) == ""
+        assert r.kinds() == ["tool.completed", "approval.requested", "approval.resolved", "provider.approval.respond.failed"]
+
+        // A second prompt waits until the first turn has ended.
+        assert r.turn("m2", "") == ""
+        assert r.started().is_none()
+        r.event(turn, .Completed)
+        assert r.thread().session is .Some(session) && session.status == .Ready && session.active_turn_id.is_none()
+        assert r.started().is_none()
+        r.report(.Captured { turn_id: turn.clone(), ref: "r1", files: [contract.CheckpointFile { path: "a", kind: "modified", additions: 1, deletions: 0 }], problem: .None })
+        assert r.thread().checkpoints[0].checkpoint_turn_count == 1
+        r.report(.Ended { turn_id: turn })
+        let .Some((second, resumed, _)) = r.started() else { assert false; return }
+        assert resumed == .Some("codex-1")
+
+        // A buffered message shows when it is done.
+        r.event(second, .AssistantDelta("Bye"))
+        assert r.thread().messages.len() == 3
+        r.event(second, .Failed("no luck"))
+        assert r.thread().messages[3].text == "Bye"
+        assert r.thread().session is .Some(session) && session.status == .Error && session.last_error == .Some("no luck")
+        r.server.engine.db.close()
+    }
+}
+
+test "a server that starts again ends cut off turns and keeps their sessions" {
+    provide { std.sys.Host, Sqlite } {
+        let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let r = open_rig(folder.path())?
+        assert r.turn("m1", "") == ""
+        let .Some((turn, _, _)) = r.started() else { assert false; return }
+        r.event(turn, .SessionReady { session_id: .Some("codex-1") })
+        r.server.engine.db.close()
+
+        let again = Rig { server: Server.open(Config { home: folder.path(), cwd: folder.path(), token: "0123456789abcdef" })? }
+        assert again.thread().session is .Some(session) && session.status == .Interrupted && session.active_turn_id.is_none()
+        assert again.thread().latest_turn is .Some(latest) && latest.state == .Interrupted
+        assert again.turn("m2", "") == ""
+        let .Some((_, resume, _)) = again.started() else { assert false; return }
+        assert resume == .Some("codex-1")
+
+        // Interrupting tells the turn to stop; stopping the session forgets it.
+        assert again.send("{\"type\":\"thread.turn.interrupt\",\"threadId\":\"t1\",\"createdAt\":\"$AT\"}") == ""
+        assert again.server.orders[0] is .Stop { .. }
+        assert again.send("{\"type\":\"thread.session.stop\",\"threadId\":\"t1\",\"createdAt\":\"$AT\"}") == ""
+        assert again.thread().session is .Some(stopped) && stopped.status == .Stopped
+        assert again.server.engine.db.load_provider_sessions()?.is_empty()
+        again.server.engine.db.close()
+    }
+}
+
+test "a turn that cannot start says why" {
+    provide { std.sys.Host, Sqlite } {
+        let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let r = open_rig(folder.path())?
+        assert r.turn("m1", ",\"model\":\"claude-opus-4-6\"") == ""
+        assert r.started().is_none()
+        assert r.thread().activities[0].payload == "{\"detail\":\"Model 'claude-opus-4-6' does not belong to provider 'codex' for thread 't1'.\"}"
+        assert r.send("{\"type\":\"thread.checkpoint.revert\",\"threadId\":\"t1\",\"turnCount\":0,\"createdAt\":\"$AT\"}") == ""
+        assert r.thread().activities[1].kind == "checkpoint.revert.failed"
+        r.server.engine.db.close()
+    }
+}
+
+test "temporary branches are known by their name" {
+    assert is_temporary_branch("t3code/0a1b2c3d")
+    assert !is_temporary_branch("t3code/fix-login")
+    assert worktree_branch("fix-login") == "t3code/fix-login"
+    assert worktree_branch("") == "t3code/update"
+}

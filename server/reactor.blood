@@ -1,0 +1,319 @@
+// What the server does about stored events: starts turns, and passes stops, decisions and reverts on.
+// Ported from t1code `apps/server/src/orchestration/Layers/{ProviderCommandReactor,CheckpointReactor}.ts`.
+namespace server
+
+const NO_SESSION: str = "No active provider session is bound to this thread."
+const DEFAULT_TITLE: str = "New thread"
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct ModelSelection { instance_id: str = "", provider: str = "", model: str = "", options: Vec<SelectedOption> = [] }
+
+@derive(std.Json)
+struct SelectedOption { id: str, @std.Json(raw) value: str = "null" }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct SentModelOptions { codex: SentEffort = SentEffort {}, claude_agent: SentEffort = SentEffort {} }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct SentEffort { reasoning_effort: str = "", effort: str = "" }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct SentProviderOptions { codex: SentPaths = SentPaths {}, claude_agent: SentPaths = SentPaths {} }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct SentPaths { binary_path: str = "", home_path: str = "" }
+
+/// What kept a turn from starting.
+struct TurnRefused { detail: str }
+
+/// React to an event that was just stored.
+fn Server.react(mut s: Server, event: contract.Event) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match event.payload {
+        .ThreadTurnStartRequested(x) => {
+            s.waiting.push(x.clone())
+            s.start_waiting(x.thread_id)
+        }
+        .ThreadTurnInterruptRequested(x) => s.interrupt(x.thread_id)
+        .ThreadApprovalResponseRequested(x) => s.decide(x)
+        .ThreadUserInputResponseRequested(x) => s.answer_questions(x)
+        .ThreadSessionStopRequested(x) => s.stop_session(x.thread_id)
+        .ThreadCheckpointRevertRequested(x) => s.revert(x)
+        .ThreadDeleted(x) => s.end_thread(x.thread_id)
+        .ThreadRuntimeModeSet(x) => {
+            // The next turn starts with the new mode.
+            if s.thread_session(x.thread_id) is .Some(session) && session.status != .Stopped && session.runtime_mode != x.runtime_mode {
+                let next = session.clone()
+                next.runtime_mode = x.runtime_mode
+                s.set_session(next)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Start the thread's oldest waiting turn, unless something of the thread is still at work.
+fn Server.start_waiting(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    while s.running_index(thread_id).is_none() && !s.reverting.contains(thread_id) {
+        let .Some(i) = s.waiting.find_index({ x => x.thread_id == thread_id }) else { return }
+        let start = s.waiting.remove(i) catch { _ => return }
+        try { s.start_turn(start)? } catch { TurnRefused { detail } => {
+            s.note(thread_id, .None, "error", "provider.turn.start.failed", "Provider turn start failed", std.json.encode(Detail { detail: detail.clone() }))
+        } }
+    }
+}
+
+/// The provider a model belongs to, as far as its name tells.
+fn provider_of_model(model: str, otherwise: provider.ProviderKind) -> provider.ProviderKind {
+    let name = model.trim().lower()
+    if name.starts_with("claude-") || name == "opus" || name == "sonnet" || name == "haiku" { return .ClaudeAgent }
+    if name.starts_with("gpt-") || name.contains("codex") { return .Codex }
+    otherwise
+}
+
+fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { TurnRefused } {
+    if !s.config.mock { s.registry = backend.AdapterRegistry.unchecked(read_settings(s.config), s.vars) }
+    let .Some(thread) = s.thread(start.thread_id) else { return }
+    if thread.deleted_at.is_some() { return }
+    let .Some(at) = thread.message_index(start.message_id) else {
+        fail TurnRefused { detail: "User message '${start.message_id}' was not found for turn start request." }
+    }
+    let message = thread.messages[at].clone()
+    if message.role != .User { fail TurnRefused { detail: "User message '${start.message_id}' was not found for turn start request." } }
+
+    // Which provider. A thread stays with the one it began with.
+    let selection = ModelSelection {}
+    if !start.model_selection.is_empty() { selection = std.json.decode(start.model_selection) catch { _ => ModelSelection {} } }
+    let old = s.sessions.find_index { row => row.thread_id == thread.id }
+    let bound: Option<provider.ProviderKind> = if thread.session is .Some(session) && session.provider_name is .Some(name) { provider.ProviderKind.from_id(name) } else { .None }
+    let kind = bound ?? provider_of_model(thread.model, .Codex)
+    let instance = if !selection.instance_id.is_empty() { selection.instance_id.clone() } else { selection.provider.clone() }
+    let wanted: Option<provider.ProviderKind> = if !instance.is_empty() { .Some(s.registry.settings.kind_of(instance)) } else if start.provider is .Some(name) { provider.ProviderKind.from_id(name) } else { .None }
+    if wanted is .Some(other) && other != kind {
+        if bound.is_some() {
+            fail TurnRefused { detail: "Thread '${thread.id}' is bound to provider '${kind.id()}' and cannot switch to '${other.id()}'." }
+        }
+        kind = other
+    }
+    let model = (start.model ?? if selection.model.is_empty() { thread.model } else { selection.model }).clone()
+    if provider_of_model(model, kind) != kind {
+        fail TurnRefused { detail: "Model '$model' does not belong to provider '${kind.id()}' for thread '${thread.id}'." }
+    }
+    if instance.is_empty() && old is .Some(i) && s.sessions[i].provider == kind.id() { instance = s.sessions[i].instance.clone() }
+    instance = provider.instance_or_default(instance, kind)
+    let .Some(cwd) = s.thread_cwd(thread) else { fail TurnRefused { detail: "The project of this thread does not exist." } }
+
+    let images: Vec<backend.TurnImage> = []
+    for attachment in message.attachments ?? [] {
+        let .Some((path, media_type)) = find_attachment(s.config.attachments(), attachment.id) else { continue }
+        let bytes = std.sys.Fs.read(path) catch { e => fail TurnRefused { detail: "Cannot read the image '${attachment.name}': ${e.kind.message()}" } }
+        images.push(backend.TurnImage { path, media_type, data: std.enc.base64_str(bytes.view_of(), .Standard) })
+    }
+    s.name_thread(thread, message, cwd)
+
+    let turn_id = new_id()
+    let now = now_iso()
+    let row = SessionRow { thread_id: thread.id.clone(), provider: kind.id(), instance: instance.clone(), runtime_mode: thread.runtime_mode, status: "running", last_seen_at: now.clone() }
+    // Another setup of the provider does not know the session.
+    if old is .Some(i) && s.sessions[i].provider == row.provider && s.sessions[i].instance == instance { row.cursor = s.sessions[i].cursor.clone() }
+    row.payload = SessionPayload {
+        cwd: .Some(cwd.clone()), model: .Some(model.clone()), active_turn_id: .Some(turn_id.clone()),
+        model_options: start.model_options.clone(), provider_options: start.provider_options.clone(),
+        last_runtime_event: .Some("provider.sendTurn"), last_runtime_event_at: .Some(now.clone()),
+    }
+    let request = backend.TurnRequest {
+        prompt: message.text.clone(), cwd: cwd.clone(), model: model.clone(),
+        runtime_mode: if thread.runtime_mode == .FullAccess { .FullAccess } else { .ApprovalRequired },
+        interaction_mode: if thread.interaction_mode == .Plan { .Plan } else { .Default },
+        resume: row.resume_id(), setup: .Some(s.cli_setup(start, selection, kind, instance, model)), images,
+    }
+    s.keep_session(row)
+    if start.source_proposed_plan is .Some(plan) { s.mark_implemented(plan, thread.id) }
+    s.set_session(contract.Session {
+        thread_id: thread.id.clone(), status: .Running, provider_name: .Some(kind.id()), provider_instance_id: .Some(instance.clone()),
+        runtime_mode: thread.runtime_mode, active_turn_id: .Some(turn_id.clone()), last_error: .None, updated_at: now,
+    })
+    let turn_count = latest_checkpoint(thread)
+    s.turns.push(RunningTurn {
+        thread_id: thread.id.clone(), turn_id: turn_id.clone(), turn_count,
+        streaming: start.assistant_delivery_mode is .Some(mode) && mode == "streaming",
+    })
+    s.jobs.push(.Turn(TurnJob {
+        thread_id: thread.id.clone(), turn_id, adapter: s.registry.adapter(instance), request,
+        git: if is_repository(cwd) { .Some(s.git(cwd)) } else { .None }, turn_count,
+    }))
+}
+
+/// The checkpoints of a thread are numbered from 1; 0 is the state before its first turn.
+fn latest_checkpoint(thread: contract.Thread) -> u64 {
+    let last: u64 = 0
+    for c in thread.checkpoints { if c.checkpoint_turn_count > last { last = c.checkpoint_turn_count } }
+    last
+}
+
+/// How to start the CLI: the server's settings, changed by what came with the turn.
+fn Server.cli_setup(s: Server, start: contract.ThreadTurnStartRequested, selection: ModelSelection, kind: provider.ProviderKind, instance: str, model: str) -> backend.CliSetup {
+    let paths: SentProviderOptions = if start.provider_options.is_empty() { SentProviderOptions {} } else { std.json.decode(start.provider_options) catch { _ => SentProviderOptions {} } }
+    let own = if kind == .ClaudeAgent { paths.claude_agent } else if kind == .Codex { paths.codex } else { SentPaths {} }
+    let registry = s.registry.clone()
+    let config = registry.settings.get(instance)
+    if backend.is_binary_path(own.binary_path) { config.binary_path = own.binary_path.trim().clone() }
+    if backend.is_home_dir(own.home_path) { config.home_dir = own.home_path.trim().clone() }
+    registry.settings.set(instance, config)
+    let setup = registry.setup(instance, model)
+    let options: SentModelOptions = if start.model_options.is_empty() { SentModelOptions {} } else { std.json.decode(start.model_options) catch { _ => SentModelOptions {} } }
+    let effort = if kind == .ClaudeAgent { options.claude_agent.effort.clone() } else { options.codex.reasoning_effort.clone() }
+    for option in selection.options {
+        if option.id != "effort" && option.id != "reasoningEffort" { continue }
+        effort = std.json.decode(option.value) catch { _ => continue }
+    }
+    if !effort.is_empty() {
+        setup.options.retain { o => o.id != "effort" }
+        setup.options.push(provider.ProviderOptionSelection { id: "effort", value: .Str(effort) })
+    }
+    setup
+}
+
+/// Name a thread, and the branch of its new worktree, after its first message.
+fn Server.name_thread(mut s: Server, thread: contract.Thread, message: contract.Message, cwd: str) {
+    for m in thread.messages { if m.role == .User && m.id != message.id { return } }
+    let untitled = thread.title.trim() == DEFAULT_TITLE
+    let temporary = thread.worktree_path.is_some() && thread.branch is .Some(branch) && is_temporary_branch(branch)
+    if !s.registry.is_real("codex") || (!untitled && !temporary) { return }
+    s.jobs.push(.Name(NameJob {
+        thread_id: thread.id.clone(), message: message.text.clone(),
+        text: backend.TextGeneration {
+            setup: s.registry.setup("codex", backend.TEXT_GENERATION_MODEL), model: backend.TEXT_GENERATION_MODEL,
+            cwd: cwd.clone(), temp_dir: s.config.file("tmp"),
+        },
+        title: if untitled { thread.title.clone() } else { "" },
+        branch: if temporary { (thread.branch ?? "").clone() } else { "" },
+        git: s.git(cwd),
+    }))
+}
+
+fn Server.mark_implemented(mut s: Server, plan: contract.PlanReference, by: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    let .Some(thread) = s.thread(plan.thread_id) else { return }
+    let .Some(i) = thread.proposed_plans.find_index({ p => p.id == plan.plan_id }) else { return }
+    let next = thread.proposed_plans[i].clone()
+    if next.implemented_at.is_some() { return }
+    let now = now_iso()
+    next.implemented_at = .Some(now.clone())
+    next.implementation_thread_id = .Some(by.clone())
+    next.updated_at = now.clone()
+    s.command("source-proposed-plan-implemented", .ThreadProposedPlanUpsert { thread_id: plan.thread_id.clone(), proposed_plan: next, created_at: now })
+}
+
+fn Server.is_bound(s: Server, thread_id: str) -> bool { s.thread_session(thread_id) is .Some(session) && session.status != .Stopped }
+
+fn Server.interrupt(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    if !s.is_bound(thread_id) {
+        return s.note(thread_id, .None, "error", "provider.turn.interrupt.failed", "Provider turn interrupt failed", std.json.encode(Detail { detail: NO_SESSION.clone() }))
+    }
+    let .Some(i) = s.running_index(thread_id) else { return }
+    s.orders.push(.Stop { turn_id: s.turns[i].turn_id.clone() })
+    s.turns[i].interrupted = !s.turns[i].finished
+    s.finish(i, .None)
+}
+
+/// End the provider session: the next turn starts a new one.
+fn Server.stop_session(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    let session = s.thread_session(thread_id)
+    s.end_thread(thread_id)
+    s.set_session(contract.Session {
+        thread_id: thread_id.clone(), status: .Stopped,
+        provider_name: if session is .Some(x) { x.provider_name.clone() } else { .None },
+        provider_instance_id: if session is .Some(x) { x.provider_instance_id.clone() } else { .None },
+        runtime_mode: if session is .Some(x) { x.runtime_mode } else { .FullAccess },
+        active_turn_id: .None, last_error: if session is .Some(x) { x.last_error.clone() } else { .None }, updated_at: "",
+    })
+}
+
+fn Server.end_thread(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    s.waiting.retain { x => x.thread_id != thread_id }
+    if s.running_index(thread_id) is .Some(i) {
+        s.orders.push(.Stop { turn_id: s.turns[i].turn_id.clone() })
+        s.finish(i, .None)
+    }
+    s.sessions.retain { row => row.thread_id != thread_id }
+    s.engine.delete_session(thread_id)
+}
+
+/// Where a request of a thread's running turn is.
+fn Server.open_request(s: Server, thread_id: str, id: str, is_question: bool) -> Option<(u64, u64)> {
+    let .Some(i) = s.running_index(thread_id) else { return .None }
+    let .Some(k) = s.turns[i].requests.find_index({ r => r.id == id && r.is_question == is_question }) else { return .None }
+    .Some((i, k))
+}
+
+fn stale_request(what: str, id: str) -> str {
+    "Stale pending $what request: $id. Provider callback state does not survive app restarts or recovered sessions. Restart the turn to continue."
+}
+
+fn Server.refuse_answer(mut s: Server, thread_id: str, id: str, kind: str, summary: str, what: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    let detail = if s.is_bound(thread_id) { stale_request(what, id) } else { NO_SESSION.clone() }
+    s.note(thread_id, .None, "error", kind, summary, std.json.encode(RequestDetail { detail, request_id: id.clone() }))
+}
+
+fn Server.decide(mut s: Server, x: contract.ThreadApprovalResponseRequested) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    let .Some((i, k)) = s.open_request(x.thread_id, x.request_id, false) else {
+        return s.refuse_answer(x.thread_id, x.request_id, "provider.approval.respond.failed", "Provider approval response failed", "approval")
+    }
+    let request = s.turns[i].requests.remove(k) catch { _ => return }
+    let turn_id = s.turns[i].turn_id.clone()
+    let decision = provider.Decision.from_word(x.decision) ?? .Decline
+    s.orders.push(.Decide { turn_id: turn_id.clone(), id: request.adapter_id.clone(), decision })
+    s.note_resolved(x.thread_id, turn_id, request, decision.id())
+}
+
+fn Server.answer_questions(mut s: Server, x: contract.ThreadUserInputResponseRequested) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    let .Some((i, k)) = s.open_request(x.thread_id, x.request_id, true) else {
+        return s.refuse_answer(x.thread_id, x.request_id, "provider.user-input.respond.failed", "Provider user input response failed", "user-input")
+    }
+    let request = s.turns[i].requests.remove(k) catch { _ => return }
+    let turn_id = s.turns[i].turn_id.clone()
+    s.orders.push(.Answer { turn_id: turn_id.clone(), id: request.adapter_id.clone(), answers: .Some(read_answers(x.answers)) })
+    s.note(x.thread_id, .Some(turn_id), "info", "user-input.resolved", "User input submitted", std.json.encode(Resolved { request_id: request.id.clone(), answers: x.answers.clone() }))
+}
+
+/// Answers by question id, each a text or several.
+fn read_answers(json: str) -> Vec<provider.Answer> {
+    let value = std.json.Value.parse(json) catch { _ => return [] }
+    let answers: Vec<provider.Answer> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let text = match values[i] {
+                .Str { value } => value.clone()
+                .List { items } => {
+                    let parts: Vec<str> = []
+                    for k in 0..items.len() { if items[k].as_str() is .Some(part) { parts.push(part) } }
+                    std.text.join(parts, ", ")
+                }
+                other => other.encode()
+            }
+            answers.push(provider.Answer { id: keys[i].clone(), text })
+        }
+    }
+    answers
+}
+
+fn Server.revert(mut s: Server, x: contract.ThreadCheckpointRevertRequested) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    try {
+        let .Some(thread) = s.thread(x.thread_id) else { fail TurnRefused { detail: "Thread was not found in read model." } }
+        if s.running_index(x.thread_id).is_some() || s.reverting.contains(x.thread_id) { fail TurnRefused { detail: "Interrupt the current turn before reverting checkpoints." } }
+        let row = s.sessions.find_index { row => row.thread_id == x.thread_id }
+        let cwd = if row is .Some(i) { (s.sessions[i].payload.cwd ?? "").clone() } else { "" }
+        if cwd.is_empty() { fail TurnRefused { detail: "No active provider session with workspace cwd is bound to this thread." } }
+        if !is_repository(cwd) { fail TurnRefused { detail: "Checkpoints are unavailable because this project is not a git repository." } }
+        let last = latest_checkpoint(thread)
+        if x.turn_count > last { fail TurnRefused { detail: "Checkpoint turn count ${x.turn_count} exceeds current turn count $last." } }
+        let ref = if x.turn_count == 0 { checkpoint_ref(x.thread_id, 0) } else { "" }
+        let stale: Vec<str> = []
+        for c in thread.checkpoints {
+            if c.checkpoint_turn_count == x.turn_count { ref = c.checkpoint_ref.clone() }
+            if c.checkpoint_turn_count > x.turn_count { stale.push(c.checkpoint_ref.clone()) }
+        }
+        if ref.is_empty() { fail TurnRefused { detail: "Checkpoint ref for turn ${x.turn_count} is unavailable in read model." } }
+        s.reverting.push(x.thread_id.clone())
+        s.jobs.push(.Revert(RevertJob { thread_id: x.thread_id.clone(), turn_count: x.turn_count, git: s.git(cwd), ref, stale }))
+    } catch { TurnRefused { detail } => s.revert_failed(x.thread_id, x.turn_count, detail) }
+}
