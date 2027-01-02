@@ -14,6 +14,9 @@ pub struct TurnJob {
     pub turn_count: u64,
 }
 
+/// Records the files of a turn that is over.
+pub struct CaptureJob { pub turn_id: str, pub git: Git, pub before: str, pub after: str }
+
 pub struct RevertJob {
     pub thread_id: str,
     pub turn_count: u64,
@@ -35,14 +38,15 @@ pub struct NameJob {
     pub git: Git,
 }
 
-pub enum Job { Turn(TurnJob), Revert(RevertJob), Name(NameJob) }
+pub enum Job { Turn(TurnJob), Capture(CaptureJob), Revert(RevertJob), Name(NameJob) }
 
 pub enum JobReport {
     Event { turn_id: str, event: backend.ProviderEvent },
     /// The files of a finished turn, recorded as its checkpoint.
     Captured { turn_id: str, ref: str, files: Vec<contract.CheckpointFile>, problem: Option<str> },
-    CaptureFailed { turn_id: str, problem: str },
-    /// The turn's process and its checkpoint are done.
+    /// Neither these files nor, with `over`, those of any later moment of the turn are recorded.
+    CaptureFailed { turn_id: str, problem: str, over: bool },
+    /// The turn's process is done.
     Ended { turn_id: str },
     Reverted { thread_id: str, turn_count: u64, problem: Option<str> },
     Titled { thread_id: str, old: str, title: str },
@@ -141,7 +145,7 @@ fn run_turn(job: TurnJob, desk: view std.sync.Mutex<Desk>, reports: std.sync.Cha
     let before = checkpoint_ref(job.thread_id, job.turn_count)
     if job.git is .Some(git) {
         try { if !git.has_checkpoint(before)? { git.capture(before)? } } catch {
-            GitError { message } => report(reports, .CaptureFailed { turn_id: job.turn_id.clone(), problem: message.clone() })
+            GitError { message } => report(reports, .CaptureFailed { turn_id: job.turn_id.clone(), problem: message.clone(), over: false })
         }
     }
     // The first arm to end cancels the other; cancelling the first aborts the provider's process.
@@ -149,16 +153,16 @@ fn run_turn(job: TurnJob, desk: view std.sync.Mutex<Desk>, reports: std.sync.Cha
         run_adapter(job, desk, reports),
         wait_for_stop(desk, job.turn_id),
     }
-    if job.git is .Some(git) && !desk.with({ mut d => d.closed }) {
-        let after = checkpoint_ref(job.thread_id, job.turn_count + 1)
-        try {
-            git.capture(after)?
-            let problem: Option<str> = .None
-            let files = git.changed_files(before, after) catch { e => { problem = .Some(e.message.clone()); [] } }
-            report(reports, .Captured { turn_id: job.turn_id.clone(), ref: after, files, problem })
-        } catch { GitError { message } => report(reports, .CaptureFailed { turn_id: job.turn_id.clone(), problem: message.clone() }) }
-    }
     report(reports, .Ended { turn_id: job.turn_id.clone() })
+}
+
+fn run_capture(job: CaptureJob, reports: std.sync.Channel<Inbound>) needs { FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        job.git.capture(job.after)?
+        let problem: Option<str> = .None
+        let files = job.git.changed_files(job.before, job.after) catch { e => { problem = .Some(e.message.clone()); [] } }
+        report(reports, .Captured { turn_id: job.turn_id.clone(), ref: job.after.clone(), files, problem })
+    } catch { GitError { message } => report(reports, .CaptureFailed { turn_id: job.turn_id.clone(), problem: message.clone(), over: true }) }
 }
 
 fn run_revert(job: RevertJob, reports: std.sync.Channel<Inbound>) needs { std.sys.Process } {
@@ -237,6 +241,7 @@ fn run_job(job: Job, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<
 } {
     match job {
         .Turn(turn) => run_turn(turn, desk, reports)
+        .Capture(capture) => run_capture(capture, reports)
         .Revert(revert) => run_revert(revert, reports)
         .Name(name) => run_naming(name, reports)
     }

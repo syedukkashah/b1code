@@ -95,16 +95,14 @@ fn Server.take_report(mut s: Server, report: JobReport) needs { Sqlite, std.sys.
             if s.turns.find_index({ t => t.turn_id == turn_id && !t.finished }) is .Some(i) { s.take_event(i, event) }
         }
         .Captured { turn_id, ref, files, problem } => s.captured(turn_id, ref, files, problem)
-        .CaptureFailed { turn_id, problem } => {
+        .CaptureFailed { turn_id, problem, over } => {
             let .Some(i) = s.turns.find_index({ t => t.turn_id == turn_id }) else { return }
             s.capture_failed(s.turns[i].thread_id.clone(), turn_id, problem)
+            if over { s.recorded(turn_id) }
         }
         .Ended { turn_id } => {
-            let .Some(i) = s.turns.find_index({ t => t.turn_id == turn_id }) else { return }
-            if !s.turns[i].finished { s.finish(i, .None) }
-            let ended = s.turns.remove(i) catch { _ => return }
             s.orders.push(.Ended { turn_id: turn_id.clone() })
-            s.start_waiting(ended.thread_id)
+            if s.turns.find_index({ t => t.turn_id == turn_id }) is .Some(i) { s.turn_over(i) }
         }
         .Reverted { thread_id, turn_count, problem } => {
             s.reverting.retain { id => id != thread_id }
@@ -299,20 +297,20 @@ fn Server.capture_failed(mut s: Server, thread_id: str, turn_id: str, problem: s
     s.note(thread_id, .Some(turn_id.clone()), "error", "checkpoint.capture.failed", "Checkpoint capture failed", std.json.encode(Detail { detail: problem.clone() }))
 }
 
-fn Server.captured(mut s: Server, turn_id: str, ref: str, files: Vec<contract.CheckpointFile>, problem: Option<str>) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+fn Server.captured(mut s: Server, turn_id: str, ref: str, files: Vec<contract.CheckpointFile>, problem: Option<str>) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let .Some(i) = s.turns.find_index({ t => t.turn_id == turn_id }) else { return }
-    if !s.turns[i].finished { s.finish(i, .None) }
     let thread_id = s.turns[i].thread_id.clone()
-    let .Some(thread) = s.thread(thread_id) else { return }
+    let .Some(thread) = s.thread(thread_id) else { return s.recorded(turn_id) }
     if problem is .Some(detail) { s.capture_failed(thread_id, turn_id, detail) }
     let status: contract.CheckpointStatus = if s.turns[i].failed { .Error } else if s.turns[i].interrupted { .Missing } else { .Ready }
     let message_id = "assistant:$turn_id"
     for m in thread.messages { if m.role == .Assistant && m.turn_id == .Some(turn_id.clone()) { message_id = m.id.clone() } }
     let now = now_iso()
-    let turn_count = s.turns[i].turn_count + 1
+    let turn_count = latest_checkpoint(thread) + 1
     s.command("checkpoint-turn-diff-complete", .ThreadTurnDiffComplete {
         thread_id: thread_id.clone(), turn_id: turn_id.clone(), completed_at: now.clone(), checkpoint_ref: ref.clone(), status,
         files: files.clone(), assistant_message_id: .Some(message_id), checkpoint_turn_count: turn_count, created_at: now,
     })
     s.note(thread_id, .Some(turn_id.clone()), "info", "checkpoint.captured", "Checkpoint captured", std.json.encode(CapturedPayload { turn_count, status: contract.wire_name(status) }))
+    s.recorded(turn_id)
 }

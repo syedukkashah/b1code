@@ -85,8 +85,6 @@ test "a turn runs, asks and ends, and the next one continues its session" {
         r.event(turn, .Completed)
         assert r.thread().session is .Some(session) && session.status == .Ready && session.active_turn_id.is_none()
         assert r.started().is_none()
-        r.report(.Captured { turn_id: turn.clone(), ref: "r1", files: [contract.CheckpointFile { path: "a", kind: "modified", additions: 1, deletions: 0 }], problem: .None })
-        assert r.thread().checkpoints[0].checkpoint_turn_count == 1
         r.report(.Ended { turn_id: turn })
         let .Some((second, resumed, _)) = r.started() else { assert false; return }
         assert resumed == .Some("codex-1")
@@ -220,6 +218,36 @@ test "prompts that waited when the server stopped are reported once" {
             assert again.thread().session is .Some(session) && session.status == .Interrupted
             again.server.engine.db.close()
         }
+    }
+}
+
+/// The capture that the newest job does.
+fn Rig.capture(r: Rig) -> Option<(str, str)> {
+    for job in r.server.jobs { if job is .Capture(c) { return .Some((c.turn_id.clone(), c.after.clone())) } }
+    .None
+}
+
+test "files are recorded turn by turn" {
+    provide { std.sys.Host, Sqlite } {
+        let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        std.sys.Fs.make_dir_all(std.path.join(folder.path(), ".git"))?
+        let r = open_rig(folder.path())?
+        assert r.turn("m1", "") == ""
+        let .Some((turn, _, _)) = r.started() else { assert false; return }
+        r.server.jobs.clear()
+        assert r.turn("m2", "") == ""
+        r.event(turn, .Completed)
+        assert r.capture().is_none()
+        r.report(.Ended { turn_id: turn.clone() })
+        let .Some((recorded, ref)) = r.capture() else { assert false; return }
+        assert recorded == turn && ref == checkpoint_ref("t1", 1)
+        // The next turn could change the files, so it waits.
+        assert r.started().is_none()
+        r.report(.Captured { turn_id: turn, ref, files: [contract.CheckpointFile { path: "a", kind: "modified", additions: 1, deletions: 0 }], problem: .None })
+        assert r.thread().checkpoints[0].checkpoint_turn_count == 1
+        assert r.started().is_some()
+        r.server.engine.db.close()
     }
 }
 

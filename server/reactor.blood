@@ -152,7 +152,7 @@ fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) ne
     })
     let turn_count = latest_checkpoint(thread)
     s.turns.push(RunningTurn {
-        thread_id: thread.id.clone(), turn_id: turn_id.clone(), turn_count,
+        thread_id: thread.id.clone(), turn_id: turn_id.clone(),
         streaming: start.assistant_delivery_mode is .Some(mode) && mode == "streaming",
     })
     s.jobs.push(.Turn(TurnJob {
@@ -160,6 +160,8 @@ fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) ne
         git: if is_repository(cwd) { .Some(s.git(cwd)) } else { .None }, turn_count,
     }))
 }
+
+fn Server.checkpoint_count(s: Server, thread_id: str) -> u64 { if s.thread(thread_id) is .Some(thread) { latest_checkpoint(thread) } else { 0 } }
 
 /// The checkpoints of a thread are numbered from 1; 0 is the state before its first turn.
 fn latest_checkpoint(thread: contract.Thread) -> u64 {

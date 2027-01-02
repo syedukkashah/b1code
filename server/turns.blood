@@ -12,7 +12,6 @@ struct OpenRequest { id: str, adapter_id: str, kind: str, is_question: bool }
 struct RunningTurn {
     thread_id: str,
     turn_id: str,
-    turn_count: u64,
     streaming: bool,
     /// The assistant message being written, and the part of it no event has yet.
     message_id: Option<str> = .None,
@@ -20,8 +19,11 @@ struct RunningTurn {
     marked: bool = false,
     held: str = "",
     requests: Vec<OpenRequest> = [],
-    /// Over for the clients; its process or its checkpoint may still be at work.
+    /// Over for the clients. The provider may still be stopping it, until `over`, and then its files are
+    /// recorded.
     finished: bool = false,
+    over: bool = false,
+    recording: bool = false,
     failed: bool = false,
     interrupted: bool = false,
 }
