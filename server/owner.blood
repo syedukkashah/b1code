@@ -29,7 +29,7 @@ fn forget_owner(config: Config, id: str) needs { std.sys.Fs } { remove_file(std.
 
 /// Whether the thread's turn runs in another server.
 fn Server.runs_elsewhere(s: Server, thread_id: str) -> bool needs { std.sys.Fs } {
-    if s.running_index(thread_id).is_some() { return false }
+    if s.is_busy(thread_id) { return false }
     let .Some(session) = s.thread_session(thread_id) else { return false }
     if session.status != .Running && session.status != .Starting { return false }
     let .Some(i) = s.sessions.find_index({ row => row.thread_id == thread_id }) else { return false }

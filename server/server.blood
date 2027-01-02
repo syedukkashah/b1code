@@ -59,6 +59,7 @@ pub struct Server {
     priv sessions: Vec<SessionRow> = [],
     priv turns: Vec<RunningTurn> = [],
     priv waiting: Vec<contract.ThreadTurnStartRequested> = [],
+    priv live: Vec<LiveSession> = [],
     /// The threads whose files are being put back.
     priv reverting: Vec<str> = [],
     /// What to start and to tell running turns once the batch is stored.
@@ -76,7 +77,12 @@ pub struct Server {
 }
 
 /// What the server knows about turns and does not store.
-struct TurnMemory { turns: Vec<RunningTurn>, waiting: Vec<contract.ThreadTurnStartRequested>, reverting: Vec<str> }
+struct TurnMemory {
+    turns: Vec<RunningTurn>,
+    waiting: Vec<contract.ThreadTurnStartRequested>,
+    live: Vec<LiveSession>,
+    reverting: Vec<str>,
+}
 
 pub fn Server.open(config: Config) -> Server needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { DbError } {
     config.make_folders() catch { e => fail DbError { message: "$e" } }
@@ -144,6 +150,7 @@ fn Server.take_back(mut s: Server, reason: str) needs { Sqlite } {
     if std.mem.replace(mut s.before, .None) is .Some(before) {
         s.turns = before.turns
         s.waiting = before.waiting
+        s.live = before.live
         s.reverting = before.reverting
     }
     s.sessions = s.engine.db.load_provider_sessions() catch { _ => return }
@@ -193,7 +200,9 @@ fn Server.bootstrap(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random
 /// Take in one message of the sockets. What it leads to is sent by `settle`.
 pub fn Server.receive(mut s: Server, inbound: Inbound) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
     if s.before.is_none() {
-        s.before = .Some(TurnMemory { turns: s.turns.clone(), waiting: s.waiting.clone(), reverting: s.reverting.clone() })
+        s.before = .Some(TurnMemory {
+            turns: s.turns.clone(), waiting: s.waiting.clone(), live: s.live.clone(), reverting: s.reverting.clone(),
+        })
     }
     match inbound {
         .Joined { client } => s.joined.push(client)

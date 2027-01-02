@@ -33,14 +33,29 @@ fn Rig.report(mut r: Rig, move what: JobReport) needs { Sqlite, std.sys.Clock, s
 }
 
 fn Rig.event(mut r: Rig, turn_id: str, move event: backend.ProviderEvent) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
-    r.report(.Event { turn_id: turn_id.clone(), event })
+    r.report(.Event { session: r.session(), event: in_turn(turn_id, event) })
+}
+
+fn in_turn(turn_id: str, move event: backend.ProviderEvent) -> backend.ProviderEvent { .OfTurn { turn_id: turn_id.clone(), event: std.Box.new(event) } }
+
+/// The newest session.
+fn Rig.session(r: Rig) -> str {
+    let n = r.server.live.len()
+    if n == 0 { "" } else { r.server.live[n - 1].session.clone() }
+}
+
+/// The provider's own id for its session.
+fn Rig.ready(mut r: Rig, id: str) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    r.report(.Event { session: r.session(), event: .SessionReady { session_id: .Some(id.clone()) } })
 }
 
 fn Rig.thread(r: Rig) -> contract.Thread { r.server.engine.projection.model.threads[0].clone() }
 
-/// The turn that the newest job runs.
+/// The oldest prompt that is on its way to a session.
 fn Rig.started(r: Rig) -> Option<(str, Option<str>, str)> {
-    for job in r.server.jobs { if job is .Turn(t) { return .Some((t.turn_id.clone(), t.request.resume_id(), t.request.model.clone())) } }
+    for order in r.server.orders {
+        if order.news is .Turn { turn_id, request, .. } { return .Some((turn_id.clone(), request.resume_id(), request.model.clone())) }
+    }
     .None
 }
 
@@ -56,9 +71,9 @@ test "a turn runs, asks and ends, and the next one continues its session" {
         assert resume.is_none()
         assert model == "gpt-5.4"
         assert r.thread().session is .Some(session) && session.status == .Running && session.active_turn_id == .Some(turn.clone())
-        r.server.jobs.clear()
+        r.server.orders.clear()
 
-        r.event(turn, .SessionReady { session_id: .Some("codex-1") })
+        r.ready("codex-1")
         r.event(turn, .AssistantDelta("Hel"))
         r.event(turn, .AssistantDelta("lo"))
         assert r.thread().messages[1].text == "Hello"
@@ -75,7 +90,7 @@ test "a turn runs, asks and ends, and the next one continues its session" {
         let answer = "{\"type\":\"thread.approval.respond\",\"threadId\":\"t1\",\"requestId\":\"$id\",\"decision\":\"accept\",\"createdAt\":\"$AT\"}"
         assert r.send(answer) == ""
         assert r.server.orders.len() == 1
-        assert r.server.orders[0] is .Decide { id: given, decision, .. } && given == "0" && decision == .Accept
+        assert r.server.orders[0].news is .Decide { id: given, decision, .. } && given == "0" && decision == .Accept
         assert r.send(answer) == ""
         assert r.kinds() == ["tool.completed", "approval.requested", "approval.resolved", "provider.approval.respond.failed"]
 
@@ -83,18 +98,31 @@ test "a turn runs, asks and ends, and the next one continues its session" {
         assert r.turn("m2", "") == ""
         assert r.started().is_none()
         r.event(turn, .Completed)
-        assert r.thread().session is .Some(session) && session.status == .Ready && session.active_turn_id.is_none()
-        assert r.started().is_none()
-        r.report(.Ended { turn_id: turn })
-        let .Some((second, resumed, _)) = r.started() else { assert false; return }
-        assert resumed == .Some("codex-1")
+        let .Some((second, _, _)) = r.started() else { assert false; return }
+        assert r.thread().session is .Some(session) && session.status == .Running && session.active_turn_id == .Some(second.clone())
 
-        // A buffered message shows when it is done.
+        // A buffered message shows when it is done. Marked messages are split where the provider says so.
+        r.event(second, .MessageStarted("x1"))
         r.event(second, .AssistantDelta("Bye"))
         assert r.thread().messages.len() == 3
+        r.event(second, .ToolStarted(provider.WorkItem { title: "Ran command", item_type: "command_execution", detail: "ls" }))
+        r.event(second, .MessageEnded)
+        r.event(second, .MessageStarted("x1"))
+        r.event(second, .AssistantDelta("Again"))
         r.event(second, .Failed("no luck"))
-        assert r.thread().messages[3].text == "Bye"
+        let said = r.thread().messages[3..].to_vec()
+        assert said.map({ m => m.text.clone() }) == ["Bye", "Again"]
+        assert said[0].id == "assistant:x1" && said[1].id == "assistant:x1:$second"
+        let notes = r.thread().activities[4..].to_vec()
+        assert notes.map({ a => a.kind.clone() }) == ["tool.started", "runtime.error"]
+        assert notes[0].summary == "Ran command started"
         assert r.thread().session is .Some(session) && session.status == .Error && session.last_error == .Some("no luck")
+
+        // The process ends; the next turn starts another that continues the session.
+        r.report(.SessionOver { session: r.session(), problem: .Some("gone") })
+        r.server.orders.clear()
+        assert r.turn("m3", "") == ""
+        assert r.started() is .Some(third) && third.1 == .Some("codex-1")
         r.server.engine.db.close()
     }
 }
@@ -134,7 +162,7 @@ test "a server that starts again ends cut off turns and keeps their sessions" {
         let r = open_rig(folder.path())?
         assert r.turn("m1", "") == ""
         let .Some((turn, _, _)) = r.started() else { assert false; return }
-        r.event(turn, .SessionReady { session_id: .Some("codex-1") })
+        r.ready("codex-1")
         r.server.engine.db.close()
 
         let again = Rig { server: Server.open(Config { home: folder.path(), cwd: folder.path(), token: "0123456789abcdef" })? }
@@ -146,7 +174,7 @@ test "a server that starts again ends cut off turns and keeps their sessions" {
 
         // Interrupting tells the turn to stop; stopping the session forgets it.
         assert again.send("{\"type\":\"thread.turn.interrupt\",\"threadId\":\"t1\",\"createdAt\":\"$AT\"}") == ""
-        assert again.server.orders[0] is .Stop { .. }
+        assert again.server.orders[1].news is .Stop
         assert again.send("{\"type\":\"thread.session.stop\",\"threadId\":\"t1\",\"createdAt\":\"$AT\"}") == ""
         assert again.thread().session is .Some(stopped) && stopped.status == .Stopped
         assert again.server.engine.db.load_provider_sessions()?.is_empty()
@@ -169,13 +197,13 @@ test "what a turn reports while the database is locked is stored later" {
         let r = open_rig(folder.path())?
         assert r.turn("m1", "") == ""
         let .Some((turn, _, _)) = r.started() else { assert false; return }
-        r.server.jobs.clear()
+        r.server.orders.clear()
         r.event(turn, .AssistantDelta("The "))
         let other = Db.open(r.server.config.database())?
         r.server.engine.db.exec("PRAGMA busy_timeout = 10")?
         other.exec("BEGIN IMMEDIATE")?
-        r.server.receive(.Job(.Event { turn_id: turn.clone(), event: .AssistantDelta("answer") }))
-        r.server.receive(.Job(.Event { turn_id: turn.clone(), event: .Completed }))
+        r.server.receive(.Job(.Event { session: r.session(), event: in_turn(turn, .AssistantDelta("answer")) }))
+        r.server.receive(.Job(.Event { session: r.session(), event: in_turn(turn, .Completed) }))
         assert r.server.settle().is_empty()
         assert r.server.has_unstored()
         assert r.thread().session is .Some(session) && session.status == .Running
@@ -191,7 +219,6 @@ test "what a turn reports while the database is locked is stored later" {
         assert !r.server.has_unstored()
         assert r.thread().messages.map({ m => m.text.clone() }) == ["do m1", "The answer"]
         assert r.thread().session is .Some(ended) && ended.status == .Ready
-        r.report(.Ended { turn_id: turn })
         assert r.turn("m3", "") == ""
         assert r.started().is_some()
         r.server.engine.db.close()
@@ -205,9 +232,9 @@ test "prompts that waited when the server stopped are reported once" {
         let r = open_rig(folder.path())?
         assert r.turn("m1", "") == ""
         let .Some((turn, _, _)) = r.started() else { assert false; return }
+        r.server.orders.clear()
         for id in ["m2", "m3", "m4"] { assert r.turn(id, "") == "" }
         r.event(turn, .Completed)
-        r.report(.Ended { turn_id: turn })
         // The second turn runs now, and two prompts wait.
         assert r.server.engine.db.load_provider_sessions()?[0].payload.unsent == ["m3", "m4"]
         r.server.engine.db.close()
@@ -234,19 +261,35 @@ test "files are recorded turn by turn" {
         std.sys.Fs.make_dir_all(std.path.join(folder.path(), ".git"))?
         let r = open_rig(folder.path())?
         assert r.turn("m1", "") == ""
+        assert r.server.orders[0].news is .Turn { baseline, .. } && baseline.is_some()
         let .Some((turn, _, _)) = r.started() else { assert false; return }
-        r.server.jobs.clear()
-        assert r.turn("m2", "") == ""
-        r.event(turn, .Completed)
+        r.server.orders.clear()
+        r.ready("codex-1")
+
+        // A stop ends the turn for the clients; its files are recorded once the provider has stopped it.
+        assert r.send("{\"type\":\"thread.turn.interrupt\",\"threadId\":\"t1\",\"createdAt\":\"$AT\"}") == ""
+        assert r.server.orders[0].news is .Stop
+        assert r.thread().session is .Some(stopped) && stopped.status == .Ready
         assert r.capture().is_none()
-        r.report(.Ended { turn_id: turn.clone() })
+        assert r.turn("m2", "") == ""
+        assert r.started().is_none()
+        r.event(turn, .Interrupted)
         let .Some((recorded, ref)) = r.capture() else { assert false; return }
         assert recorded == turn && ref == checkpoint_ref("t1", 1)
-        // The next turn could change the files, so it waits.
-        assert r.started().is_none()
-        r.report(.Captured { turn_id: turn, ref, files: [contract.CheckpointFile { path: "a", kind: "modified", additions: 1, deletions: 0 }], problem: .None })
-        assert r.thread().checkpoints[0].checkpoint_turn_count == 1
-        assert r.started().is_some()
+        r.report(.Captured { turn_id: turn.clone(), ref, files: [contract.CheckpointFile { path: "a", kind: "modified", additions: 1, deletions: 0 }], problem: .None })
+        assert r.thread().checkpoints[0].checkpoint_turn_count == 1 && r.thread().checkpoints[0].status == .Missing
+
+        let .Some((second, _, _)) = r.started() else { assert false; return }
+        r.server.orders.clear()
+        r.server.jobs.clear()
+        r.event(second, .Completed)
+        r.report(.CaptureFailed { turn_id: second, problem: "no disk", over: true })
+        assert r.turn("m3", "") == ""
+        let .Some((third, _, _)) = r.started() else { assert false; return }
+        r.server.jobs.clear()
+        r.event(third, .Completed)
+        r.report(.Captured { turn_id: third, ref: "r2", files: [], problem: .None })
+        assert r.thread().checkpoints.len() == 2
         r.server.engine.db.close()
     }
 }
@@ -266,6 +309,7 @@ test "a second server leaves the turns of a running one alone" {
             defer std.sys.Fs.Lock.release(move lock)
             assert r.turn("m1", "") == ""
             let .Some((turn, _, _)) = r.started() else { assert false; return }
+            r.server.orders.clear()
             assert r.turn("m2", "") == ""
             // Neither starting nor a command takes the turn away.
             let third = Rig { server: Server.open(config)? }
@@ -276,9 +320,8 @@ test "a second server leaves the turns of a running one alone" {
             assert other.send(interrupt) == ""
             assert other.kinds() == ["provider.turn.start.failed", "provider.turn.interrupt.failed"]
             assert other.thread().session is .Some(busy) && busy.status == .Running
-            r.event(turn, .SessionReady { session_id: .Some("codex-1") })
+            r.ready("codex-1")
             r.event(turn, .Completed)
-            r.report(.Ended { turn_id: turn })
             r.server.engine.db.close()
         }
         // The first server ended with its second turn running, so the other may take the thread.

@@ -58,8 +58,8 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
     defer outbound.close_drain(|move _m: Vec<Outbound>| ())
     let jobs = std.sync.Channel.unbounded<Job>()
     defer jobs.close_drain(|move _j: Job| ())
-    let desk = std.sync.Mutex.new(Desk {})
-    defer { let _ = std.sync.Mutex.into_inner(move desk) }
+    let desk = std.sync.Mutex.new(Desk.new())
+    defer { std.sync.Mutex.into_inner(move desk).release() }
     let attachments = config.attachments()
     scope {
         let workers = fork { run_jobs(jobs, desk, inbound) }
@@ -82,7 +82,7 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
                 message = if taken >= BATCH { .None } else if inbound.try_recv() is .Ok(next) { .Some(next) } else { .None }
             }
             let out = server.settle()
-            for order in std.mem.take(mut server.orders) { desk.with { mut d => { d.take(order) } } }
+            for order in move std.mem.take(mut server.orders) { desk.with { mut d => { d.take(order) } } }
             for job in move std.mem.take(mut server.jobs) { let _ = jobs.try_send(job) }
             let _ = outbound.send(out)
             waker.wake()

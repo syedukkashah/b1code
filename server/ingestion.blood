@@ -91,25 +91,23 @@ fn plan_payload(explanation: str, steps: Vec<provider.PlanStep>) -> str {
 /// Take in what a job reports.
 fn Server.take_report(mut s: Server, report: JobReport) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     match report {
-        .Event { turn_id, event } => {
-            if s.turns.find_index({ t => t.turn_id == turn_id && !t.finished }) is .Some(i) { s.take_event(i, event) }
-        }
+        .Event { session, event } => s.take_news(session, event)
+        .SessionOver { session, problem } => s.session_over(session, problem)
         .Captured { turn_id, ref, files, problem } => s.captured(turn_id, ref, files, problem)
         .CaptureFailed { turn_id, problem, over } => {
             let .Some(i) = s.turns.find_index({ t => t.turn_id == turn_id }) else { return }
             s.capture_failed(s.turns[i].thread_id.clone(), turn_id, problem)
             if over { s.recorded(turn_id) }
         }
-        .Ended { turn_id } => {
-            s.orders.push(.Ended { turn_id: turn_id.clone() })
-            if s.turns.find_index({ t => t.turn_id == turn_id }) is .Some(i) { s.turn_over(i) }
-        }
         .Reverted { thread_id, turn_count, problem } => {
             s.reverting.retain { id => id != thread_id }
             if problem is .Some(detail) { s.revert_failed(thread_id, turn_count, detail) } else {
                 s.command("checkpoint-revert-complete", .ThreadRevertComplete { thread_id: thread_id.clone(), turn_count, created_at: now_iso() })
                 // Without any turn left, the agent should not remember one either.
-                if turn_count == 0 { s.forget_session(thread_id) }
+                if turn_count == 0 {
+                    s.end_sessions(thread_id)
+                    s.forget_session(thread_id)
+                }
             }
             s.start_waiting(thread_id)
         }
@@ -148,17 +146,9 @@ fn Server.take_event(mut s: Server, i: u64, event: backend.ProviderEvent) needs 
         return
     }
     // Without marks, whatever else the agent does ends the message before it.
-    if !s.turns[i].marked && !(event is .SessionReady { .. }) { s.end_message(i) }
+    if !s.turns[i].marked { s.end_message(i) }
     let turn: Option<str> = .Some(turn_id.clone())
     match event {
-        .SessionReady { session_id } => {
-            let .Some(id) = session_id else { return }
-            let .Some(at) = s.sessions.find_index({ row => row.thread_id == thread_id }) else { return }
-            let row = s.sessions[at].clone()
-            row.set_resume_id(id)
-            row.last_seen_at = now_iso()
-            s.keep_session(row)
-        }
         .MessageEnded => s.end_message(i)
         .Activity { tone, summary } => s.note_activity(thread_id, turn, tone, summary)
         .ToolStarted(item) => s.note(thread_id, turn, "tool", "tool.started", "${item.title} started", tool_payload(item, ""))
@@ -203,7 +193,7 @@ fn Server.take_event(mut s: Server, i: u64, event: backend.ProviderEvent) needs 
             s.note(thread_id, turn, "error", "runtime.error", "Runtime error", std.json.encode(MessagePayload { message: short_detail(reason) }))
             s.finish(i, .Some(reason.clone()))
         }
-        // The rest is no news for a turn that runs.
+        // The rest is no news for a turn that runs, or `take_news` has seen it.
         _ => ()
     }
 }

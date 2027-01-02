@@ -54,7 +54,7 @@ fn Server.react(mut s: Server, event: contract.Event) needs { Sqlite, std.sys.Cl
 
 /// Start the thread's oldest waiting turn, unless something of the thread is still at work.
 fn Server.start_waiting(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    while s.running_index(thread_id).is_none() && !s.reverting.contains(thread_id) {
+    while !s.is_busy(thread_id) && !s.reverting.contains(thread_id) {
         let .Some(i) = s.waiting.find_index({ x => x.thread_id == thread_id }) else { break }
         let start = s.waiting.remove(i) catch { _ => return }
         try { s.start_turn(start)? } catch { TurnRefused { detail } => s.start_failed(thread_id, detail) }
@@ -86,8 +86,12 @@ fn provider_of_model(model: str, otherwise: provider.ProviderKind) -> provider.P
     otherwise
 }
 
-fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { TurnRefused } {
+fn Server.reload_settings(mut s: Server) needs { std.sys.Fs } {
     if !s.config.mock { s.registry = backend.AdapterRegistry.unchecked(read_settings(s.config), s.vars) }
+}
+
+fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { TurnRefused } {
+    s.reload_settings()
     let .Some(thread) = s.thread(start.thread_id) else { return }
     if thread.deleted_at.is_some() { return }
     let .Some(at) = thread.message_index(start.message_id) else {
@@ -126,7 +130,6 @@ fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) ne
         let bytes = std.sys.Fs.read(path) catch { e => fail TurnRefused { detail: "Cannot read the image '${attachment.name}': ${e.kind.message()}" } }
         images.push(backend.TurnImage { path, media_type, data: std.enc.base64_str(bytes.view_of(), .Standard) })
     }
-    s.name_thread(thread, message, cwd)
 
     let turn_id = new_id()
     let now = now_iso()
@@ -144,6 +147,8 @@ fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) ne
         interaction_mode: if thread.interaction_mode == .Plan { .Plan } else { .Default },
         resume: row.resume_id(), setup: .Some(s.cli_setup(start, selection, kind, instance, model)), images,
     }
+    let streaming = start.assistant_delivery_mode is .Some(mode) && mode == "streaming"
+    s.name_thread(thread, message, cwd)
     s.keep_session(row)
     if start.source_proposed_plan is .Some(plan) { s.mark_implemented(plan, thread.id) }
     s.set_session(contract.Session {
@@ -151,14 +156,11 @@ fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) ne
         runtime_mode: thread.runtime_mode, active_turn_id: .Some(turn_id.clone()), last_error: .None, updated_at: now,
     })
     let turn_count = latest_checkpoint(thread)
-    s.turns.push(RunningTurn {
-        thread_id: thread.id.clone(), turn_id: turn_id.clone(),
-        streaming: start.assistant_delivery_mode is .Some(mode) && mode == "streaming",
-    })
-    s.jobs.push(.Turn(TurnJob {
-        thread_id: thread.id.clone(), turn_id, adapter: s.registry.adapter(instance), request,
-        git: if is_repository(cwd) { .Some(s.git(cwd)) } else { .None }, turn_count,
-    }))
+    let baseline: Option<Baseline> = .None
+    if is_repository(cwd) { baseline = .Some(Baseline { git: s.git(cwd), ref: checkpoint_ref(thread.id, turn_count) }) }
+    let session = s.start_session(thread.id, instance, request)
+    s.turns.push(RunningTurn { session: session.clone(), thread_id: thread.id.clone(), turn_id: turn_id.clone(), streaming })
+    s.order(session, .Turn { turn_id, request, baseline })
 }
 
 fn Server.checkpoint_count(s: Server, thread_id: str) -> u64 { if s.thread(thread_id) is .Some(thread) { latest_checkpoint(thread) } else { 0 } }
@@ -229,7 +231,8 @@ fn Server.interrupt(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock
     if !s.is_bound(thread_id) {
         return s.note(thread_id, .None, "error", "provider.turn.interrupt.failed", "Provider turn interrupt failed", std.json.encode(Detail { detail: NO_SESSION.clone() }))
     }
-    let .Some(i) = s.running_index(thread_id) else {
+    let .Some(i) = s.active_index(thread_id) else {
+        if s.is_busy(thread_id) { return }
         if s.runs_elsewhere(thread_id) {
             return s.note(thread_id, .None, "error", "provider.turn.interrupt.failed", "Provider turn interrupt failed", std.json.encode(Detail { detail: RUNS_ELSEWHERE.clone() }))
         }
@@ -237,8 +240,8 @@ fn Server.interrupt(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock
         if s.thread_session(thread_id) is .Some(session) && (session.status == .Running || session.status == .Starting) { s.cut_off(session) }
         return
     }
-    s.orders.push(.Stop { turn_id: s.turns[i].turn_id.clone() })
-    s.turns[i].interrupted = !s.turns[i].finished
+    s.order(s.turns[i].session.clone(), .Stop)
+    s.turns[i].interrupted = true
     s.finish(i, .None)
 }
 
@@ -257,17 +260,15 @@ fn Server.stop_session(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Cl
 
 fn Server.end_thread(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
     s.waiting.retain { x => x.thread_id != thread_id }
-    if s.running_index(thread_id) is .Some(i) {
-        s.orders.push(.Stop { turn_id: s.turns[i].turn_id.clone() })
-        s.finish(i, .None)
-    }
+    if s.active_index(thread_id) is .Some(i) { s.finish(i, .None) }
+    s.end_sessions(thread_id)
     s.sessions.retain { row => row.thread_id != thread_id }
     s.engine.delete_session(thread_id)
 }
 
 /// Where a request of a thread's running turn is.
 fn Server.open_request(s: Server, thread_id: str, id: str, is_question: bool) -> Option<(u64, u64)> {
-    let .Some(i) = s.running_index(thread_id) else { return .None }
+    let .Some(i) = s.active_index(thread_id) else { return .None }
     let .Some(k) = s.turns[i].requests.find_index({ r => r.id == id && r.is_question == is_question }) else { return .None }
     .Some((i, k))
 }
@@ -288,7 +289,7 @@ fn Server.decide(mut s: Server, x: contract.ThreadApprovalResponseRequested) nee
     let request = s.turns[i].requests.remove(k) catch { _ => return }
     let turn_id = s.turns[i].turn_id.clone()
     let decision = provider.Decision.from_word(x.decision) ?? .Decline
-    s.orders.push(.Decide { turn_id: turn_id.clone(), id: request.adapter_id.clone(), decision })
+    s.order(s.turns[i].session.clone(), .Decide { id: request.adapter_id.clone(), decision })
     s.note_resolved(x.thread_id, turn_id, request, decision.id())
 }
 
@@ -298,7 +299,7 @@ fn Server.answer_questions(mut s: Server, x: contract.ThreadUserInputResponseReq
     }
     let request = s.turns[i].requests.remove(k) catch { _ => return }
     let turn_id = s.turns[i].turn_id.clone()
-    s.orders.push(.Answer { turn_id: turn_id.clone(), id: request.adapter_id.clone(), answers: .Some(read_answers(x.answers)) })
+    s.order(s.turns[i].session.clone(), .Answer { id: request.adapter_id.clone(), answers: .Some(read_answers(x.answers)) })
     s.note(x.thread_id, .Some(turn_id), "info", "user-input.resolved", "User input submitted", std.json.encode(Resolved { request_id: request.id.clone(), answers: x.answers.clone() }))
 }
 
@@ -326,7 +327,7 @@ fn read_answers(json: str) -> Vec<provider.Answer> {
 fn Server.revert(mut s: Server, x: contract.ThreadCheckpointRevertRequested) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     try {
         let .Some(thread) = s.thread(x.thread_id) else { fail TurnRefused { detail: "Thread was not found in read model." } }
-        if s.running_index(x.thread_id).is_some() || s.reverting.contains(x.thread_id) { fail TurnRefused { detail: "Interrupt the current turn before reverting checkpoints." } }
+        if s.is_busy(x.thread_id) || s.reverting.contains(x.thread_id) { fail TurnRefused { detail: "Interrupt the current turn before reverting checkpoints." } }
         if s.runs_elsewhere(x.thread_id) { fail TurnRefused { detail: RUNS_ELSEWHERE.clone() } }
         let row = s.sessions.find_index { row => row.thread_id == x.thread_id }
         let cwd = if row is .Some(i) { (s.sessions[i].payload.cwd ?? "").clone() } else { "" }

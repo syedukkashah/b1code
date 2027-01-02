@@ -1,17 +1,14 @@
-// The work that runs next to the engine: turns, reverts and generated names. Each job has a task
-// of its own, and a stop ends only that turn's provider process. What clients decide reaches a turn
-// through the desk, addressed by turn id; what a job finds out comes back to the engine as `Inbound`.
+// The work that runs next to the engine: provider sessions, checkpoints, reverts and generated names. Each
+// job has a task of its own. What clients decide reaches a session through the desk; what a job finds out
+// comes back to the engine as `Inbound`.
 namespace server
 
-pub struct TurnJob {
-    pub thread_id: str,
-    pub turn_id: str,
+/// A provider session for a single turn.
+pub struct SessionJob {
+    pub session: str,
     pub adapter: backend.ProviderAdapter,
-    pub request: backend.TurnRequest,
-    /// The repository to record, if the project is one.
-    pub git: Option<Git>,
-    /// The thread's checkpoints before this turn.
-    pub turn_count: u64,
+    /// What the CLI needs for its start: the request of the first turn without its prompt.
+    pub first: backend.TurnRequest,
 }
 
 /// Records the files of a turn that is over.
@@ -38,122 +35,132 @@ pub struct NameJob {
     pub git: Git,
 }
 
-pub enum Job { Turn(TurnJob), Capture(CaptureJob), Revert(RevertJob), Name(NameJob) }
+pub enum Job {
+    Session(SessionJob),
+    Capture(CaptureJob),
+    Revert(RevertJob),
+    Name(NameJob),
+}
 
 pub enum JobReport {
-    Event { turn_id: str, event: backend.ProviderEvent },
+    Event { session: str, event: backend.ProviderEvent },
+    /// The session's process is gone; `.Some` is why, when nobody ended it.
+    SessionOver { session: str, problem: Option<str> },
     /// The files of a finished turn, recorded as its checkpoint.
     Captured { turn_id: str, ref: str, files: Vec<contract.CheckpointFile>, problem: Option<str> },
     /// Neither these files nor, with `over`, those of any later moment of the turn are recorded.
     CaptureFailed { turn_id: str, problem: str, over: bool },
-    /// The turn's process is done.
-    Ended { turn_id: str },
     Reverted { thread_id: str, turn_count: u64, problem: Option<str> },
     Titled { thread_id: str, old: str, title: str },
     BranchRenamed { thread_id: str, branch: str, path: str },
 }
 
-/// A decision for a running turn.
-pub enum Order {
-    Stop { turn_id: str },
-    Decide { turn_id: str, id: str, decision: provider.Decision },
-    /// `.None` refuses to answer.
-    Answer { turn_id: str, id: str, answers: Option<Vec<provider.Answer>> },
-    Ended { turn_id: str },
+pub struct Order { pub session: str, pub news: SessionNews }
+
+linear struct Station { session: str, sink: std.sync.Sink<SessionNews> }
+
+fn Station.release(move s: Station) {
+    let Station { session: _, sink } = move s
+    sink.release()
 }
 
-pub struct Decided { turn_id: str, id: str, decision: provider.Decision }
-pub struct Answered { turn_id: str, id: str, answers: Option<Vec<provider.Answer>> }
-
-pub struct Desk {
-    priv stopped: Vec<str> = [],
-    priv decided: Vec<Decided> = [],
-    priv answered: Vec<Answered> = [],
-    priv closed: bool = false,
+/// Passes news on to the sessions.
+pub linear struct Desk {
+    priv stations: Vec<Station>,
+    /// News for sessions that are only about to start.
+    priv early: Vec<Order>,
+    /// The sessions that are over, which get nothing any more.
+    priv left: Vec<str>,
+    priv closed: bool,
 }
 
-pub fn Desk.take(mut d: Desk, order: Order) {
-    match order {
-        .Stop { turn_id } => d.stopped.push(turn_id.clone())
-        .Decide { turn_id, id, decision } => d.decided.push(Decided { turn_id: turn_id.clone(), id: id.clone(), decision })
-        .Answer { turn_id, id, answers } => d.answered.push(Answered { turn_id: turn_id.clone(), id: id.clone(), answers: answers.clone() })
-        .Ended { turn_id } => {
-            d.stopped.retain { id => id != turn_id }
-            d.decided.retain { x => x.turn_id != turn_id }
-            d.answered.retain { x => x.turn_id != turn_id }
+pub fn Desk.new() -> Desk { Desk { stations: [], early: [], left: [], closed: false } }
+
+pub fn Desk.take(mut d: Desk, move order: Order) {
+    for station in d.stations {
+        if station.session == order.session {
+            let _ = station.sink.try_send(order.news)
+            return
         }
     }
+    if !d.left.contains(order.session) { d.early.push(order) }
 }
 
-pub fn Desk.close(mut d: Desk) { d.closed = true }
-
-fn Desk.is_stopped(d: Desk, turn_id: str) -> bool { d.closed || d.stopped.contains(turn_id) }
-
-fn Desk.decision(mut d: Desk, turn_id: str, id: str) -> Option<provider.Decision> {
-    let .Some(i) = d.decided.find_index({ x => x.turn_id == turn_id && x.id == id }) else { return .None }
-    let found = d.decided.remove(i) catch { _ => return .None }
-    .Some(found.decision)
+/// Every session ends.
+pub fn Desk.close(mut d: Desk) {
+    d.closed = true
+    for station in d.stations { station.sink.close() }
 }
 
-fn Desk.answers(mut d: Desk, turn_id: str, id: str) -> Option<Option<Vec<provider.Answer>>> {
-    let .Some(i) = d.answered.find_index({ x => x.turn_id == turn_id && x.id == id }) else { return .None }
-    let found = d.answered.remove(i) catch { _ => return .None }
-    .Some(found.answers)
+pub fn Desk.release(move d: Desk) {
+    let Desk { stations, early: _, left: _, closed: _ } = move d
+    for station in move stations { station.release() }
 }
 
-/// Waits for a client's answer to a request of the turn. A stopped turn, a cancelled task and
-/// quitting all cancel the request.
-pub layer DeskApprovals(desk: view std.sync.Mutex<Desk>, turn_id: str): backend.Approvals needs { std.tasks.Tasks } {
-    fn wait(id: str) -> provider.Decision {
-        loop {
-            if desk.with({ mut d => d.is_stopped(turn_id) }) { return .Cancel }
-            if desk.with({ mut d => d.decision(turn_id, id) }) is .Some(decision) { return decision }
-            if !desk_pause() { return .Cancel }
-        }
+fn Desk.enter(mut d: Desk, session: str, move sink: std.sync.Sink<SessionNews>) {
+    let others: Vec<Order> = []
+    for order in move std.mem.replace(mut d.early, []) {
+        if order.session == session { let _ = sink.try_send(order.news) } else { others.push(order) }
     }
-
-    fn answers(id: str) -> Option<Vec<provider.Answer>> {
-        loop {
-            if desk.with({ mut d => d.is_stopped(turn_id) }) { return .None }
-            if desk.with({ mut d => d.answers(turn_id, id) }) is .Some(answers) { return answers }
-            if !desk_pause() { return .None }
-        }
-    }
+    d.early = others
+    if d.closed { sink.close() }
+    d.stations.push(Station { session: session.clone(), sink })
 }
 
-fn wait_for_stop(desk: view std.sync.Mutex<Desk>, turn_id: str) needs { std.tasks.Tasks } {
-    loop {
-        if desk.with({ mut d => d.is_stopped(turn_id) }) || !desk_pause() { return }
-    }
-}
-
-/// Run the turn's provider process, sending on what it reports.
-fn run_adapter(job: TurnJob, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
-    backend.AgentProcess, backend.FallbackProvider, std.tasks.Tasks,
-} {
-    provide { DeskApprovals(desk, job.turn_id.clone()) } {
-        job.adapter.run(job.request) { event => report(reports, .Event { turn_id: job.turn_id.clone(), event: event.clone() }) }
-    }
+fn Desk.leave(mut d: Desk, session: str) {
+    d.left.push(session.clone())
+    let .Some(i) = d.stations.find_index({ s => s.session == session }) else { return }
+    let station = d.stations.remove(i) catch { _ => return }
+    station.release()
 }
 
 /// The channel takes any number of reports. It is closed only when the server quits.
 fn report(reports: std.sync.Channel<Inbound>, move what: JobReport) { let _ = reports.try_send(.Job(what)) }
 
-fn run_turn(job: TurnJob, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
+fn record_baseline(baseline: Option<Baseline>, turn_id: str, reports: std.sync.Channel<Inbound>) needs { FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(before) = baseline else { return }
+    try { if !before.git.has_checkpoint(before.ref)? { before.git.capture(before.ref)? } } catch {
+        GitError { message } => report(reports, .CaptureFailed { turn_id: turn_id.clone(), problem: message.clone(), over: false })
+    }
+}
+
+fn run_session(job: SessionJob, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
     backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
 } {
-    let before = checkpoint_ref(job.thread_id, job.turn_count)
-    if job.git is .Some(git) {
-        try { if !git.has_checkpoint(before)? { git.capture(before)? } } catch {
-            GitError { message } => report(reports, .CaptureFailed { turn_id: job.turn_id.clone(), problem: message.clone(), over: false })
+    let news = std.sync.Channel.unbounded<SessionNews>()
+    defer news.close_drain(|move _n: SessionNews| ())
+    let mail = std.sync.Mutex.new(Mail {})
+    defer { let _ = std.sync.Mutex.into_inner(move mail) }
+    desk.with { mut d => d.enter(job.session, news.sink()) }
+    defer desk.with { mut d => d.leave(job.session) }
+    if (try news.recv()) is .Ok(.Turn { turn_id, request, baseline }) {
+        record_baseline(baseline, turn_id, reports)
+        // The first arm to end cancels the other; cancelling the first aborts the provider's process.
+        race {
+            run_once(job, turn_id, request, news, mail, reports),
+            wait_for_stop(news, mail),
         }
     }
-    // The first arm to end cancels the other; cancelling the first aborts the provider's process.
-    race {
-        run_adapter(job, desk, reports),
-        wait_for_stop(desk, job.turn_id),
+    report(reports, .SessionOver { session: job.session.clone(), problem: .None })
+}
+
+fn run_once(job: SessionJob, turn_id: str, request: backend.TurnRequest, news: std.sync.Channel<SessionNews>, mail: view std.sync.Mutex<Mail>, reports: std.sync.Channel<Inbound>) needs {
+    backend.AgentProcess, backend.FallbackProvider, std.tasks.Tasks,
+} {
+    provide { MailApprovals(news, mail, false) } {
+        job.adapter.run(request) { event =>
+            let told: backend.ProviderEvent = if event is .SessionReady { .. } { event.clone() } else { .OfTurn { turn_id: turn_id.clone(), event: std.Box.new(event.clone()) } }
+            report(reports, .Event { session: job.session.clone(), event: told })
+        }
     }
-    report(reports, .Ended { turn_id: job.turn_id.clone() })
+}
+
+fn wait_for_stop(news: std.sync.Channel<SessionNews>, mail: view std.sync.Mutex<Mail>) needs { std.tasks.Tasks } {
+    loop {
+        let next = read_news(news, 0)
+        if next is .Some(.Stop) | .Some(.End) { return }
+        if next is .Some(answer) { mail.with { mut m => m.keep(answer.clone()) } } else if !desk_pause() { return }
+    }
 }
 
 fn run_capture(job: CaptureJob, reports: std.sync.Channel<Inbound>) needs { FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -240,7 +247,7 @@ fn run_job(job: Job, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<
     backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
 } {
     match job {
-        .Turn(turn) => run_turn(turn, desk, reports)
+        .Session(session) => run_session(session, desk, reports)
         .Capture(capture) => run_capture(capture, reports)
         .Revert(revert) => run_revert(revert, reports)
         .Name(name) => run_naming(name, reports)

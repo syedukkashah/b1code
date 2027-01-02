@@ -1,8 +1,5 @@
 // The turns the server runs, and the commands it dispatches about them.
 // After t1code `apps/server/src/orchestration/Layers/{ProviderCommandReactor,ProviderRuntimeIngestion}.ts`.
-//
-// t1code keeps one provider process per thread. Here each turn has its own, which continues the
-// thread's provider session, so a thread without a running turn costs nothing.
 namespace server
 
 /// A request of a running turn that waits for a client. The adapters number theirs from the start
@@ -10,6 +7,7 @@ namespace server
 struct OpenRequest { id: str, adapter_id: str, kind: str, is_question: bool }
 
 struct RunningTurn {
+    session: str,
     thread_id: str,
     turn_id: str,
     streaming: bool,
@@ -91,7 +89,8 @@ fn Server.thread_cwd(s: Server, thread: contract.Thread) -> Option<str> {
 
 fn Server.git(s: Server, cwd: str) -> Git { Git { cwd: cwd.clone(), env: s.env.clone(), temp: s.config.file("tmp") } }
 
-fn Server.running_index(s: Server, thread_id: str) -> Option<u64> { s.turns.find_index { t => t.thread_id == thread_id } }
+/// Whether a turn of the thread runs or is being recorded.
+fn Server.is_busy(s: Server, thread_id: str) -> bool { s.turns.any { t => t.thread_id == thread_id } }
 
 fn Server.set_session(mut s: Server, move session: contract.Session) needs { Sqlite, std.sys.Clock, std.sys.Random } {
     session.updated_at = now_iso()

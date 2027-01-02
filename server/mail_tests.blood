@@ -43,3 +43,23 @@ test "a closed desk ends the session and refuses what it asks" {
         }
     }
 }
+
+test "the desk keeps news for a session that is about to start" {
+    provide { std.sys.Host } {
+        let desk = Desk.new()
+        defer (move desk).release()
+        let news = std.sync.Channel.unbounded<SessionNews>()
+        defer news.close_drain(|move _n: SessionNews| ())
+        desk.take(Order { session: "a", news: .Stop })
+        desk.take(Order { session: "b", news: .End })
+        desk.enter("a", news.sink())
+        assert read_news(news, 0) is .Some(.Stop)
+        desk.take(Order { session: "a", news: .Rollback { turns: 1 } })
+        assert read_news(news, 0) is .Some(.Rollback { .. })
+        desk.leave("a")
+        desk.take(Order { session: "a", news: .Stop })
+        assert desk.early.len() == 1
+        // Without a desk the session ends.
+        assert read_news(news, 0) is .Some(.End)
+    }
+}
