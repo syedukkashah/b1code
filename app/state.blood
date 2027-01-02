@@ -138,6 +138,8 @@ pub struct AppState {
     registry: backend.AdapterRegistry,
     /// The local turns that run now, at most one per thread (turn_state.blood).
     active_turns: Vec<ActiveTurn>,
+    /// The app's own server, which runs the turns (home.blood).
+    home: HomeState,
     pub work: ThreadWork = ThreadWork {},
     pub caret: ComposerCaret = ComposerCaret {},
     pub picker: ModelPicker = ModelPicker {},
@@ -207,6 +209,7 @@ pub fn AppState.new(move registry: backend.AdapterRegistry) -> AppState {
         approval_answer: .None,
         registry,
         active_turns: [],
+        home: HomeState {},
         store: .None,
     }
 }
@@ -241,6 +244,7 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
 /// Dispatch a command, surfacing invariant errors in the status line.
 fn AppState.dispatch(mut app: AppState, command: orchestration.Command) -> Vec<orchestration.Event> needs { std.sys.Clock } {
     if app.remote.is_on() { return app.dispatch_remote(command) }
+    if app.home.on { return app.dispatch_home(command) }
     let now = now_ms()
     app.engine.dispatch(command, now) catch {
         orchestration.InvariantError { message } => {
@@ -367,7 +371,8 @@ pub fn AppState.submit_composer(mut app: AppState) needs { std.sys.Clock } {
     app.work.shown = .Some(thread_id.clone())
     app.remember_effort(thread_id)
     let draft = app.draft_turn(thread_id, text)
-    if app.thread_has_turn(thread_id) {
+    // The server takes prompts also during a turn.
+    if app.thread_has_turn(thread_id) && !app.home.on {
         app.work.queued.push(draft)
         app.status = .Some("Queued until this turn ends")
     } else if app.hold_turn(draft) || !app.begin_turn(draft) {

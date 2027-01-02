@@ -89,7 +89,7 @@ fn RemoteState.describe(r: RemoteState) -> Option<str> {
 
 /// Show `server` and connect to it. The panel has already warned about a token in cleartext.
 fn AppState.connect_server(mut app: AppState, server: SavedServer) {
-    if !app.active_turns.is_empty() || app.pending_turn.is_some() {
+    if !app.active_turns.is_empty() || app.pending_turn.is_some() || (app.home.on && !app.remote.is_on() && app.engine.model().threads.any({ t => t.is_running() })) {
         app.status = .Some("Wait for the running turn before connecting to a server")
         return
     }
@@ -139,6 +139,7 @@ fn AppState.disconnect_server(mut app: AppState) {
     app.draft_runtime = draft_runtime
     app.draft_interaction = draft_interaction
     app.timeline_scroll = SCROLL_BOTTOM
+    if std.mem.replace(mut app.home.stale, false) { app.home.jobs.push(.Refresh) }
     app.status = .Some("Local mode")
 }
 

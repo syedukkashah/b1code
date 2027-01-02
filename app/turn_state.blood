@@ -46,6 +46,7 @@ fn AppState.turn_index(app: AppState, turn_id: str) -> Option<u64> {
 
 /// Whether a local turn runs in the thread.
 fn AppState.thread_has_turn(app: AppState, thread_id: str) -> bool {
+    if app.home.on { return if app.engine.model().thread(thread_id) is .Some(thread) { thread.is_running() } else { false } }
     app.active_turns.find_index({ t => t.thread_id == thread_id }).is_some()
 }
 
@@ -76,6 +77,7 @@ fn AppState.draft_turn(app: AppState, thread_id: str, text: str) -> TurnDraft {
 
 /// Record the turn and leave it for the event loop to start. False if it could not be recorded.
 fn AppState.begin_turn(mut app: AppState, draft: TurnDraft) -> bool needs { std.sys.Clock } {
+    if app.home.on { return app.begin_home_turn(draft) }
     let thread_id = draft.thread_id.clone()
     let home = app.registry.config_folder(draft.instance)
     // Give the thread a title from its first prompt if it's still the default.
@@ -310,6 +312,7 @@ fn AppState.stop_turn(mut app: AppState) -> bool needs { std.sys.Clock } {
 
 /// Stop the thread's turn. The thread is free at once; a next turn waits for the process to be gone.
 fn AppState.stop_thread_turn(mut app: AppState, thread_id: str) -> bool needs { std.sys.Clock } {
+    if app.home.on { return app.thread_has_turn(thread_id) && !app.dispatch(.ThreadTurnInterrupt { thread_id: thread_id.clone() }).is_empty() }
     let .Some(index) = app.active_turns.find_index { t => t.thread_id == thread_id } else { return false }
     let turn_id = app.active_turns[index].turn_id.clone()
     // It may not have been handed over yet.

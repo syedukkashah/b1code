@@ -207,7 +207,9 @@ fn AppState.add_instance(mut app: AppState, kind: provider.ProviderKind) -> str 
     id
 }
 
-fn AppState.instance_is_busy(app: AppState, instance: str) -> bool { app.active_turns.any({ t => t.instance == instance }) }
+fn AppState.instance_is_busy(app: AppState, instance: str) -> bool {
+    app.active_turns.any({ t => t.instance == instance }) || (app.home.on && app.engine.model().threads.any({ t => t.instance == instance && t.is_running() }))
+}
 
 fn AppState.set_login(mut app: AppState, instance: str, status: backend.LoginStatus) {
     app.logins.retain({ entry => entry.0 != instance })

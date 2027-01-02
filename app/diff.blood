@@ -101,6 +101,15 @@ fn AppState.diff_turns(app: AppState) -> Vec<DiffTurn> {
         if turn.thread_id != thread_id || !turn.problem.is_empty() { continue }
         turns.push(DiffTurn { turn_id: turn.turn_id.clone(), from: turn.before.clone(), to: turn.after.clone() })
     }
+    if app.home.on {
+        // The turns above are those from before the app had a server.
+        let last: u64 = 0
+        for point in app.diff.checkpoints {
+            if point.thread_id != thread_id { continue }
+            turns.push(DiffTurn { turn_id: point.turn_id.clone(), from: server.checkpoint_ref(thread_id, last), to: server.checkpoint_ref(thread_id, point.count) })
+            last = point.count
+        }
+    }
     turns
 }
 

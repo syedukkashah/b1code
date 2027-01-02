@@ -1,0 +1,357 @@
+// The app on its own server (home_link.blood): what the user does goes there as commands, and what it
+// reports becomes the state the rest of the app shows. Turns, requests and diffs then work as in
+// t1code; git, terminals, editors and files stay with the app, which is on the same computer.
+//
+// Another server (remote.blood) can be shown instead. Meanwhile this one's state is parked.
+namespace app
+
+const CLIENT_FILE: str = "client.json"
+const HOME_LABEL: str = "b1code's server"
+/// Stands for the turn of a request that came without one; an empty one means another server.
+const HOME_TURN: str = "home"
+
+/// What t1code's protocol has no place for.
+@derive(Eq, std.Json)
+struct ClientNotes {
+    archivedProjects: Vec<str> = [],
+    /// Threads that get a worktree of their own with their first prompt.
+    newWorktreeThreads: Vec<str> = [],
+}
+
+/// A command on its way, and the prompt to give back if it fails.
+struct HomeSent { id: str, thread_id: str = "", draft: Option<TurnDraft> = .None }
+
+pub struct HomeState {
+    /// Whether the app runs on its own server. False in the demo and in tests.
+    on: bool = false,
+    online: bool = false,
+    /// Whether the server's state has arrived once.
+    loaded: bool = false,
+    /// Something happened while another server was shown.
+    stale: bool = false,
+    client: str = "",
+    last_id: u64 = 0,
+    jobs: Vec<HomeJob> = [],
+    sent: Vec<HomeSent> = [],
+    /// Open requests and their threads, and those of them that were answered.
+    asked: Vec<(str, str)> = [],
+    answered: Vec<str> = [],
+    notes: ClientNotes = ClientNotes {},
+    saved_notes: ClientNotes = ClientNotes {},
+    cwd: str = "",
+    data_dir: str = "",
+}
+
+/// Whether the app's conversations are kept over a restart.
+fn AppState.is_kept(app: AppState) -> bool { app.home.on || app.store.is_some() }
+
+/// The app on its own server, before that has answered.
+fn home_app(move registry: backend.AdapterRegistry, cwd: str, data_dir: str, client: str) -> AppState needs { std.sys.Clock, std.sys.Fs } {
+    let app = AppState.new(move registry)
+    app.engine = orchestration.Engine.mirror(orchestration.ReadModel {}, client)
+    let first = app.catalog()[0].instance.clone()
+    app.select_instance(first)
+    app.home = HomeState { on: true, client: client.clone(), cwd: cwd.clone(), data_dir: data_dir.clone(), notes: read_notes(data_dir) }
+    app.home.saved_notes = app.home.notes.clone()
+    app.focus = .Composer
+    app
+}
+
+/// The notes, or at first those in the event log of a b1code without a server, which that leaves out.
+fn read_notes(data_dir: str) -> ClientNotes needs { std.sys.Clock, std.sys.Fs } {
+    let path = std.path.join(data_dir, CLIENT_FILE)
+    if std.sys.Fs.exists(path) ?? false {
+        return try { std.json.decode(settings_text(path)?)? } catch { _ => ClientNotes {} }
+    }
+    let notes = ClientNotes {}
+    let log = std.path.join(data_dir, LOG_FILE)
+    if !(std.sys.Fs.exists(log) ?? false) { return notes }
+    let loaded = read_log(log) catch { _ => return notes }
+    let model = orchestration.Engine.replay(loaded.events)
+    for project in model.projects { if project.archived { notes.archivedProjects.push(project.id.clone()) } }
+    for thread in model.threads { if thread.new_worktree { notes.newWorktreeThreads.push(thread.id.clone()) } }
+    notes
+}
+
+fn AppState.save_notes(mut app: AppState) needs { std.sys.Fs } {
+    if !app.home.on || app.home.notes == app.home.saved_notes { return }
+    app.home.saved_notes = app.home.notes.clone()
+    let path = std.path.join(app.home.data_dir, CLIENT_FILE)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode(app.home.notes)}\n")) catch { _ => { app.status = .Some("⚠ Cannot save $path") } }
+}
+
+// --- Commands ---
+
+/// `AppState.dispatch` on the app's own server. The change shows at once; the server's events confirm it.
+fn AppState.dispatch_home(mut app: AppState, command: orchestration.Command, extra: TurnExtra = TurnExtra {}, draft: Option<TurnDraft> = .None) -> Vec<orchestration.Event> needs { std.sys.Clock } {
+    if !app.home.online || !app.home.loaded {
+        app.status = .Some("⚠ $HOME_LABEL is not ready yet")
+        return []
+    }
+    let now = now_ms()
+    let images = if draft is .Some(d) { d.images.clone() } else { [] }
+    app.home.last_id += 1
+    let id = "b1-${app.home.client}-${app.home.last_id}"
+    let wire = wire_command(command, id, now, images, app.prefs.enableAssistantStreaming, extra)
+    let note = command is .ProjectArchive { .. } || command is .ProjectUnarchive { .. }
+    if wire.is_none() && !note {
+        app.status = .Some("⚠ The server cannot do that")
+        return []
+    }
+    let events = app.engine.dispatch(command, now) catch {
+        orchestration.InvariantError { message } => {
+            app.status = .Some("⚠ $message")
+            return []
+        }
+    }
+    app.engine.forget_log()
+    if events.is_empty() { return events }
+    match command {
+        .ProjectArchive { project_id } => app.home.notes.archivedProjects = changed_marks(app.home.notes.archivedProjects, project_id, true)
+        .ProjectUnarchive { project_id } => app.home.notes.archivedProjects = changed_marks(app.home.notes.archivedProjects, project_id, false)
+        .ProjectDelete { project_id } => app.home.notes.archivedProjects = changed_marks(app.home.notes.archivedProjects, project_id, false)
+        .ThreadWorkspaceSet { thread_id, new_worktree, .. } => app.home.notes.newWorktreeThreads = changed_marks(app.home.notes.newWorktreeThreads, thread_id, new_worktree)
+        .ThreadDelete { thread_id } => app.home.notes.newWorktreeThreads = changed_marks(app.home.notes.newWorktreeThreads, thread_id, false)
+        _ => ()
+    }
+    if wire is .Some(text) { app.send_home(id, text, draft) }
+    events
+}
+
+fn AppState.send_home(mut app: AppState, id: str, text: str, draft: Option<TurnDraft> = .None) {
+    let thread_id = if draft is .Some(d) { d.thread_id.clone() } else { "" }
+    app.home.sent.push(HomeSent { id: id.clone(), thread_id, draft: draft.clone() })
+    app.home.jobs.push(.Command { id: id.clone(), text: text.clone() })
+}
+
+/// Send a prompt. The server runs it in the thread's modes, so those are set first.
+fn AppState.begin_home_turn(mut app: AppState, draft: TurnDraft) -> bool needs { std.sys.Clock } {
+    let thread_id = draft.thread_id.clone()
+    let .Some(found) = app.engine.model().thread(thread_id) else { return false }
+    let thread = found.to_owned()
+    let title: Option<str> = .None
+    if thread.messages.is_empty() && thread.title == present.DEFAULT_THREAD_TITLE {
+        let text = if draft.text.is_empty() && !draft.images.is_empty() { "Image: ${image_name(draft.images[0].path)}" } else { draft.text.clone() }
+        title = .Some(present.truncate_title(text, 50))
+    }
+    let running = thread.is_running()
+    let plan: Option<str> = .None
+    if draft.text.starts_with(IMPLEMENT_PREFIX) && thread.latest_plan() is .Some(at) {
+        if !thread.plans[at].implemented && plan_prompt(thread.plans[at].markdown) == draft.text.trim() { plan = .Some(thread.plans[at].id.clone()) }
+    }
+    if title.is_some() || draft.model != thread.model {
+        if app.dispatch_home(.ThreadMetaUpdate { thread_id: thread_id.clone(), title, model: .Some(draft.model.clone()) }).is_empty() { return false }
+    }
+    // Always: if another client changed it, an outdated mirror here must not lead to full access.
+    if app.dispatch_home(.ThreadRuntimeModeSet { thread_id: thread_id.clone(), runtime_mode: draft.runtime_mode }).is_empty() { return false }
+    if draft.interaction_mode != thread.interaction_mode {
+        if app.dispatch_home(.ThreadInteractionModeSet { thread_id: thread_id.clone(), interaction_mode: draft.interaction_mode }).is_empty() { return false }
+    }
+    let start = orchestration.Command.ThreadTurnStart {
+        thread_id: thread_id.clone(), message_id: app.engine.mint_id("msg"), text: draft.text.clone(),
+        provider: draft.kind, instance: draft.instance.clone(), model: draft.model.clone(),
+        runtime_mode: draft.runtime_mode, interaction_mode: draft.interaction_mode, images: draft.images.map { image => image.path.clone() },
+    }
+    let extra = TurnExtra { effort: draft.effort.clone(), plan }
+    if running { app.add_home_prompt(start, extra, draft) } else if app.dispatch_home(start, extra, .Some(draft.clone())).is_empty() { return false }
+    if app.is_selected(thread_id) {
+        app.timeline_scroll = SCROLL_BOTTOM
+        app.set_quiet_status("${app.instance_name(draft.instance)} is working…")
+    }
+    true
+}
+
+/// Send a prompt into a turn that runs, which the engine here does not do.
+fn AppState.add_home_prompt(mut app: AppState, start: orchestration.Command, extra: TurnExtra, draft: TurnDraft) needs { std.sys.Clock } {
+    let now = now_ms()
+    app.home.last_id += 1
+    let id = "b1-${app.home.client}-${app.home.last_id}"
+    let .Some(text) = wire_command(start, id, now, draft.images, app.prefs.enableAssistantStreaming, extra) else { return }
+    if start is .ThreadTurnStart { thread_id, message_id, text: prompt, images, .. } {
+        app.engine.mirror_message(thread_id, orchestration.Message {
+            id: message_id.clone(), role: .User, text: prompt.clone(), images: images.clone(), turn_id: .None, streaming: false, created_at: now, updated_at: now,
+        })
+    }
+    app.send_home(id, text, .Some(draft.clone()))
+}
+
+/// Pass on the user's answers to requests of the app's own server.
+fn AppState.answer_home(mut app: AppState) needs { std.sys.Clock } {
+    if !app.home.on { return }
+    if app.approval_answer is .Some(a) && !a.turn_id.is_empty() && app.take_approval_answer() is .Some(answer) {
+        app.respond_home(answer.id, "thread.approval.respond") { mut o => { o.put("decision", answer.decision.id()) } }
+    }
+    let others: Vec<QuestionAnswer> = []
+    for answer in move std.mem.replace(mut app.work.question_answers, []) {
+        if answer.turn_id.is_empty() { others.push(answer); continue }
+        let given = WireObject {}
+        for a in answer.answers { given.put(a.id, a.text) }
+        let text = given.done()
+        app.respond_home(answer.id, "thread.user-input.respond") { mut o => { o.raw("answers", text) } }
+    }
+    app.work.question_answers = others
+}
+
+fn AppState.respond_home(mut app: AppState, request_id: str, kind: str, fill: |mut WireObject| -> ()) needs { std.sys.Clock } {
+    let .Some(i) = app.home.asked.find_index({ a => a.0 == request_id }) else { return }
+    app.home.last_id += 1
+    let id = "b1-${app.home.client}-${app.home.last_id}"
+    let o = WireObject {}
+    o.put("commandId", id)
+    o.put("type", kind)
+    o.put("threadId", app.home.asked[i].1)
+    o.put("requestId", request_id)
+    fill(mut o)
+    o.put("createdAt", iso_time(now_ms()))
+    app.home.answered.push(request_id.clone())
+    app.send_home(id, o.done())
+}
+
+// --- What the server reports ---
+
+/// Put back what the server does not know about its projects and threads.
+fn AppState.apply_notes(app: AppState, mut thread: orchestration.Thread) {
+    thread.new_worktree = thread.worktree_path.is_none() && app.home.notes.newWorktreeThreads.contains(thread.id)
+    if thread.session.is_some() { return }
+    // Before its first turn only the app knows with which instance a thread was made.
+    if app.engine.model().thread(thread.id) is .Some(known) {
+        thread.provider = known.provider
+        thread.instance = known.instance.clone()
+    }
+}
+
+fn AppState.noted_projects(app: AppState, move projects: Vec<orchestration.Project>) -> Vec<orchestration.Project> {
+    for project in mut projects { project.archived = app.home.notes.archivedProjects.contains(project.id) }
+    projects
+}
+
+fn AppState.apply_home(mut app: AppState, move news: HomeNews) needs { std.sys.Clock, std.sys.Fs } {
+    match move news {
+        .Online => {
+            app.home.online = true
+            if app.status is .Some(status) && status.contains(HOME_LABEL) { app.status = .None }
+        }
+        .Waiting { reason } => {
+            app.home.online = false
+            app.status = .Some("⚠ $HOME_LABEL: $reason. Starting it again")
+        }
+        .Failed { reason } => {
+            app.home.online = false
+            app.status = .Some("⚠ $HOME_LABEL cannot run: $reason")
+        }
+        .Done { command, problem } => {
+            let .Some(i) = app.home.sent.find_index({ s => s.id == command }) else { return }
+            let sent = app.home.sent.remove(i) catch { _ => return }
+            let .Some(reason) = problem else { return }
+            app.status = .Some("⚠ $reason")
+            app.home.answered = []
+            // What was shown before the server said no is wrong now.
+            app.home.jobs.push(.Refresh)
+            if sent.draft is .Some(draft) {
+                app.work.queued.push(draft.clone())
+                app.return_queued(draft.thread_id)
+            }
+        }
+        .Snapshot(snapshot) => if app.remote.is_on() { app.home.stale = true } else { app.load_home(snapshot) }
+        .Changes(changes) => if app.remote.is_on() { app.home.stale = true } else { app.change_home(changes) }
+    }
+}
+
+fn AppState.load_home(mut app: AppState, move snapshot: RemoteSnapshot) needs { std.sys.Clock, std.sys.Fs } {
+    let RemoteSnapshot { model, approvals, questions, checkpoints } = snapshot
+    model.projects = app.noted_projects(std.mem.take(mut model.projects))
+    for thread in mut model.threads { app.apply_notes(mut thread) }
+    let ids: Vec<str> = model.threads.map { t => t.id.clone() }
+    app.engine.replace_model(move model)
+    app.diff.checkpoints = checkpoints
+    app.take_asks(ids, OpenAsks { approvals, questions })
+    app.home.asked.retain { a => ids.contains(a.1) }
+    if !app.home.loaded {
+        app.home.loaded = true
+        app.attach_drafts(app.home.data_dir)
+        app.open_directory(app.home.cwd)
+    } else if app.home.sent.is_empty() {
+        // A thread just made here is not in the server's state until its command is done.
+        app.settle_remote_selection()
+    }
+}
+
+fn AppState.change_home(mut app: AppState, move changes: HomeChanges) needs { std.sys.Clock } {
+    if changes.projects is .Some(projects) { app.engine.mirror_projects(app.noted_projects(projects.clone())) }
+    for change in move changes.threads {
+        let HomeThread { thread, checkpoints, asks } = change
+        let id = thread.id.clone()
+        app.apply_notes(mut thread)
+        let before: Option<orchestration.LatestTurn> = if app.engine.model().thread(id) is .Some(known) && known.is_running() { known.latest_turn.clone() } else { .None }
+        // The server may not have come to a prompt that was just sent.
+        let ended = before.is_some() && !thread.is_running() && !app.home.sent.any({ s => s.thread_id == id })
+        if app.is_selected(id) && !thread.activities.is_empty() { app.timeline_scroll = SCROLL_BOTTOM }
+        app.diff.checkpoints.retain { c => c.thread_id != id }
+        app.diff.checkpoints.append_move(checkpoints)
+        app.engine.mirror_thread(thread)
+        app.take_asks([id.clone()], asks)
+        if ended { app.end_home_turn(id) }
+    }
+    for id in changes.deleted {
+        app.engine.forget_thread(id)
+        app.take_asks([id.clone()], OpenAsks {})
+    }
+    for (id, message) in changes.messages {
+        app.engine.mirror_message(id, message)
+        if app.is_selected(id) { app.timeline_scroll = SCROLL_BOTTOM }
+    }
+    if !changes.deleted.is_empty() && app.home.sent.is_empty() { app.settle_remote_selection() }
+}
+
+/// Tell how a turn ended, and note it in the trace file.
+fn AppState.end_home_turn(mut app: AppState, thread_id: str) needs { std.sys.Clock } {
+    let .Some(thread) = app.engine.model().thread(thread_id) else { return }
+    let problem: Option<str> = .None
+    if thread.session is .Some(session) && session.status == .Error { problem = .Some((session.last_error ?? "The turn failed").clone()) }
+    if thread.latest_turn is .Some(turn) {
+        let exit = if problem.is_some() { "Failure" } else if turn.state == .Interrupted { "Interrupted" } else { "Success" }
+        app.views.diagnostics.jobs.push(.Record(turn_span(thread_id, turn.turn_id, turn.requested_at, now_ms(), exit, problem ?? "")))
+    }
+    if app.is_selected(thread_id) { app.status = if problem is .Some(reason) { .Some("⚠ $reason") } else { .None } }
+}
+
+fn is_settled(threads: Vec<str>, open: Vec<str>, thread_id: str, id: str) -> bool { threads.contains(thread_id) && !open.contains(id) }
+
+/// The open requests of `threads` are `asks`: add the new ones and drop those that are settled.
+fn AppState.take_asks(mut app: AppState, threads: Vec<str>, move asks: OpenAsks) needs { std.sys.Clock } {
+    let OpenAsks { approvals, questions } = asks
+    let open: Vec<str> = approvals.map { a => a.request_id.clone() }
+    for q in questions { open.push(q.request_id.clone()) }
+    app.home.answered.retain { id => open.contains(id) || !app.home.asked.any({ a => a.0 == id && threads.contains(a.1) }) }
+    if app.approval is .Some(shown) && !shown.turn_id.is_empty() && is_settled(threads, open, shown.thread_id, shown.id) { app.approval = .None }
+    app.work.approvals.retain { a => !is_settled(threads, open, a.thread_id, a.id) }
+    while app.work.questions.find_index({ q => !q.is_remote() && is_settled(threads, open, q.thread_id, q.id) }) is .Some(i) { app.close_questions(i) }
+    app.home.asked.retain { a => !is_settled(threads, open, a.1, a.0) }
+    for a in approvals {
+        if app.home.asked.any({ known => known.0 == a.request_id }) { continue }
+        app.home.asked.push((a.request_id.clone(), a.thread_id.clone()))
+        let approval = new_approval(a.request_id, plain(if a.detail.is_empty() { a.summary } else { a.detail }), a.thread_id, if a.turn_id.is_empty() { HOME_TURN.clone() } else { a.turn_id.clone() })
+        approval.kind = a.kind.clone()
+        app.work.approvals.push(approval)
+    }
+    for q in questions {
+        if app.home.asked.any({ known => known.0 == q.request_id }) { continue }
+        app.home.asked.push((q.request_id.clone(), q.thread_id.clone()))
+        app.ask_questions(q.thread_id, if q.turn_id.is_empty() { HOME_TURN.clone() } else { q.turn_id.clone() }, q.request_id, q.questions)
+    }
+    app.sync_thread()
+}
+
+// --- The event loop's part ---
+
+fn AppState.drain_home(mut app: AppState, news: std.sync.Channel<HomeNews>) needs { std.sys.Clock, std.sys.Fs } {
+    while news.try_recv() is .Ok(next) { app.apply_home(next) }
+}
+
+/// Hand over what the last event led to. The channel is unbounded and closes only after the loop ends.
+fn AppState.send_home_requests(mut app: AppState, jobs: std.sync.Channel<HomeJob>, waker: Option<std.sys.Waker>) needs { std.sys.Fs } {
+    app.save_notes()
+    if app.home.jobs.is_empty() { return }
+    for job in move std.mem.replace(mut app.home.jobs, []) { let _ = jobs.try_send(job) }
+    if waker is .Some(w) { w.wake() }
+}
