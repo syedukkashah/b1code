@@ -4,6 +4,7 @@ namespace server
 
 pub const DOMAIN_EVENT: str = "orchestration.domainEvent"
 pub const SERVER_WELCOME: str = "server.welcome"
+const MAX_FAILURES: u64 = 10
 
 @derive(std.Json)
 struct Request { id: str, @std.Json(raw) body: str }
@@ -65,7 +66,17 @@ pub struct Server {
     pub orders: Vec<Order> = [],
     /// How many events of the open batch were reacted to.
     priv reacted: u64 = 0,
+    /// What is needed to take the open batch back: the turns as they were before it, and its reports.
+    priv before: Option<TurnMemory> = .None,
+    priv reports: Vec<JobReport> = [],
+    /// The reports of a batch that could not be stored, to take in again.
+    priv unstored: Vec<JobReport> = [],
+    /// Batches in a row that failed for a reason which waiting may not cure.
+    priv failures: u64 = 0,
 }
+
+/// What the server knows about turns and does not store.
+struct TurnMemory { turns: Vec<RunningTurn>, waiting: Vec<contract.ThreadTurnStartRequested>, reverting: Vec<str> }
 
 pub fn Server.open(config: Config) -> Server needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { DbError } {
     config.make_folders() catch { e => fail DbError { message: "$e" } }
@@ -105,15 +116,28 @@ fn Server.recover(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random }
     }
 }
 
-/// The batch is lost, so what it was to start does not happen.
-fn Server.drop_jobs(mut s: Server) {
-    for job in std.mem.replace(mut s.jobs, []) {
-        match job {
-            .Turn(turn) => s.turns.retain { t => t.turn_id != turn.turn_id }
-            .Revert(revert) => s.reverting.retain { id => id != revert.thread_id }
-            .Name(_) => ()
-        }
+/// The batch is lost: go back to what was before it. Clients hear that their commands failed, but what
+/// the turns reported is kept for `take_unstored`.
+fn Server.take_back(mut s: Server, reason: str) needs { Sqlite } {
+    s.jobs.clear()
+    s.orders.clear()
+    s.unstored.append_move(std.mem.replace(mut s.reports, []))
+    if !reason.contains("locked") && !reason.contains("busy") && !reason.contains("full") { s.failures += 1 }
+    // A report that cannot be stored at all must not keep everything after it from being stored.
+    if s.failures >= MAX_FAILURES { s.unstored.clear() }
+    if std.mem.replace(mut s.before, .None) is .Some(before) {
+        s.turns = before.turns
+        s.waiting = before.waiting
+        s.reverting = before.reverting
     }
+    s.sessions = s.engine.db.load_provider_sessions() catch { _ => return }
+}
+
+pub fn Server.has_unstored(s: Server) -> bool { !s.unstored.is_empty() }
+
+/// Take in again what the turns reported during a batch that could not be stored.
+pub fn Server.take_unstored(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    for report in move std.mem.replace(mut s.unstored, []) { s.receive(.Job(report)) }
 }
 
 /// Add the folder the server runs in as a project with a thread, unless it is there.
@@ -152,10 +176,16 @@ fn Server.bootstrap(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random
 
 /// Take in one message of the sockets. What it leads to is sent by `settle`.
 pub fn Server.receive(mut s: Server, inbound: Inbound) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    if s.before.is_none() {
+        s.before = .Some(TurnMemory { turns: s.turns.clone(), waiting: s.waiting.clone(), reverting: s.reverting.clone() })
+    }
     match inbound {
         .Joined { client } => s.joined.push(client)
         .Left { .. } | .Closed => ()
-        .Job(report) => s.take_report(report)
+        .Job(report) => {
+            s.reports.push(report.clone())
+            s.take_report(report)
+        }
         .Message { client, text } => {
             let request: Request = std.json.decode(text) catch { e => {
                 s.replies.push(Reply { client, id: "unknown", result: .Err("Invalid request format: $e") })
@@ -252,7 +282,9 @@ pub fn Server.settle(mut s: Server) -> Vec<Outbound> needs { Sqlite, std.sys.Clo
     }
     s.reacted = 0
     let events = s.engine.commit() catch { e => { failure = .Some("The database failed: ${e.message}"); [] } }
-    if failure.is_some() { s.drop_jobs() }
+    if failure is .Some(reason) { s.take_back(reason) } else { s.failures = 0 }
+    s.reports.clear()
+    s.before = .None
     for stored in events {
         out.push(.Broadcast { text: s.push(DOMAIN_EVENT, stored.json) })
     }

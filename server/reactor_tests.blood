@@ -136,6 +136,42 @@ test "what the server starts does not get its token" {
     assert git_env(child_env(vars)) == ["PATH=/bin", "LC_ALL=C"]
 }
 
+test "what a turn reports while the database is locked is stored later" {
+    provide { std.sys.Host, Sqlite } {
+        let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let r = open_rig(folder.path())?
+        assert r.turn("m1", "") == ""
+        let .Some((turn, _, _)) = r.started() else { assert false; return }
+        r.server.jobs.clear()
+        r.event(turn, .AssistantDelta("The "))
+        let other = Db.open(r.server.config.database())?
+        r.server.engine.db.exec("PRAGMA busy_timeout = 10")?
+        other.exec("BEGIN IMMEDIATE")?
+        r.server.receive(.Job(.Event { turn_id: turn.clone(), event: .AssistantDelta("answer") }))
+        r.server.receive(.Job(.Event { turn_id: turn.clone(), event: .Completed }))
+        assert r.server.settle().is_empty()
+        assert r.server.has_unstored()
+        assert r.thread().session is .Some(session) && session.status == .Running
+        // Still locked: a client hears of it, and the reports stay.
+        assert r.turn("m2", "").contains("The database failed")
+        r.server.take_unstored()
+        let _ = r.server.settle()
+        assert r.server.has_unstored()
+        other.exec("ROLLBACK")?
+        other.close()
+        r.server.take_unstored()
+        assert !r.server.settle().is_empty()
+        assert !r.server.has_unstored()
+        assert r.thread().messages.map({ m => m.text.clone() }) == ["do m1", "The answer"]
+        assert r.thread().session is .Some(ended) && ended.status == .Ready
+        r.report(.Ended { turn_id: turn })
+        assert r.turn("m3", "") == ""
+        assert r.started().is_some()
+        r.server.engine.db.close()
+    }
+}
+
 test "a turn that cannot start says why" {
     provide { std.sys.Host, Sqlite } {
         let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?

@@ -3,6 +3,8 @@ namespace server
 
 /// Requests taken into one batch.
 const BATCH: u64 = 256
+/// How long to wait before the next try to store what turns reported.
+const RETRY_NS: u64 = 500_000_000
 
 fn argument(args: [str], name: str) -> Option<str> {
     for i in 0..args.len() { if args[i] == name && i + 1 < args.len() { return .Some(args[i + 1].clone()) } }
@@ -56,9 +58,13 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
         let waker = wakers.recv() catch { _ => { jobs.close(); workers.join(); sockets.join(); return } }
         let running = true
         while running {
-            let first = inbound.recv() catch { _ => break }
             let taken: u64 = 0
-            let message: Option<Inbound> = .Some(first)
+            let message: Option<Inbound> = .None
+            if server.has_unstored() {
+                // The channel is closed only after this loop.
+                message = if inbound.recv_timeout(RETRY_NS) is .Ok(next) { .Some(next) } else { .None }
+                server.take_unstored()
+            } else { message = .Some(inbound.recv() catch { _ => break }) }
             while message is .Some(m) {
                 if m is .Closed { running = false }
                 server.receive(m)
