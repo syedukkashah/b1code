@@ -179,7 +179,9 @@ pub fn Git.changed_files(g: Git, from: str, to: str) -> Vec<contract.CheckpointF
 fn line_count(text: str) -> u64 { std.json.decode(text) catch { _ => 0u64 } }
 
 /// The patch between two checkpoints.
-pub fn Git.patch(g: Git, from: str, to: str) -> str needs { std.sys.Process } fails { GitError } { g.diff(["--patch"], from, to)? }
+pub fn Git.patch(g: Git, from: str, to: str, ignore_space: bool) -> str needs { std.sys.Process } fails { GitError } {
+    g.diff(if ignore_space { ["--patch", "--ignore-all-space"] } else { ["--patch"] }, from, to)?
+}
 
 fn Git.diff(g: Git, form: Vec<str>, from: str, to: str) -> str needs { std.sys.Process } fails { GitError } {
     let args: Vec<str> = ["diff"]

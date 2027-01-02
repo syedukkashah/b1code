@@ -19,6 +19,8 @@ pub enum Inbound {
     Message { client: u64, text: str },
     /// What a turn or another job reports.
     Job(JobReport),
+    /// The answer to a request that a job computed.
+    Answer { client: u64, id: str, result: Result<str, str> },
     /// The listener is gone; the server must end.
     Closed,
 }

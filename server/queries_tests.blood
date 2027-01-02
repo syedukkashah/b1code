@@ -1,0 +1,68 @@
+namespace server
+
+/// Send a request as a client does. Answers what comes back at once.
+fn Rig.ask(mut r: Rig, body: str) -> Option<str> needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    r.server.receive(.Message { client: 1, text: "{\"id\":\"q\",\"body\":$body}" })
+    r.reply()
+}
+
+fn Rig.reply(mut r: Rig) -> Option<str> needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    for out in r.server.settle() { if out is .Send { text, .. } { return .Some(text.clone()) } }
+    .None
+}
+
+/// Run the newest query as its job does, and answer what the client gets.
+fn Rig.computed(mut r: Rig) -> str needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let job = r.server.jobs.pop() catch { _ => return "no job" }
+    if job is .Query(query) {
+        let result: Result<str, str> = try { .Ok(query.query.answer()?) } catch { RequestError { message } => .Err(message.clone()) }
+        r.server.receive(.Answer { client: query.client, id: query.id.clone(), result })
+        return r.reply() ?? "no reply"
+    }
+    "another job"
+}
+
+test "the patch of a turn is computed in a job" {
+    provide { std.sys.Host, Sqlite, FileCopy } {
+        let folder = std.r#test.TempDir.with_prefix("b1-queries-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let r = open_rig(folder.path())?
+        let git = r.server.git(folder.path())
+        std.sys.Fs.make_dir_all(git.temp)?
+        let file = commit_first(git)?
+        git.capture(checkpoint_ref("t1", 0))?
+        assert r.turn("m1", "") == ""
+        let .Some((turn, _, _)) = r.started() else { assert false; return }
+        std.sys.write_text(file, "two\n")?
+        let after = checkpoint_ref("t1", 1)
+        git.capture(after)?
+        r.event(turn, .Completed)
+        r.report(.Captured { turn_id: turn, ref: after.clone(), files: [], problem: .None })
+
+        let whole = "{\"_tag\":\"orchestration.getFullThreadDiff\",\"threadId\":\"t1\",\"toTurnCount\":1}"
+        assert r.ask(whole).is_none()
+        let answer = r.computed()
+        assert answer.contains("\"id\":\"q\"") && answer.contains("\"fromTurnCount\":0,\"toTurnCount\":1") && answer.contains("+two")
+        // What cannot be computed is said at once.
+        let range = "{\"_tag\":\"orchestration.getTurnDiff\",\"threadId\":\"t1\",\"fromTurnCount\":1,\"toTurnCount\":2}"
+        assert (r.ask(range) ?? "").contains("Turn diff range exceeds current turn count: requested 2, current 1.")
+        git.delete_checkpoints([after.clone()])?
+        assert r.ask(whole).is_none()
+        assert r.computed().contains("Filesystem checkpoint is unavailable for turn 1.")
+        r.server.engine.db.close()
+    }
+}
+
+test "a request in a batch that could not be stored is still answered" {
+    provide { std.sys.Host, Sqlite } {
+        let folder = std.r#test.TempDir.with_prefix("b1-queries-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let r = open_rig(folder.path())?
+        r.server.jobs.push(.Query(QueryJob { client: 1, id: "q", query: .TurnDiff {
+            git: r.server.git(folder.path()), thread_id: "t1", from_count: 1, to_count: 1, from: "", to: "", ignore_space: true,
+        } }))
+        r.server.take_back("locked")
+        assert r.computed().contains("\"diff\":\"\"")
+        r.server.engine.db.close()
+    }
+}

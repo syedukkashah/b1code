@@ -144,7 +144,8 @@ fn Server.cut_off(mut s: Server, session: contract.Session) needs { Sqlite, std.
 /// The batch is lost: go back to what was before it. Clients hear that their commands failed, but what
 /// the turns reported is kept for `take_unstored`.
 fn Server.take_back(mut s: Server, reason: str) needs { Sqlite } {
-    s.jobs.clear()
+    // Requests do not depend on the batch, and their clients wait.
+    s.jobs.retain { job => job is .Query(_) }
     s.orders.clear()
     s.unstored.append_move(std.mem.replace(mut s.reports, []))
     if !reason.contains("locked") && !reason.contains("busy") && !reason.contains("full") { s.failures += 1 }
@@ -211,6 +212,7 @@ pub fn Server.receive(mut s: Server, inbound: Inbound) needs { Sqlite, std.sys.C
     match inbound {
         .Joined { client } => s.joined.push(client)
         .Left { .. } | .Closed => ()
+        .Answer { client, id, result } => s.replies.push(Reply { client, id: id.clone(), result: result.clone() })
         .Job(report) => {
             s.reports.push(report.clone())
             s.take_report(report)
@@ -220,7 +222,15 @@ pub fn Server.receive(mut s: Server, inbound: Inbound) needs { Sqlite, std.sys.C
                 s.replies.push(Reply { client, id: "unknown", result: .Err("Invalid request format: $e") })
                 return
             } }
-            let result: Result<str, str> = try { .Ok(s.answer(request.body)?) } catch { RequestError { message } => .Err(message.clone()) }
+            let result: Result<str, str> = .Ok("")
+            try {
+                let tag: RequestTag = read_body(request.body)?
+                if s.query(tag.tag, request.body)? is .Some(query) {
+                    s.jobs.push(.Query(QueryJob { client, id: request.id.clone(), query }))
+                    return
+                }
+                result = .Ok(s.answer(tag.tag, request.body)?)
+            } catch { RequestError { message } => { result = .Err(message.clone()) } }
             s.replies.push(Reply { client, id: request.id.clone(), result })
         }
     }
@@ -231,9 +241,8 @@ fn read_body<T: std.Json>(body: str) -> T fails { RequestError } {
 }
 
 /// The result of a request, as JSON.
-fn Server.answer(mut s: Server, body: str) -> str needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { RequestError } {
-    let tag: RequestTag = read_body(body)?
-    match tag.tag {
+fn Server.answer(mut s: Server, tag: str, body: str) -> str needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { RequestError } {
+    match tag {
         "orchestration.getSnapshot" => std.json.encode(s.engine.projection.model)
         "orchestration.dispatchCommand" => {
             let wrapped: DispatchBody = read_body(body)?

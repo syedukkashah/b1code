@@ -40,6 +40,7 @@ pub enum Job {
     /// Forget checkpoints.
     Clean { git: Git, refs: Vec<str> },
     Name(NameJob),
+    Query(QueryJob),
 }
 
 pub enum JobReport {
@@ -280,5 +281,6 @@ fn run_job(job: Job, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<
         // Nothing but space is lost when they stay.
         .Clean { git, refs } => { let _ = try git.delete_checkpoints(refs) }
         .Name(name) => run_naming(name, reports)
+        .Query(query) => run_query(query, reports)
     }
 }

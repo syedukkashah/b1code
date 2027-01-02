@@ -1,0 +1,77 @@
+// Requests that take a while. A job computes the answer, so that the engine goes on meanwhile.
+namespace server
+
+/// What to compute for a client.
+pub enum Query {
+    /// The patch between two checkpoints of a thread, after t1code `checkpointing/Layers/CheckpointDiffQuery.ts`.
+    TurnDiff { git: Git, thread_id: str, from_count: u64, to_count: u64, from: str, to: str, ignore_space: bool },
+}
+
+pub struct QueryJob { pub client: u64, pub id: str, pub query: Query }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct TurnDiffBody { thread_id: str, from_turn_count: u64 = 0, to_turn_count: u64, ignore_whitespace: bool = true }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct TurnDiff { thread_id: str, from_turn_count: u64, to_turn_count: u64, diff: str }
+
+/// What is to be computed for a request, or `.None` when the engine answers it itself.
+fn Server.query(s: Server, tag: str, body: str) -> Option<Query> fails { RequestError } {
+    match tag {
+        "orchestration.getTurnDiff" => {
+            let asked: TurnDiffBody = read_body(body)?
+            .Some(s.diff_query(asked)?)
+        }
+        "orchestration.getFullThreadDiff" => {
+            let asked: TurnDiffBody = read_body(body)?
+            asked.from_turn_count = 0
+            .Some(s.diff_query(asked)?)
+        }
+        _ => .None
+    }
+}
+
+fn Server.diff_query(s: Server, asked: TurnDiffBody) -> Query fails { RequestError } {
+    if asked.from_turn_count > asked.to_turn_count { fail RequestError { message: "fromTurnCount must be less than or equal to toTurnCount" } }
+    let .Some(thread) = s.thread(asked.thread_id) else { fail RequestError { message: "Thread '${asked.thread_id}' not found." } }
+    let last = latest_checkpoint(thread)
+    if asked.to_turn_count > last {
+        fail RequestError { message: "Turn diff range exceeds current turn count: requested ${asked.to_turn_count}, current $last." }
+    }
+    let cwd = s.thread_cwd(thread)
+    if s.sessions.find_index({ row => row.thread_id == asked.thread_id }) is .Some(i) && s.sessions[i].payload.cwd is .Some(used) { cwd = .Some(used.clone()) }
+    let .Some(folder) = cwd else { fail RequestError { message: "Workspace path missing for thread '${asked.thread_id}' when computing turn diff." } }
+    .TurnDiff {
+        git: s.git(folder), thread_id: asked.thread_id.clone(), from_count: asked.from_turn_count, to_count: asked.to_turn_count,
+        from: turn_ref(thread, asked.from_turn_count)?, to: turn_ref(thread, asked.to_turn_count)?, ignore_space: asked.ignore_whitespace,
+    }
+}
+
+fn turn_ref(thread: contract.Thread, count: u64) -> str fails { RequestError } {
+    if count == 0 { return checkpoint_ref(thread.id, 0) }
+    for c in thread.checkpoints { if c.checkpoint_turn_count == count { return c.checkpoint_ref.clone() } }
+    fail RequestError { message: "Checkpoint ref is unavailable for turn $count." }
+}
+
+/// The answer as JSON.
+fn Query.answer(q: Query) -> str needs { std.sys.Process } fails { RequestError } {
+    match q {
+        .TurnDiff { git, thread_id, from_count, to_count, from, to, ignore_space } => {
+            let diff = ""
+            if from_count != to_count {
+                try {
+                    for (ref, count) in [(from.clone(), from_count), (to.clone(), to_count)] {
+                        if !git.has_checkpoint(ref)? { fail GitError { message: "Filesystem checkpoint is unavailable for turn $count." } }
+                    }
+                    diff = git.patch(from, to, ignore_space)?
+                } catch { GitError { message } => fail RequestError { message: message.clone() } }
+            }
+            std.json.encode(TurnDiff { thread_id: thread_id.clone(), from_turn_count: from_count, to_turn_count: to_count, diff })
+        }
+    }
+}
+
+fn run_query(job: QueryJob, reports: std.sync.Channel<Inbound>) needs { std.sys.Process } {
+    let result: Result<str, str> = try { .Ok(job.query.answer()?) } catch { RequestError { message } => .Err(message.clone()) }
+    let _ = reports.try_send(.Answer { client: job.client, id: job.id.clone(), result })
+}

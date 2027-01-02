@@ -34,7 +34,7 @@ test "a checkpoint records files, leaves the index alone and can be restored" {
             contract.CheckpointFile { path: "a.txt", kind: "modified", additions: 1, deletions: 1 },
             contract.CheckpointFile { path: "new file.txt", kind: "modified", additions: 2, deletions: 0 },
         ]
-        assert git.patch(base, after)?.contains("+two")
+        assert git.patch(base, after, false)?.contains("+two")
         assert git.ask(["diff", "--cached", "--name-only"])?.is_empty()
 
         assert git.restore(base)?
