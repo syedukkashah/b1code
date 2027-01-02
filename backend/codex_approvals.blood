@@ -142,7 +142,8 @@ fn codex_order(mut state: CodexServerState, mut out: Outbox) -> Step needs { Ses
     let order = next_order(.Codex { available: true }, up && state.running.is_none() && state.sent.is_empty() && state.rollback.is_none(), mut out)
     match move order {
         .Nothing => .Continue
-        .End => .Finish
+        .Close => .Finish
+        .End => .Abort
         .Turn { turn_id, request } => {
             if up { return .Write(state.start(turn_id, request)) }
             state.waiting.push((turn_id, request))

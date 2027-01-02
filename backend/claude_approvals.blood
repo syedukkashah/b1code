@@ -150,7 +150,8 @@ fn claude_order(mut session: ClaudeSession, mut out: Outbox) -> Step needs { Ses
     }
     match next_order(.Claude { available: true }, session.turn.is_none(), mut out) {
         .Nothing => .Continue
-        .End => .Finish
+        .Close => .Finish
+        .End => .Abort
         .Turn { turn_id, request } => {
             // As in t1code: the CLI may take the prompt into what it does now or answer it afterwards, and
             // does not tell. So the turn that ran ends here, and what follows belongs to the new one.

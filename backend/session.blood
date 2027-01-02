@@ -16,7 +16,9 @@ pub enum SessionOrder {
     Interrupt,
     /// Have the agent forget its last turns. Answered with `.RolledBack`.
     Rollback { turns: u64 },
-    /// Close the session.
+    /// End the session, once the CLI has saved it.
+    Close,
+    /// End the session at once.
     End,
 }
 
@@ -116,7 +118,7 @@ fn hold_cli(command: std.sys.Command, input: str, handle: |Option<std.json.Value
         } else {
             step = handle(.None)
         }
-        if step == .Finish { finished = true }
+        if step == .Finish || step == .Abort { finished = true }
         step
     }
     if finished { return .None }
@@ -148,7 +150,7 @@ struct SingleTurn { given: bool = false, over: bool = false }
 layer SingleTurnDesk(turn: view std.sync.Mutex<SingleTurn>, request: TurnRequest): SessionDesk {
     fn next(wait: bool) -> SessionOrder {
         turn.with { mut t =>
-            if t.over { return .End }
+            if t.over { return .Close }
             if t.given { return .Nothing }
             t.given = true
             .Turn { turn_id: "turn", request: request.clone() }

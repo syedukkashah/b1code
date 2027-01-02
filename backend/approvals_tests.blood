@@ -25,7 +25,7 @@ layer FakeCli(lines: Vec<str>, sent: view std.sync.Channel<str>, exits_ok: bool)
             match on_line(entry) {
                 .Continue => ()
                 .Write(text) => { let _ = sent.try_send(text) }
-                .Finish => return .Exited { success: true, stderr: "" }
+                .Finish | .Abort => return .Exited { success: true, stderr: "" }
             }
         }
         .Exited { success: exits_ok, stderr: "boom" }

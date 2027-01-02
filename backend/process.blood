@@ -20,6 +20,8 @@ pub enum Step {
     /// The conversation is over: close the child's stdin, give it a moment to save its session, and
     /// stop it if it is still running.
     Finish,
+    /// Stop the child now.
+    Abort,
 }
 
 /// Starting agent CLIs. Tests replace this layer to run without any CLI.
@@ -169,7 +171,8 @@ fn hold_child(command: std.sys.Command, input: str, on_line: |Option<str>| -> St
     let todo: Vec<Option<str>> = [.None]
     while true {
         for entry in todo {
-            match on_line(entry) {
+            let step = on_line(entry)
+            match step {
                 .Continue => ()
                 .Write(text) => {
                     let written = try child.write_all(std.bytes.of_str(text).view_of())
@@ -178,9 +181,9 @@ fn hold_child(command: std.sys.Command, input: str, on_line: |Option<str>| -> St
                         return .Exited { success: false, stderr: io_reason(e) }
                     }
                 }
-                .Finish => {
+                .Finish | .Abort => {
                     child.close_stdin()
-                    let _ = try child.wait_within(FINISH_GRACE_NS)
+                    if step == .Finish { let _ = try child.wait_within(FINISH_GRACE_NS) }
                     std.sys.IoChild.abort(move child)
                     return .Exited { success: true, stderr: "" }
                 }

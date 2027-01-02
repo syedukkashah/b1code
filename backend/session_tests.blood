@@ -23,7 +23,7 @@ layer ScriptedCli(scenes: Vec<Scene>, orders: view std.sync.Channel<SessionOrder
                 match on_line(line) {
                     .Continue => ()
                     .Write(text) => { let _ = sent.try_send(text) }
-                    .Finish => return .Exited { success: true, stderr: "" }
+                    .Finish | .Abort => return .Exited { success: true, stderr: "" }
                 }
             }
         }
