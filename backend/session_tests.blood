@@ -1,0 +1,200 @@
+// Sessions of several turns against scripted CLIs.
+namespace backend
+
+/// What happens next in a scripted session: the CLI writes a line, or the owner gives an order.
+enum Scene { Line(str), Order(SessionOrder), Quiet(u64) }
+
+layer ScriptedCli(scenes: Vec<Scene>, orders: view std.sync.Channel<SessionOrder>, sent: view std.sync.Channel<str>): AgentProcess {
+    fn detect(bin: str) -> bool { true }
+    fn stream(command: std.sys.Command, on_line: |str| -> ()) -> StreamResult { .StartFailed { reason: "sessions do not stream" } }
+    fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> StreamResult { .StartFailed { reason: "not used" } }
+
+    fn hold(command: std.sys.Command, input: str, on_line: |Option<str>| -> Step) -> StreamResult {
+        let _ = sent.try_send(input.clone())
+        for scene in scenes {
+            let looks: u64 = 1
+            let line: Option<str> = .None
+            match scene {
+                .Line(text) => { line = .Some(text.clone()) }
+                .Order(order) => { let _ = orders.try_send(order.clone()) }
+                .Quiet(n) => { looks = n }
+            }
+            for i in 0..looks {
+                match on_line(line) {
+                    .Continue => ()
+                    .Write(text) => { let _ = sent.try_send(text) }
+                    .Finish => return .Exited { success: true, stderr: "" }
+                }
+            }
+        }
+        .Exited { success: false, stderr: "gone" }
+    }
+}
+
+layer QueuedOrders(orders: view std.sync.Channel<SessionOrder>): SessionDesk {
+    fn next(wait: bool) -> SessionOrder { if orders.try_recv() is .Ok(order) { order } else { .Nothing } }
+}
+
+struct Held { events: Vec<ProviderEvent>, sent: Vec<str>, ended: Option<str> }
+
+fn held(a: ProviderAdapter, first: TurnRequest, scenes: Vec<Scene>) -> Held {
+    let (orders, sent) = (std.sync.Channel.new<SessionOrder>(0), std.sync.Channel.new<str>(0))
+    let events: Vec<ProviderEvent> = []
+    let ended = provide { ScriptedCli(scenes.clone(), orders, sent), QueuedOrders(orders), AllowAll } {
+        a.hold(first, "s") { event => events.push(event.clone()) }
+    }
+    let written: Vec<str> = []
+    while sent.try_recv() is .Ok(text) { written.push(text) }
+    std.sync.Channel.release(move sent)
+    std.sync.Channel.release(move orders)
+    Held { events, sent: written, ended }
+}
+
+fn order_turn(turn_id: str, prompt: str) -> Scene {
+    let request = sample_request(.FullAccess)
+    request.prompt = prompt.clone()
+    .Order(.Turn { turn_id: turn_id.clone(), request })
+}
+
+/// The events of each turn as `turn event`, the others as they are, without their contents.
+fn outline(events: Vec<ProviderEvent>) -> Vec<str> {
+    events.map { event => if event is .OfTurn { turn_id, event: inner } { "$turn_id ${label(inner.view())}" } else { label(event) } }
+}
+
+fn label(event: ProviderEvent) -> str {
+    match event {
+        .SessionReady { session_id } => "ready ${session_id ?? "-"}"
+        .AssistantDelta(text) => "text $text"
+        .MessageStarted(id) => "message $id"
+        .MessageEnded => "message end"
+        .ToolStarted(item) => "start ${item.detail}"
+        .ToolUpdated(item) => "update ${item.detail}"
+        .Tool(item) => "tool ${item.detail}"
+        .TurnBegan => "began"
+        .TurnJoined => "joined"
+        .Interrupted => "interrupted"
+        .Completed => "completed"
+        .Failed(reason) => "failed $reason"
+        .Usage(usage) => "usage ${usage.to_json()}"
+        .RolledBack { problem } => "rolled back ${problem ?? "ok"}"
+        _ => "other"
+    }
+}
+
+fn line(text: str) -> Scene { .Line(text.clone()) }
+fn codex_says(method: str, members: str) -> Scene { .Line("{\"method\":\"$method\",\"params\":{\"threadId\":\"th-1\",$members}}") }
+fn codex_turn_news(what: str, id: str, status: str) -> Scene { codex_says("turn/$what", "\"turn\":{\"id\":\"$id\",\"status\":\"$status\"}") }
+fn codex_accepts(request: u64, id: str) -> Scene { .Line("{\"id\":$request,\"result\":{\"turn\":{\"id\":\"$id\"}}}") }
+
+test "one codex process runs all turns of a thread" {
+    let ran = held(.Codex { available: true }, sample_request(.FullAccess), [
+        order_turn("one", "a"), line(CODEX_FULL_STARTED), codex_accepts(10, "x1"), codex_turn_news("started", "x1", "inProgress"),
+        codex_says("item/agentMessage/delta", r#""itemId":"m1","delta":"Hi""#),
+        codex_says("item/completed", r#""item":{"type":"agentMessage","id":"m1","text":"Hi"}"#),
+        codex_says("item/started", r#""item":{"type":"commandExecution","id":"c1","command":"ls"}"#),
+        codex_says("item/completed", r#""item":{"type":"commandExecution","id":"c1","command":"ls","status":"completed"}"#),
+        codex_says("item/agentMessage/delta", r#""itemId":"m2","delta":"Done""#),
+        codex_turn_news("completed", "x1", "completed"),
+        order_turn("two", "b"), codex_accepts(11, "x2"), codex_turn_news("completed", "x2", "completed"), .Order(.End),
+    ])
+    assert ran.ended.is_none()
+    assert outline(ran.events) == [
+        "ready th-1", "one began", "one message m1", "one text Hi", "one message end", "one start ls", "one tool ls", "one message m2",
+        "one text Done", "one completed", "two began", "two completed",
+    ]
+    assert ran.sent.len() == 3
+    assert ran.sent[2].contains(r#""id":11,"method":"turn/start""#)
+}
+
+test "a codex prompt during a turn is sent at once, and may join the turn" {
+    let ran = held(.Codex { available: true }, sample_request(.FullAccess), [
+        line(CODEX_FULL_STARTED), order_turn("one", "a"), codex_accepts(10, "x1"),
+        order_turn("two", "b"), codex_accepts(11, "x2"), order_turn("three", "c"), codex_accepts(12, "x1"),
+        codex_turn_news("completed", "x1", "completed"), .Quiet(CODEX_JOIN_LOOKS),
+        // Codex may also start one after all, or one of its own.
+        codex_turn_news("started", "x9", "inProgress"), codex_turn_news("completed", "x9", "completed"),
+    ])
+    assert outline(ran.events) == ["ready th-1", "one began", "three joined", "one completed", "two joined", "s-x9 began", "s-x9 completed"]
+    assert ran.ended == .Some("gone")
+}
+
+test "a stop ends the codex turn and keeps the process" {
+    let ran = held(.Codex { available: true }, sample_request(.FullAccess), [
+        line(CODEX_FULL_STARTED), order_turn("one", "a"), .Order(.Interrupt), codex_accepts(10, "x1"),
+        codex_turn_news("completed", "x1", "interrupted"), order_turn("two", "b"), codex_accepts(11, "x2"), .Order(.Interrupt), .Quiet(402),
+    ])
+    assert ran.sent[2].contains(r#""method":"turn/interrupt","params":{"threadId":"th-1","turnId":"x1"}"#)
+    assert outline(ran.events) == ["ready th-1", "one began", "one interrupted", "two began", "two interrupted"]
+    // The second one was ignored.
+    assert ran.ended == .Some("Codex did not stop its turn")
+}
+
+test "codex forgets turns, reports its context and starts anew when the thread is gone" {
+    let resumed = sample_request(.FullAccess)
+    resumed.resume = .Some("old")
+    let ran = held(.Codex { available: true }, resumed, [
+        line(r#"{"id":2,"error":{"code":-32600,"message":"thread not found: old"}}"#), line(CODEX_FULL_STARTED),
+        codex_says("thread/tokenUsage/updated", r#""tokenUsage":{"total":{"totalTokens":30},"last":{"totalTokens":12,"inputTokens":10,"outputTokens":2},"modelContextWindow":100}"#),
+        .Order(.Rollback { turns: 2 }), line(r#"{"id":10,"result":{"thread":{"id":"th-1"}}}"#),
+        .Order(.Rollback { turns: 1 }), line(r#"{"id":11,"error":{"message":"no"}}"#), .Order(.End),
+    ])
+    assert ran.sent[1].contains("thread/start")
+    assert ran.sent[2].contains(r#""method":"thread/rollback","params":{"threadId":"th-1","numTurns":2}"#)
+    assert outline(ran.events) == [
+        "ready th-1",
+        r#"usage {"usedTokens":12,"totalProcessedTokens":30,"maxTokens":100,"inputTokens":10,"outputTokens":2,"lastUsedTokens":12,"lastInputTokens":10,"lastOutputTokens":2,"compactsAutomatically":true}"#,
+        "rolled back ok", "rolled back no",
+    ]
+}
+
+fn claude_streams(members: str) -> Scene { .Line("{\"type\":\"stream_event\",\"event\":{$members}}") }
+
+test "claude's blocks become messages and tool rows" {
+    let ran = held(.Claude { available: true }, sample_request(.FullAccess), [
+        order_turn("one", "a"), line(r#"{"type":"system","subtype":"init","session_id":"c1"}"#),
+        claude_streams(r#""type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}"#),
+        line(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hi"}]}}"#),
+        claude_streams(r#""type":"content_block_stop","index":0"#),
+        claude_streams(r#""type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"Bash","input":{}}"#),
+        claude_streams(r#""type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":"}"#),
+        claude_streams(r#""type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"ls\"}"}"#),
+        line(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#),
+        claude_streams(r#""type":"content_block_stop","index":1"#),
+        line(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]}}"#),
+        claude_streams(r#""type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done"}"#),
+        line(r#"{"type":"result","subtype":"success","is_error":false,"result":"Done","usage":{"input_tokens":5,"output_tokens":7},"modelUsage":{"m":{"contextWindow":200}}}"#),
+        .Order(.End),
+    ])
+    assert outline(ran.events) == [
+        "one began", "ready c1", "one message s-1", "one text Hi", "one message end", "one start Bash: {}", "one update Bash: ls", "one tool Bash: ls",
+        "one message s-2", "one text Done", "one message end",
+        r#"usage {"usedTokens":12,"lastUsedTokens":12,"inputTokens":5,"outputTokens":7,"maxTokens":200}"#, "one completed",
+    ]
+}
+
+test "a claude prompt during a turn ends that turn, and late answers get a turn of their own" {
+    let other = sample_request(.FullAccess)
+    other.model = "other"
+    other.interaction_mode = .Plan
+    let ran = held(.Claude { available: true }, sample_request(.FullAccess), [
+        order_turn("one", "a"), .Order(.Turn { turn_id: "two", request: other }),
+        line(r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#),
+        claude_streams(r#""type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"late"}"#),
+        line(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"late"}]}}"#), .Order(.Interrupt),
+        line(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Request was aborted."]}"#), .Order(.Rollback { turns: 1 }),
+    ])
+    assert outline(ran.events) == [
+        "one began", "one completed", "two began", "two completed", "s-own-1 began", "s-own-1 message s-1", "s-own-1 text late",
+        "s-own-1 message end", "s-own-1 interrupted", "rolled back ok",
+    ]
+    assert ran.sent[2].contains(r#""subtype":"set_model","model":"other""#) && ran.sent[2].contains(r#""subtype":"set_permission_mode","mode":"plan""#)
+    assert ran.sent[3].contains(r#""subtype":"interrupt""#)
+}
+
+test "a session takes the turns that need no other process" {
+    let (codex, claude): (ProviderAdapter, ProviderAdapter) = (.Codex { available: true }, .Claude { available: true })
+    let (low, high) = (set_up(.FullAccess, [chosen("effort", "low")]), set_up(.FullAccess, [chosen("effort", "high")]))
+    assert codex.fits(low, high) && !claude.fits(low, high) && claude.fits(low, low)
+    assert !codex.fits(low, set_up(.ApprovalRequired, [chosen("effort", "low")]))
+    assert !codex.fits(low, sample_request(.FullAccess))
+}
