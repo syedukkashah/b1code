@@ -26,7 +26,7 @@ fn put(folder: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 fn names(root: str, query: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    list_project(root, { => false }).find(query)
+    list_project(root, { => false }).find(query, FILE_MENU_LIMIT)
 }
 
 /// Run one clone job without a worker task.

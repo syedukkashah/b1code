@@ -1,0 +1,99 @@
+// `projects.*`, and the key bindings a client sets. After t1code `apps/server/src/workspaceEntries.ts`,
+// `wsServer.ts` and `keybindings.ts`.
+namespace app
+
+const SERVED_INDEXES: u64 = 4
+const SERVED_INDEX_FRESH_NS: u64 = 15_000_000_000
+const SEARCH_MAX: u64 = 200
+
+fn search_answer(ask: server.MachineAsk, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} fails { server.RequestError } {
+    let body = request_value(ask)?
+    let root = payload_text(body, "cwd")
+    let query = payload_text(body, "query").trim().clone()
+    let asked = if body.get_view("limit") is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+    let limit = if asked > SEARCH_MAX.to_i64() { SEARCH_MAX } else if asked < 0 { 0 } else { asked.to_u64() }
+    let now = std.sys.Clock.now()
+    let fresh = std.sync.Shared.with_mutex(state) { mut s =>
+        s.indexes.retain { i => now - i.listed_at < SERVED_INDEX_FRESH_NS }
+        s.indexes.any({ i => i.root == root })
+    }
+    if !fresh {
+        // Listed without the lock: a large project takes a while.
+        let index = list_project(root, { => false })
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.indexes.retain { i => i.root != root }
+            if s.indexes.len() >= SERVED_INDEXES { let _ = try s.indexes.remove(0) }
+            s.indexes.push(index.clone())
+        }
+    }
+    let paths = std.sync.Shared.with_mutex(state) { s =>
+        let found: Vec<str> = []
+        for index in s.indexes { if index.root == root { found = index.find(query, limit + 1) } }
+        found
+    }
+    let entries: Vec<str> = []
+    for path in paths {
+        if entries.len() == limit { break }
+        let is_folder = path.ends_with("/")
+        let name = if is_folder { path[0..path.len() - 1].clone() } else { path.clone() }
+        let parent = if (try name.rfind("/")) is .Ok(at) { ",\"parentPath\":${std.json.encode(name[0..at])}" } else { "" }
+        entries.push("{\"path\":${std.json.encode(name)},\"kind\":\"${if is_folder { "directory" } else { "file" }}\"$parent}")
+    }
+    "{\"entries\":[${std.text.join(entries, ",")}],\"truncated\":${paths.len() > limit}}"
+}
+
+/// The path with `/` and without `.` and `..`.
+fn path_in_project(typed: str) -> str fails { server.RequestError } {
+    let path = typed.trim().replace("\\", "/")
+    if path.starts_with("/") || (path.len() > 1 && path[1..2] == ":") { fail server.RequestError { message: "Workspace file path must be relative to the project root." } }
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part != ".." { parts.push(part.clone()) } else if (try parts.pop()).is_err() { parts = []; break }
+    }
+    if parts.is_empty() { fail server.RequestError { message: "Workspace file path must stay within the project root." } }
+    std.text.join(parts, "/")
+}
+
+fn write_answer(ask: server.MachineAsk) -> str needs { std.sys.Fs } fails { server.RequestError } {
+    let body = request_value(ask)?
+    let relative = path_in_project(payload_text(body, "relativePath"))?
+    let path = std.path.join(payload_text(body, "cwd"), relative)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) catch { _ => "." })?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(payload_text(body, "contents")))?
+    } catch { e => fail server.RequestError { message: "Failed to write workspace file: $e" } }
+    "{\"relativePath\":${std.json.encode(relative)}}"
+}
+
+/// Put a rule in place of those for the same command. A file with problems is not written, as in
+/// `synced_keybindings`.
+fn upsert_keybinding(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) -> str needs {
+    std.sys.Fs, std.sys.Clock,
+} fails { server.RequestError } {
+    let body = request_value(ask)?
+    let when = payload_text(body, "when")
+    let typed = input.KeybindingRule { key: payload_text(body, "key"), command: payload_text(body, "command"), when: if when.is_empty() { .None } else { .Some(when) } }
+    let rule = input.decode_keybindings(input.encode_keybindings([typed.clone()]))
+    if !rule.issues.is_empty() { fail server.RequestError { message: "Invalid keybinding: ${rule.issues[0]}" } }
+    let problem = std.sync.Shared.with_mutex(state) { _s =>
+        let problem = ""
+        try {
+            let file = input.decode_keybindings(synced_keybindings(files.home)?)
+            if file.issues.is_empty() {
+                let rules = file.rules.filter({ r => r.command != typed.command })
+                for r in rule.rules { rules.push(r.clone()) }
+                while rules.len() > input.MAX_KEYBINDINGS_COUNT { let _ = try rules.remove(0) }
+                std.sys.Fs.write_atomic(std.path.join(files.home, input.KEYBINDINGS_FILE), std.bytes.of_str(input.encode_keybindings(rules)))?
+            } else { problem = "${input.KEYBINDINGS_FILE} has to be corrected first: ${file.issues[0]}" }
+        } catch {
+            e => problem = "Unable to write ${input.KEYBINDINGS_FILE}: ${e.kind.message()}"
+        }
+        problem
+    }
+    if !problem.is_empty() { fail server.RequestError { message: problem } }
+    let _ = tell_config(ask, files, state, tell)
+    "{\"keybindings\":${files.keybindings().0},\"issues\":[]}"
+}

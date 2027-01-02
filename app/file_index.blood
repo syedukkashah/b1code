@@ -164,14 +164,14 @@ fn list_project(root: str, quitting: || -> bool) -> FileIndex needs { std.sys.Pr
 }
 
 /// The best matches that still exist: git also lists files deleted since the last commit.
-fn FileIndex.find(index: FileIndex, query: str) -> Vec<str> needs { std.sys.Fs } {
+fn FileIndex.find(index: FileIndex, query: str, limit: u64) -> Vec<str> needs { std.sys.Fs } {
     let found: Vec<str> = []
-    for i in best_files(index.entries, query, FILE_MENU_LIMIT * 4) {
+    for i in best_files(index.entries, query, limit * 4) {
         let path = index.entries[i].path
         let full = std.path.join_in(std.path.host_flavor(), index.root, path)
         if !(std.sys.Fs.exists(full) catch { _ => false }) { continue }
         found.push(path.clone())
-        if found.len() == FILE_MENU_LIMIT { break }
+        if found.len() == limit { break }
     }
     found
 }

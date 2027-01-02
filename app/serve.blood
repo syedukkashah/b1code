@@ -10,6 +10,8 @@ pub struct ServeState {
     latest: LatestVersions = LatestVersions {},
     /// When the upstream of a folder was fetched last.
     fetched: Vec<(str, u64)> = [],
+    /// The files of the projects searched last, newest last.
+    indexes: Vec<FileIndex> = [],
 }
 
 pub layer ServeMachine(state: std.sync.Shared<std.sync.Mutex<ServeState>>): server.Machine needs {
@@ -44,6 +46,14 @@ fn served(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std
         "server.getConfig" => config_answer(ask, files, state)
         "server.refreshProviders" => refresh_providers(ask, files, state, tell, payload_text(request_value(ask)?, "instanceId"))
         "server.getSettings" => files.settings_answer()
+        "server.upsertKeybinding" => upsert_keybinding(ask, files, state, tell)?
+        "projects.searchEntries" => search_answer(ask, state)?
+        "projects.writeFile" => write_answer(ask)?
+        "shell.openInEditor" => {
+            let body = request_value(ask)?
+            open_in_editor(payload_text(body, "cwd"), payload_text(body, "editor"), env_value(ask.vars, "PATH"))?
+            "null"
+        }
         "server.updateSettings" => {
             let patch = request_value(ask)?
             let user = user_folder(ask.vars)

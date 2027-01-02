@@ -1,0 +1,61 @@
+namespace app
+
+fn write_of(root: str, path: str) -> str { ",\"cwd\":${std.json.encode(root)},\"relativePath\":${std.json.encode(path)},\"contents\":\"é\\n\"" }
+
+test "clients search and write the files of a project" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+        let temp = std.r#test.TempDir.with_prefix("b1-serve-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.path.join(temp.path(), "proj")
+        std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+        put_text(root, "src/Button.tsx", "1\n")?
+        put_text(root, "readme.md", "1\n")?
+        let state = std.sync.Shared.new_mutex(ServeState {})
+        defer std.sync.Shared.release_mutex(move state)
+        let cwd = ",\"cwd\":${std.json.encode(root)}"
+        assert asked(temp.path(), "projects.searchEntries", "$cwd,\"query\":\"button\",\"limit\":5", state) == "{\"entries\":[{\"path\":\"src/Button.tsx\",\"kind\":\"file\",\"parentPath\":\"src\"}],\"truncated\":false}"
+        let all = asked(temp.path(), "projects.searchEntries", "$cwd,\"query\":\"\",\"limit\":2", state)
+        assert all.contains("{\"path\":\"src\",\"kind\":\"directory\"}") && all.ends_with("\"truncated\":true}")
+
+        assert asked(temp.path(), "projects.writeFile", write_of(root, " plans\\x/../a.md"), state) == "{\"relativePath\":\"plans/a.md\"}"
+        assert std.sys.Fs.read_text(std.path.join(root, "plans/a.md"))? == "é\n"
+        for path in ["../b.md", "a/../../b.md", "", "."] { assert asked(temp.path(), "projects.writeFile", write_of(root, path), state) == "! Workspace file path must stay within the project root." }
+        for path in ["/b.md", "C:\\b.md", "\\\\host\\b.md"] { assert asked(temp.path(), "projects.writeFile", write_of(root, path), state) == "! Workspace file path must be relative to the project root." }
+    }
+}
+
+test "a key binding of a client takes the place of the old one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+        let temp = std.r#test.TempDir.with_prefix("b1-serve-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path().clone()
+        let state = std.sync.Shared.new_mutex(ServeState {})
+        defer std.sync.Shared.release_mutex(move state)
+        for key in ["ctrl+alt+j", "ctrl+alt+k"] {
+            let out = told(machine_ask(home, "server.upsertKeybinding", ",\"key\":\"$key\",\"command\":\"terminal.toggle\",\"when\":\"!terminalFocus\""), state)
+            assert out[0].starts_with("server.configUpdated {\"issues\":[]") && out[1].starts_with("{\"keybindings\":[{") && out[1].ends_with("\"issues\":[]}")
+        }
+        let text = std.sys.Fs.read_text(std.path.join(home, "keybindings.json"))?
+        assert text.contains("ctrl+alt+k") && !text.contains("ctrl+alt+j")
+        assert asked(home, "server.upsertKeybinding", ",\"key\":\"ctrl+j\",\"command\":\"no.such\"", state).starts_with("! Invalid keybinding: ")
+        put_text(home, "keybindings.json", "[{]")?
+        assert asked(home, "server.upsertKeybinding", ",\"key\":\"ctrl+j\",\"command\":\"terminal.toggle\"", state).contains("has to be corrected first")
+        assert std.sys.Fs.read_text(std.path.join(home, "keybindings.json"))? == "[{]"
+    }
+}
+
+test "an editor is started at the line it is asked for" {
+    assert path_position("C:\\a b\\x.ts:12:3") == ("C:\\a b\\x.ts", "12", "3") && path_position("/a/x.ts:7") == ("/a/x.ts", "7", "")
+    assert path_position("C:\\a") == ("C:\\a", "", "") && path_position("/a:b") == ("/a:b", "", "")
+    let code = editor_command_with("/usr/bin/code", ["--goto"], "/work", "x.ts:12", false) ?? std.sys.command("")
+    assert code.args[3..code.args.len()] == ["/usr/bin/code", "--goto", "./x.ts:12"]
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("b1-serve-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for (id, why) in [("ed", "Unknown editor: ed"), ("cursor", "Editor command not found: cursor")] {
+            let said = ""
+            try { open_in_editor(temp.path(), id, temp.path())? } catch { server.RequestError { message } => said = message.clone() }
+            assert said == why
+        }
+    }
+}

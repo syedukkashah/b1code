@@ -64,9 +64,30 @@ fn available_editors(path_list: str) -> Vec<str> needs { std.sys.Fs } {
     found
 }
 
+/// Split `path:line:column`; the numbers are empty without them.
+fn path_position(path: str) -> (str, str, str) {
+    let rest = path.clone()
+    let numbers: Vec<str> = []
+    while numbers.len() < 2 {
+        let parts = rest.split(":")
+        let last = parts[parts.len() - 1]
+        let number: Option<u64> = try std.num.parse_u64(last)
+        if parts.len() < 2 || number.is_none() { break }
+        rest = rest[0..rest.len() - last.len() - 1].clone()
+        numbers.insert(0, last.clone()) catch { _ => () }
+    }
+    match numbers.len() {
+        0 => (path.clone(), "", "")
+        1 => (rest, numbers[0].clone(), "")
+        _ => (rest, numbers[0].clone(), numbers[1].clone())
+    }
+}
+
 /// How to start `program` for `name` in `folder`, so that it goes on after b1code. Only the name is an
 /// argument: the folder is where the program starts, which needs no quoting.
-fn editor_command(program: str, folder: str, name: str, windows: bool) -> Option<std.sys.Command> {
+fn editor_command(program: str, folder: str, name: str, windows: bool) -> Option<std.sys.Command> { editor_command_with(program, [], folder, name, windows) }
+
+fn editor_command_with(program: str, options: Vec<str>, folder: str, name: str, windows: bool) -> Option<std.sys.Command> {
     // Never an option.
     let target = if name == "." { name.clone() } else if windows { ".\\$name" } else { "./$name" }
     let command = std.sys.command(if windows { "cmd.exe" } else { "/bin/sh" })
@@ -75,10 +96,12 @@ fn editor_command(program: str, folder: str, name: str, windows: bool) -> Option
         // `std.path.join` puts in a "/", which cmd takes for the start of an option.
         let file = program.replace("/", "\\")
         // The scripts return at once by themselves; `start` does so for a program.
-        command.args = if file.lower().ends_with(".exe") { ["/d", "/c", "start", "", file, target] } else { ["/d", "/c", "call", file, target] }
+        command.args = if file.lower().ends_with(".exe") { ["/d", "/c", "start", "", file] } else { ["/d", "/c", "call", file] }
     } else {
-        command.args = ["-c", "\"$$@\" >/dev/null 2>&1 &", "sh", program.clone(), target]
+        command.args = ["-c", "\"$$@\" >/dev/null 2>&1 &", "sh", program.clone()]
     }
+    for option in options { command.args.push(option.clone()) }
+    command.args.push(target)
     command.cwd = folder.clone()
     .Some(command)
 }
@@ -100,6 +123,58 @@ fn run_starter(command: std.sys.Command) -> Option<i64> needs { std.sys.Process 
     .None
 }
 
+/// Start `program` and return whether that worked, or what is in the way.
+fn start_opener(program: str, options: Vec<str>, folder: str, name: str, path_list: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    let windows = std.os.target() is .Windows
+    let .Some(command) = editor_command_with(program, options, folder, name, windows) else { return .Err("This path cannot be opened") }
+    if windows {
+        let .Some(shell) = find_program("cmd", path_list, true) else { return .Err("cmd.exe was not found") }
+        command.program = shell.replace("/", "\\")
+    }
+    .Ok(run_starter(command) == .Some(0))
+}
+
+/// Open `path`, which may end with `:line:column`, in the editor with t1code's id `id`.
+fn open_in_editor(path: str, id: str, path_list: str) needs { std.sys.Fs, std.sys.Process } fails { server.RequestError } {
+    let (file, line, column) = path_position(path)
+    let whole = std.sys.Fs.exists(path) catch { _ => false }
+    let target = if whole { path } else { file }
+    let at_line = !whole && !line.is_empty()
+    let is_folder = (try std.sys.Fs.list(target)).is_ok()
+    if id == "file-manager" {
+        let said = open_path(EditorJob { path: target.clone(), with: if is_folder { .Folder } else { .Viewer } }, path_list)
+        if !said.starts_with("Opened") { fail server.RequestError { message: said } }
+        return ()
+    }
+    let program: Option<str> = .None
+    let known = false
+    for editor in editors() {
+        if editor.id != id { continue }
+        known = true
+        for name in editor.programs { if program.is_none() { program = find_program(name, path_list, std.os.target() is .Windows) } }
+        if program.is_none() { fail server.RequestError { message: "Editor command not found: ${editor.programs[0]}" } }
+    }
+    if !known { fail server.RequestError { message: "Unknown editor: $id" } }
+    let folder = if is_folder { target.clone() } else { std.path.parent(target) catch { _ => fail server.RequestError { message: "Path unavailable" } } }
+    let name = if is_folder { "." } else { std.path.file_name(target) catch { _ => fail server.RequestError { message: "Path unavailable" } } }
+    let options: Vec<str> = []
+    if at_line {
+        let position = if column.is_empty() { ":$line" } else { ":$line:$column" }
+        if id == "idea" {
+            options = ["--line", line]
+            if !column.is_empty() { options.push("--column"); options.push(column) }
+        } else {
+            if id != "zed" { options.push("--goto") }
+            name = "$name$position"
+        }
+    }
+    match start_opener(program ?? "", options, folder, name, path_list) {
+        .Ok(true) => ()
+        .Ok(false) => fail server.RequestError { message: "Unable to open editor" }
+        .Err(message) => fail server.RequestError { message: message.clone() }
+    }
+}
+
 /// Open the path of a job and say how it went.
 fn open_path(job: EditorJob, path_list: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let windows = std.os.target() is .Windows
@@ -117,12 +192,9 @@ fn open_path(job: EditorJob, path_list: str) -> str needs { std.sys.Fs, std.sys.
     let manager = find_program(file_manager(), path_list, windows)
     let found = if by_system { manager } else { editor }
     let .Some(program) = found else { return "No file manager found" }
-    let .Some(command) = editor_command(program, folder, name, windows) else { return "This path cannot be opened" }
-    if windows {
-        let .Some(shell) = find_program("cmd", path_list, true) else { return "cmd.exe was not found" }
-        command.program = shell.replace("/", "\\")
-    }
-    let opened = run_starter(command) == .Some(0)
+    let started = start_opener(program, [], folder, name, path_list)
+    if started is .Err(problem) { return problem.clone() }
+    let opened = started is .Ok(true)
     match job.with {
         .Folder => if opened { "Opened folder" } else { "Unable to open folder" }
         .Viewer => if opened { "Opened image" } else { "Unable to open image" }

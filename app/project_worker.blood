@@ -113,12 +113,12 @@ fn run_lookups(
                     let stale = true
                     if index is .Some(known) && known.root == full {
                         // Answer from the old list at once; a new list may take a while.
-                        let _ = reports.send(.Files { id, found: known.find(query) })
+                        let _ = reports.send(.Files { id, found: known.find(query, FILE_MENU_LIMIT) })
                         stale = refresh && std.sys.Clock.now() - known.listed_at > INDEX_FRESH_NS
                     }
                     if !stale { continue }
                     let listed = list_project(full, { => std.sync.Channel.is_closed(jobs) })
-                    let _ = reports.send(.Files { id, found: listed.find(query) })
+                    let _ = reports.send(.Files { id, found: listed.find(query, FILE_MENU_LIMIT) })
                     index = .Some(listed)
                 }
             }
