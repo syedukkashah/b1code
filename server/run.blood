@@ -12,7 +12,7 @@ fn argument(args: [str], name: str) -> Option<str> {
 }
 
 /// Run until the sockets close. Answers the exit code.
-pub fn run_server(args: [str]) -> u8 needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, backend.AgentProcess, backend.FallbackProvider, FileCopy } {
+pub fn run_server(args: [str]) -> u8 needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, backend.AgentProcess, backend.FallbackProvider, FileCopy, Machine } {
     let token = (argument(args, "--auth-token") ?? std.os.env(TOKEN_VARIABLE) ?? "").clone()
     let host = (argument(args, "--host") ?? "127.0.0.1").clone()
     if host != "127.0.0.1" && host != "localhost" { return refuse("the server listens on 127.0.0.1 only") }
@@ -37,7 +37,7 @@ fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, backend.AgentProcess, backend.FallbackProvider, FileCopy } fails { DbError, std.sys.IoError } {
+fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, backend.AgentProcess, backend.FallbackProvider, FileCopy, Machine } fails { DbError, std.sys.IoError } {
     // Held before the sessions are read, so that of two servers starting together one sees the other.
     config.make_folders()?
     let owner = hold_owner(config)?
@@ -47,6 +47,7 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
     }
     let server = Server.open(config)?
     let (listener, port) = listen_loopback(config.port)?
+    server.config.port = port
     let raw = std.os.into_raw(move listener)
     let wakers = std.sync.Channel.new<std.sys.Waker>(1)
     defer wakers.close_drain(|move w: std.sys.Waker| { w.release() })
@@ -58,14 +59,17 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
     defer outbound.close_drain(|move _m: Vec<Outbound>| ())
     let jobs = std.sync.Channel.unbounded<Job>()
     defer jobs.close_drain(|move _j: Job| ())
+    let asks = std.sync.Channel.unbounded<MachineAsk>()
+    defer asks.close_drain(|move _a: MachineAsk| ())
     let desk = std.sync.Mutex.new(Desk.new())
     defer { std.sync.Mutex.into_inner(move desk).release() }
     let attachments = config.attachments()
     scope {
         let workers = fork { run_jobs(jobs, desk, inbound) }
+        let shells = fork { Machine.serve_terminals(asks, inbound) }
         let sockets = fork { serve_sockets(raw, wakers, config.token, attachments, inbound, outbound) }
         let parent = fork { if config.attended { wait_for_parent(inbound) } }
-        let waker = wakers.recv() catch { _ => { jobs.close(); workers.join(); sockets.join(); parent.join(); return } }
+        let waker = wakers.recv() catch { _ => { jobs.close(); asks.close(); workers.join(); shells.join(); sockets.join(); parent.join(); return } }
         let running = true
         while running {
             let taken: u64 = 0
@@ -83,7 +87,9 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
             }
             let out = server.settle()
             for order in move std.mem.take(mut server.orders) { desk.with { mut d => { d.take(order) } } }
-            for job in move std.mem.take(mut server.jobs) { let _ = jobs.try_send(job) }
+            for job in move std.mem.take(mut server.jobs) {
+                if job is .Query(q) && q.query is .Machine(ask) && ask.is_for_terminals() { let _ = asks.try_send(ask.clone()) } else { let _ = jobs.try_send(job) }
+            }
             let _ = outbound.send(out)
             waker.wake()
         }
@@ -91,7 +97,9 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
         waker.wake()
         desk.with { mut d => { d.close() } }
         jobs.close()
+        asks.close()
         workers.join()
+        shells.join()
         sockets.join()
         parent.join()
         waker.release()

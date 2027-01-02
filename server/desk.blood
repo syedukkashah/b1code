@@ -248,7 +248,7 @@ fn worktree_branch(name: str) -> str {
 /// Run each job as it arrives, next to those already running. Returns after `jobs` is closed and
 /// every job has ended.
 pub fn run_jobs(jobs: std.sync.Channel<Job>, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
-    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    Machine, backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
 } {
     // A task cannot take over a value of this loop, so each picks its job up here.
     let ready = std.sync.Mutex.new(Waiting {})
@@ -272,7 +272,7 @@ fn Waiting.take(mut w: Waiting) -> Option<Job> {
 }
 
 fn run_job(job: Job, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
-    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    Machine, backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
 } {
     match job {
         .Session(session) => run_session(session, desk, reports)

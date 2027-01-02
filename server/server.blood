@@ -42,11 +42,15 @@ struct Dispatched { sequence: u64 }
 /// An answer that waits for the batch to be stored.
 struct Reply { client: u64, id: str, result: Result<str, str> }
 
+/// What a job has for clients. It does not depend on the batch.
+enum News { Answer(Reply), Push { client: Option<u64>, channel: str, data: str } }
+
 pub struct Server {
     pub config: Config,
     pub engine: Engine,
     priv environment: Environment,
     priv replies: Vec<Reply> = [],
+    priv news: Vec<News> = [],
     priv joined: Vec<u64> = [],
     priv pushes: u64 = 0,
     priv bootstrap_project: Option<str> = .None,
@@ -212,7 +216,8 @@ pub fn Server.receive(mut s: Server, inbound: Inbound) needs { Sqlite, std.sys.C
     match inbound {
         .Joined { client } => s.joined.push(client)
         .Left { .. } | .Closed => ()
-        .Answer { client, id, result } => s.replies.push(Reply { client, id: id.clone(), result: result.clone() })
+        .Answer { client, id, result } => s.news.push(.Answer(Reply { client, id: id.clone(), result: result.clone() }))
+        .Push { client, channel, data } => s.news.push(.Push { client: client.clone(), channel: channel.clone(), data: data.clone() })
         .Job(report) => {
             s.reports.push(report.clone())
             s.take_report(report)
@@ -225,7 +230,7 @@ pub fn Server.receive(mut s: Server, inbound: Inbound) needs { Sqlite, std.sys.C
             let result: Result<str, str> = .Ok("")
             try {
                 let tag: RequestTag = read_body(request.body)?
-                if s.query(tag.tag, request.body)? is .Some(query) {
+                if s.query(client, request.id, tag.tag, request.body)? is .Some(query) {
                     s.jobs.push(.Query(QueryJob { client, id: request.id.clone(), query }))
                     return
                 }
@@ -261,7 +266,7 @@ fn Server.answer(mut s: Server, tag: str, body: str) -> str needs { Sqlite, std.
             out.push("]")
             out
         }
-        other => fail RequestError { message: "Unknown method: $other" }
+        other => fail RequestError { message: unknown_method(other) }
     }
 }
 
@@ -302,6 +307,13 @@ fn project_folder(given: str) -> str needs { std.sys.Env, std.sys.Fs } fails { R
     path
 }
 
+fn Reply.encode(r: Reply) -> str {
+    match r.result {
+        .Ok(result) => std.json.encode(ResultReply { id: r.id.clone(), result: result.clone() })
+        .Err(message) => std.json.encode(ErrorReply { id: r.id.clone(), error: ErrorText { message: message.clone() } })
+    }
+}
+
 fn Server.push(mut s: Server, channel: str, data: str) -> str {
     s.pushes += 1
     std.json.encode(Push { kind: "push", sequence: s.pushes, channel: channel.clone(), data: data.clone() })
@@ -332,15 +344,17 @@ pub fn Server.settle(mut s: Server) -> Vec<Outbound> needs { Sqlite, std.sys.Clo
         out.push(.Broadcast { text: s.push(DOMAIN_EVENT, stored.json) })
     }
     for reply in std.mem.replace(mut s.replies, []) {
-        let text = if failure is .Some(message) {
-            std.json.encode(ErrorReply { id: reply.id.clone(), error: ErrorText { message: message.clone() } })
-        } else {
-            match reply.result {
-                .Ok(result) => std.json.encode(ResultReply { id: reply.id.clone(), result: result.clone() })
-                .Err(message) => std.json.encode(ErrorReply { id: reply.id.clone(), error: ErrorText { message: message.clone() } })
+        let said = if failure is .Some(message) { Reply { client: reply.client, id: reply.id.clone(), result: .Err(message.clone()) } } else { reply.clone() }
+        out.push(.Send { client: said.client, text: said.encode() })
+    }
+    for news in std.mem.replace(mut s.news, []) {
+        match news {
+            .Answer(reply) => out.push(.Send { client: reply.client, text: reply.encode() })
+            .Push { client, channel, data } => {
+                let text = s.push(channel, data)
+                out.push(if client is .Some(one) { .Send { client: one, text } } else { .Broadcast { text } })
             }
         }
-        out.push(.Send { client: reply.client, text })
     }
     if !s.joined.is_empty() {
         let welcome = std.json.encode(Welcome {

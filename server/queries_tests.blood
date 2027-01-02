@@ -12,18 +12,20 @@ fn Rig.reply(mut r: Rig) -> Option<str> needs { Sqlite, std.sys.Clock, std.sys.R
 }
 
 /// Run the newest query as its job does, and answer what the client gets.
-fn Rig.computed(mut r: Rig) -> str needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn Rig.computed(mut r: Rig) -> str needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Process, Machine } {
     let job = r.server.jobs.pop() catch { _ => return "no job" }
     if job is .Query(query) {
-        let result: Result<str, str> = try { .Ok(query.query.answer()?) } catch { RequestError { message } => .Err(message.clone()) }
-        r.server.receive(.Answer { client: query.client, id: query.id.clone(), result })
+        let said = std.sync.Channel.unbounded<Inbound>()
+        defer said.close_drain(|move _m: Inbound| ())
+        run_query(query, said)
+        while said.try_recv() is .Ok(next) { r.server.receive(next) }
         return r.reply() ?? "no reply"
     }
     "another job"
 }
 
 test "the patch of a turn is computed in a job" {
-    provide { std.sys.Host, Sqlite, FileCopy } {
+    provide { std.sys.Host, NoMachine, Sqlite, FileCopy } {
         let folder = std.r#test.TempDir.with_prefix("b1-queries-test")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let r = open_rig(folder.path())?
@@ -54,7 +56,7 @@ test "the patch of a turn is computed in a job" {
 }
 
 test "a request in a batch that could not be stored is still answered" {
-    provide { std.sys.Host, Sqlite } {
+    provide { std.sys.Host, NoMachine, Sqlite } {
         let folder = std.r#test.TempDir.with_prefix("b1-queries-test")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let r = open_rig(folder.path())?
@@ -63,6 +65,40 @@ test "a request in a batch that could not be stored is still answered" {
         } }))
         r.server.take_back("locked")
         assert r.computed().contains("\"diff\":\"\"")
+        r.server.engine.db.close()
+    }
+}
+
+layer TalkingMachine: Machine {
+    fn answer(ask: MachineAsk, tell: std.sync.Channel<Inbound>) -> Result<str, str> {
+        let _ = tell.try_send(.Push { client: .Some(ask.client), channel: "git.actionProgress", data: "{\"step\":1}" })
+        let _ = tell.try_send(.Push { client: .None, channel: "server.configUpdated", data: "{}" })
+        .Ok("{\"tag\":\"${ask.tag}\"}")
+    }
+    fn serve_terminals(asks: std.sync.Channel<MachineAsk>, tell: std.sync.Channel<Inbound>) { }
+}
+
+test "a request about the computer is handed on, and its news come before its answer" {
+    provide { std.sys.Host, TalkingMachine, Sqlite } {
+        let folder = std.r#test.TempDir.with_prefix("b1-queries-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let r = open_rig(folder.path())?
+        assert r.ask("{\"_tag\":\"git.status\",\"cwd\":\"x\"}").is_none()
+        let job = r.server.jobs.pop()?
+        let .Query(query) = job else { assert false; return }
+        let said = std.sync.Channel.unbounded<Inbound>()
+        defer said.close_drain(|move _m: Inbound| ())
+        run_query(query, said)
+        while said.try_recv() is .Ok(next) { r.server.receive(next) }
+        let out = r.server.settle().map { o => match o {
+            .Send { client, text } => "$client $text"
+            .Broadcast { text } => "all $text"
+            _ => "other"
+        } }
+        assert out.len() == 3
+        assert out[0].starts_with("1 ") && out[0].contains("git.actionProgress") && out[1].starts_with("all ") && out[1].contains("server.configUpdated")
+        assert out[2] == "1 {\"id\":\"q\",\"result\":{\"tag\":\"git.status\"}}"
+        assert (r.ask("{\"_tag\":\"what.ever\"}") ?? "").contains("Unknown method: what.ever")
         r.server.engine.db.close()
     }
 }

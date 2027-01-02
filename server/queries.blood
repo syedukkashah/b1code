@@ -5,6 +5,8 @@ namespace server
 pub enum Query {
     /// The patch between two checkpoints of a thread, after t1code `checkpointing/Layers/CheckpointDiffQuery.ts`.
     TurnDiff { git: Git, thread_id: str, from_count: u64, to_count: u64, from: str, to: str, ignore_space: bool },
+    /// A request the engine has no part in.
+    Machine(MachineAsk),
 }
 
 pub struct QueryJob { pub client: u64, pub id: str, pub query: Query }
@@ -16,7 +18,7 @@ struct TurnDiffBody { thread_id: str, from_turn_count: u64 = 0, to_turn_count: u
 struct TurnDiff { thread_id: str, from_turn_count: u64, to_turn_count: u64, diff: str }
 
 /// What is to be computed for a request, or `.None` when the engine answers it itself.
-fn Server.query(s: Server, tag: str, body: str) -> Option<Query> fails { RequestError } {
+fn Server.query(s: Server, client: u64, id: str, tag: str, body: str) -> Option<Query> fails { RequestError } {
     match tag {
         "orchestration.getTurnDiff" => {
             let asked: TurnDiffBody = read_body(body)?
@@ -27,7 +29,9 @@ fn Server.query(s: Server, tag: str, body: str) -> Option<Query> fails { Request
             asked.from_turn_count = 0
             .Some(s.diff_query(asked)?)
         }
-        _ => .None
+        other => if is_machine_request(other) {
+            .Some(.Machine(MachineAsk { client, id: id.clone(), tag: other.clone(), body: body.clone(), config: s.config.clone(), environment: std.json.encode(s.environment) }))
+        } else { .None }
     }
 }
 
@@ -54,8 +58,12 @@ fn turn_ref(thread: contract.Thread, count: u64) -> str fails { RequestError } {
 }
 
 /// The answer as JSON.
-fn Query.answer(q: Query) -> str needs { std.sys.Process } fails { RequestError } {
+fn Query.answer(q: Query, reports: std.sync.Channel<Inbound>) -> str needs { Machine, std.sys.Process } fails { RequestError } {
     match q {
+        .Machine(ask) => match Machine.answer(ask, reports) {
+            .Ok(json) => json.clone()
+            .Err(message) => fail RequestError { message: message.clone() }
+        }
         .TurnDiff { git, thread_id, from_count, to_count, from, to, ignore_space } => {
             let diff = ""
             if from_count != to_count {
@@ -71,7 +79,7 @@ fn Query.answer(q: Query) -> str needs { std.sys.Process } fails { RequestError 
     }
 }
 
-fn run_query(job: QueryJob, reports: std.sync.Channel<Inbound>) needs { std.sys.Process } {
-    let result: Result<str, str> = try { .Ok(job.query.answer()?) } catch { RequestError { message } => .Err(message.clone()) }
+fn run_query(job: QueryJob, reports: std.sync.Channel<Inbound>) needs { Machine, std.sys.Process } {
+    let result: Result<str, str> = try { .Ok(job.query.answer(reports)?) } catch { RequestError { message } => .Err(message.clone()) }
     let _ = reports.try_send(.Answer { client: job.client, id: job.id.clone(), result })
 }

@@ -1,0 +1,39 @@
+// The requests about the computer the server runs on: settings, git, files, shells, editors. They have no
+// part in the stored events, so the engine hands them on and only delivers the answers. The app package has
+// the code for them (app/serve.blood), because its local features do the same things.
+namespace server
+
+pub struct MachineAsk {
+    pub client: u64,
+    pub id: str,
+    /// The request's `_tag`, and the whole request as JSON.
+    pub tag: str,
+    pub body: str,
+    pub config: Config,
+    /// What the server tells clients about its computer, as JSON.
+    pub environment: str,
+}
+
+pub service Machine {
+    /// The result as JSON, or why there is none. Several run at once. What clients are to hear meanwhile goes to `tell`.
+    fn answer(ask: MachineAsk, tell: std.sync.Channel<Inbound>) -> Result<str, str>
+    /// Answers the `terminal.*` requests in their order, until `asks` closes, and then ends the shells.
+    fn serve_terminals(asks: std.sync.Channel<MachineAsk>, tell: std.sync.Channel<Inbound>)
+}
+
+/// Knows no request. For tests of what the engine does itself.
+pub layer NoMachine: Machine {
+    fn answer(ask: MachineAsk, tell: std.sync.Channel<Inbound>) -> Result<str, str> { .Err(unknown_method(ask.tag)) }
+    fn serve_terminals(asks: std.sync.Channel<MachineAsk>, tell: std.sync.Channel<Inbound>) { }
+}
+
+pub fn unknown_method(tag: str) -> str { "Unknown method: $tag" }
+
+/// Whether the engine has no part in a request.
+fn is_machine_request(tag: str) -> bool {
+    for family in ["server.", "git.", "projects.", "shell.", "sourceControl.", "terminal."] { if tag.starts_with(family) { return true } }
+    false
+}
+
+/// Shells get their requests one after the other, everything else runs at once.
+fn MachineAsk.is_for_terminals(a: MachineAsk) -> bool { a.tag.starts_with("terminal.") }

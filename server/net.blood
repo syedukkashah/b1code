@@ -21,6 +21,8 @@ pub enum Inbound {
     Job(JobReport),
     /// The answer to a request that a job computed.
     Answer { client: u64, id: str, result: Result<str, str> },
+    /// News for one client or all, in order with the answers.
+    Push { client: Option<u64>, channel: str, data: str },
     /// The listener is gone; the server must end.
     Closed,
 }

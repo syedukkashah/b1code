@@ -13,7 +13,7 @@ namespace app
 pub fn main() -> u8 {
     let args = provide { std.sys.Host } { std.os.args() }
     if args.len() > 0 && args[0] == "serve" {
-        return provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, server.Sqlite, server.FileCopy, backend.SystemAgentProcess, server.NoFallback } {
+        return provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, server.Sqlite, server.FileCopy, backend.SystemAgentProcess, server.NoFallback, server.NoMachine } {
             server.run_server(args[1..])
         }
     }
