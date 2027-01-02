@@ -81,11 +81,13 @@ fn Git.commit_of(g: Git, name: str) -> Option<str> needs { std.sys.Process } fai
 }
 
 /// Record the project's files under `ref`.
-pub fn Git.capture(g: Git, ref: str) needs { std.sys.Process, std.sys.Fs, FileCopy } fails { GitError } {
-    // One capture at a time has this name. A crash may have left the file.
-    let index = std.path.join(g.temp, "index-${ref.replace("/", "-")}")
-    remove_file(index)
-    defer remove_file(index)
+pub fn Git.capture(g: Git, ref: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, FileCopy } fails { GitError } {
+    // A name of its own: a git that was stopped leaves its lock, and may still write to its index.
+    let index = std.path.join(g.temp, "index-${new_id()}")
+    defer {
+        remove_file(index)
+        remove_file("$index.lock")
+    }
     let env: Vec<str> = ["GIT_INDEX_FILE=$index"]
     for entry in CHECKPOINT_AUTHOR { env.push(entry.clone()) }
     // Without a first commit there is no HEAD to start from, and git says so after the path.

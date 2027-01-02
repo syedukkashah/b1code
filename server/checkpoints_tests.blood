@@ -81,3 +81,21 @@ test "without the first checkpoint a revert touches nothing" {
         assert std.sys.Fs.read_text(notes)? == "mine\n"
     }
 }
+
+test "what a stopped git left does not block a capture" {
+    provide { std.sys.Host, FileCopy } {
+        let folder = std.r#test.TempDir.with_prefix("b1-checkpoint-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let temp = std.r#test.TempDir.with_prefix("b1-checkpoint-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let git = Git { cwd: folder.path(), env: git_env(std.sys.Env.vars()), temp: temp.path() }
+        let _ = commit_first(git)?
+        let ref = checkpoint_ref("t", 0)
+        let left = "index-${ref.replace("/", "-")}.lock"
+        std.sys.write_text(temp.join(left)?, "")?
+        git.capture(ref)?
+        assert git.has_checkpoint(ref)?
+        // Nothing of this capture stays behind.
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+    }
+}

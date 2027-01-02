@@ -147,7 +147,7 @@ fn run_adapter(job: TurnJob, desk: view std.sync.Mutex<Desk>, reports: std.sync.
 fn report(reports: std.sync.Channel<Inbound>, move what: JobReport) { let _ = reports.try_send(.Job(what)) }
 
 fn run_turn(job: TurnJob, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
-    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.tasks.Tasks,
+    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
 } {
     let before = checkpoint_ref(job.thread_id, job.turn_count)
     if job.git is .Some(git) {
@@ -220,7 +220,7 @@ fn worktree_branch(name: str) -> str {
 /// Run each job as it arrives, next to those already running. Returns after `jobs` is closed and
 /// every job has ended.
 pub fn run_jobs(jobs: std.sync.Channel<Job>, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
-    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
 } {
     // A task cannot take over a value of this loop, so each picks its job up here.
     let ready = std.sync.Mutex.new(Waiting {})
@@ -244,7 +244,7 @@ fn Waiting.take(mut w: Waiting) -> Option<Job> {
 }
 
 fn run_job(job: Job, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
-    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
 } {
     match job {
         .Turn(turn) => run_turn(turn, desk, reports)
