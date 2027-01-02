@@ -175,7 +175,7 @@ fn run_turn(job: TurnJob, desk: view std.sync.Mutex<Desk>, reports: std.sync.Cha
 fn run_revert(job: RevertJob, reports: std.sync.Channel<Inbound>) needs { std.sys.Process } {
     let problem: Option<str> = .None
     try {
-        if job.git.restore(job.ref, job.turn_count == 0)? { job.git.delete_checkpoints(job.stale)? } else {
+        if job.git.restore(job.ref)? { job.git.delete_checkpoints(job.stale)? } else {
             problem = .Some("Filesystem checkpoint is unavailable for turn ${job.turn_count}.")
         }
     } catch { GitError { message } => { problem = .Some(message.clone()) } }

@@ -151,15 +151,13 @@ fn Git.diff(g: Git, form: Vec<str>, from: str, to: str) -> str needs { std.sys.P
     fail GitError { message: output }
 }
 
-/// Put the project's files back as they were. False when the checkpoint is gone.
-pub fn Git.restore(g: Git, ref: str, or_head: bool) -> bool needs { std.sys.Process } fails { GitError } {
-    let commit = g.commit_of(ref)?
-    let head = g.commit_of("HEAD")?
-    if commit.is_none() && or_head { commit = head.clone() }
-    let .Some(from) = commit else { return false }
+/// Put the project's files back as they were. False when the checkpoint is gone. Unlike t1code this never
+/// takes the last commit instead of a missing first checkpoint: that would delete uncommitted work.
+pub fn Git.restore(g: Git, ref: str) -> bool needs { std.sys.Process } fails { GitError } {
+    let .Some(from) = g.commit_of(ref)? else { return false }
     let _ = g.ask(["restore", "--source", from.clone(), "--worktree", "--staged", "--", "."])?
     let _ = g.ask(["clean", "-fd", "--", "."])?
-    if head.is_some() { let _ = g.ask(["reset", "--quiet", "--", "."])? }
+    if g.commit_of("HEAD")?.is_some() { let _ = g.ask(["reset", "--quiet", "--", "."])? }
     true
 }
 

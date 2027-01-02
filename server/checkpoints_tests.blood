@@ -37,7 +37,7 @@ test "a checkpoint records files, leaves the index alone and can be restored" {
         assert git.patch(base, after)?.contains("+two")
         assert git.ask(["diff", "--cached", "--name-only"])?.is_empty()
 
-        assert git.restore(base, false)?
+        assert git.restore(base)?
         assert std.text.from_utf8_lossy(std.sys.Fs.read(file)?.view_of()) == "one\n"
         assert !std.sys.Fs.exists(added)?
         // An edit of the same size, in the same moment as the index was written.
@@ -50,8 +50,34 @@ test "a checkpoint records files, leaves the index alone and can be restored" {
         }
         git.delete_checkpoints([after.clone(), "refs/heads/main"])?
         assert !git.has_checkpoint(after)?
-        assert !git.restore(after, false)?
+        assert !git.restore(after)?
         let gone = try { git.changed_files(base, after)?; "" } catch { GitError { message } => message.clone() }
         assert gone == "Checkpoint ref is unavailable for diff operation."
+    }
+}
+
+/// Make `root` a repository with one commit of `a.txt`, whose path is returned.
+fn commit_first(git: Git) -> str needs { std.sys.Process, std.sys.Fs } fails { GitError, std.sys.IoError } {
+    let _ = git.ask(["init", "-q"])?
+    let _ = git.ask(["config", "core.autocrlf", "false"])?
+    let file = std.path.join(git.cwd, "a.txt")
+    std.sys.write_text(file, "one\n")?
+    let _ = git.ask(["add", "."])?
+    let _ = git.ask(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "first"])?
+    file
+}
+
+test "without the first checkpoint a revert touches nothing" {
+    provide { std.sys.Host, FileCopy } {
+        let folder = std.r#test.TempDir.with_prefix("b1-checkpoint-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let git = Git { cwd: folder.path(), env: git_env(std.sys.Env.vars()), temp: folder.path() }
+        let file = commit_first(git)?
+        let notes = folder.join("notes.txt")?
+        std.sys.write_text(file, "edited\n")?
+        std.sys.write_text(notes, "mine\n")?
+        assert !git.restore(checkpoint_ref("t", 0))?
+        assert std.sys.Fs.read_text(file)? == "edited\n"
+        assert std.sys.Fs.read_text(notes)? == "mine\n"
     }
 }
