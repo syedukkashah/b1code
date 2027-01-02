@@ -94,11 +94,12 @@ test "a turn runs, asks and ends, and the next one continues its session" {
         assert r.send(answer) == ""
         assert r.kinds() == ["tool.completed", "approval.requested", "approval.resolved", "provider.approval.respond.failed"]
 
-        // A second prompt waits until the first turn has ended, and goes to the same process.
+        // A second prompt goes to the session at once; its turn begins when the provider says so.
         assert r.turn("m2", "") == ""
-        assert r.started().is_none()
-        r.event(turn, .Completed)
         let .Some((second, _, _)) = r.started() else { assert false; return }
+        assert r.thread().session is .Some(session) && session.active_turn_id == .Some(turn.clone())
+        r.event(turn, .Completed)
+        assert r.thread().session is .Some(session) && session.status == .Ready && session.active_turn_id.is_none()
         r.event(second, .TurnBegan)
         assert r.thread().session is .Some(session) && session.status == .Running && session.active_turn_id == .Some(second.clone())
         assert r.server.live.len() == 1
@@ -237,7 +238,9 @@ test "prompts that waited when the server stopped are reported once" {
         let .Some((turn, _, _)) = r.started() else { assert false; return }
         r.server.orders.clear()
         for id in ["m2", "m3", "m4"] { assert r.turn(id, "") == "" }
+        let .Some((second, _, _)) = r.started() else { assert false; return }
         r.event(turn, .Completed)
+        r.event(second, .TurnBegan)
         // The second turn runs now, and two prompts wait.
         assert r.server.engine.db.load_provider_sessions()?[0].payload.unsent == ["m3", "m4"]
         r.server.engine.db.close()
@@ -318,6 +321,7 @@ test "a second server leaves the turns of a running one alone" {
             let .Some((turn, _, _)) = r.started() else { assert false; return }
             r.server.orders.clear()
             assert r.turn("m2", "") == ""
+            let .Some((second, _, _)) = r.started() else { assert false; return }
             // Neither starting nor a command takes the turn away.
             let third = Rig { server: Server.open(config)? }
             assert third.thread().session is .Some(session) && session.status == .Running
@@ -329,6 +333,7 @@ test "a second server leaves the turns of a running one alone" {
             assert other.thread().session is .Some(busy) && busy.status == .Running
             r.ready("codex-1")
             r.event(turn, .Completed)
+            r.event(second, .TurnBegan)
             r.server.engine.db.close()
         }
         // The first server ended with its second turn running, so the other may take the thread.

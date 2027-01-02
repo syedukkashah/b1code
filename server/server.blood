@@ -60,6 +60,7 @@ pub struct Server {
     priv turns: Vec<RunningTurn> = [],
     priv waiting: Vec<contract.ThreadTurnStartRequested> = [],
     priv live: Vec<LiveSession> = [],
+    priv handed: Vec<HandedPrompt> = [],
     /// The threads whose files are being put back.
     priv reverting: Vec<str> = [],
     /// Stays when a batch is taken back: an entry too many does no harm.
@@ -83,6 +84,7 @@ struct TurnMemory {
     turns: Vec<RunningTurn>,
     waiting: Vec<contract.ThreadTurnStartRequested>,
     live: Vec<LiveSession>,
+    handed: Vec<HandedPrompt>,
     reverting: Vec<str>,
 }
 
@@ -153,6 +155,7 @@ fn Server.take_back(mut s: Server, reason: str) needs { Sqlite } {
         s.turns = before.turns
         s.waiting = before.waiting
         s.live = before.live
+        s.handed = before.handed
         s.reverting = before.reverting
     }
     s.sessions = s.engine.db.load_provider_sessions() catch { _ => return }
@@ -203,7 +206,7 @@ fn Server.bootstrap(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random
 pub fn Server.receive(mut s: Server, inbound: Inbound) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
     if s.before.is_none() {
         s.before = .Some(TurnMemory {
-            turns: s.turns.clone(), waiting: s.waiting.clone(), live: s.live.clone(), reverting: s.reverting.clone(),
+            turns: s.turns.clone(), waiting: s.waiting.clone(), live: s.live.clone(), handed: s.handed.clone(), reverting: s.reverting.clone(),
         })
     }
     match inbound {

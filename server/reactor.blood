@@ -52,12 +52,18 @@ fn Server.react(mut s: Server, event: contract.Event) needs { Sqlite, std.sys.Cl
     }
 }
 
-/// Start the thread's oldest waiting turn, unless something of the thread is still at work.
+/// Start the thread's waiting turns in their order. While one runs, the next prompt goes into its session if
+/// that can take it, and waits otherwise.
 fn Server.start_waiting(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    while !s.is_busy(thread_id) && !s.reverting.contains(thread_id) {
+    while !s.reverting.contains(thread_id) {
         let .Some(i) = s.waiting.find_index({ x => x.thread_id == thread_id }) else { break }
-        let start = s.waiting.remove(i) catch { _ => return }
-        try { s.start_turn(start)? } catch { TurnRefused { detail } => s.start_failed(thread_id, detail) }
+        let joining = s.is_busy(thread_id) || s.handed.any({ h => h.thread_id == thread_id })
+        if joining && (s.held_session(thread_id).is_none() || (s.active_index(thread_id).is_none() && s.is_busy(thread_id))) { break }
+        let start = s.waiting[i].clone()
+        let sent = true
+        try { sent = s.start_turn(start, joining)? } catch { TurnRefused { detail } => s.start_failed(thread_id, detail) }
+        if !sent { break }
+        let _ = try s.waiting.remove(i)
     }
     s.keep_unsent(thread_id)
 }
@@ -70,6 +76,7 @@ fn Server.start_failed(mut s: Server, thread_id: str, detail: str) needs { Sqlit
 /// tell the user.
 fn Server.keep_unsent(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock } {
     let unsent: Vec<str> = []
+    for h in s.handed { if h.thread_id == thread_id { unsent.push(h.message_id.clone()) } }
     for w in s.waiting { if w.thread_id == thread_id { unsent.push(w.message_id.clone()) } }
     let .Some(i) = s.sessions.find_index({ row => row.thread_id == thread_id }) else { return }
     if s.sessions[i].payload.unsent == unsent { return }
@@ -90,10 +97,12 @@ fn Server.reload_settings(mut s: Server) needs { std.sys.Fs } {
     if !s.config.mock { s.registry = backend.AdapterRegistry.unchecked(read_settings(s.config), s.vars) }
 }
 
-fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { TurnRefused } {
+/// Send a prompt to the thread's provider. With `joining`, a turn of the thread runs; then the answer is false
+/// when the prompt has to wait for its end.
+fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested, joining: bool) -> bool needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { TurnRefused } {
     s.reload_settings()
-    let .Some(thread) = s.thread(start.thread_id) else { return }
-    if thread.deleted_at.is_some() { return }
+    let .Some(thread) = s.thread(start.thread_id) else { return true }
+    if thread.deleted_at.is_some() { return true }
     let .Some(at) = thread.message_index(start.message_id) else {
         fail TurnRefused { detail: "User message '${start.message_id}' was not found for turn start request." }
     }
@@ -150,6 +159,14 @@ fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) ne
     let streaming = start.assistant_delivery_mode is .Some(mode) && mode == "streaming"
     let held = s.held_session(thread.id)
     if held is .Some(l) && !s.takes(l, instance, request) { held = .None }
+    if joining {
+        let .Some(l) = held else { return false }
+        let session = s.live[l].session.clone()
+        s.handed.push(HandedPrompt { session: session.clone(), thread_id: thread.id.clone(), turn_id: turn_id.clone(), message_id: message.id.clone(), streaming })
+        if start.source_proposed_plan is .Some(plan) { s.mark_implemented(plan, thread.id) }
+        s.order(session, .Turn { turn_id, request, baseline: .None })
+        return true
+    }
     s.name_thread(thread, message, cwd)
     s.keep_session(row)
     if start.source_proposed_plan is .Some(plan) { s.mark_implemented(plan, thread.id) }
@@ -168,6 +185,7 @@ fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) ne
     }
     s.turns.push(RunningTurn { session: session.clone(), thread_id: thread.id.clone(), turn_id: turn_id.clone(), streaming })
     s.order(session, .Turn { turn_id, request, baseline })
+    true
 }
 
 fn Server.checkpoint_count(s: Server, thread_id: str) -> u64 { if s.thread(thread_id) is .Some(thread) { latest_checkpoint(thread) } else { 0 } }
@@ -267,6 +285,7 @@ fn Server.stop_session(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Cl
 
 fn Server.end_thread(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
     s.waiting.retain { x => x.thread_id != thread_id }
+    s.handed.retain { h => h.thread_id != thread_id }
     if s.active_index(thread_id) is .Some(i) { s.finish(i, .None) }
     s.end_sessions(thread_id)
     s.sessions.retain { row => row.thread_id != thread_id }
