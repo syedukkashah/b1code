@@ -1,0 +1,112 @@
+// The turns the server runs, and the commands it dispatches about them.
+// After t1code `apps/server/src/orchestration/Layers/{ProviderCommandReactor,ProviderRuntimeIngestion}.ts`.
+//
+// t1code keeps one provider process per thread. Here each turn has its own, which continues the
+// thread's provider session, so a thread without a running turn costs nothing.
+namespace server
+
+/// A request of a running turn that waits for a client. The adapters number theirs from the start
+/// for every turn, so clients see another id.
+struct OpenRequest { id: str, adapter_id: str, kind: str, is_question: bool }
+
+struct RunningTurn {
+    thread_id: str,
+    turn_id: str,
+    turn_count: u64,
+    streaming: bool,
+    /// The assistant message being written, and the part of it no event has yet.
+    message_id: Option<str> = .None,
+    held: str = "",
+    requests: Vec<OpenRequest> = [],
+    /// Over for the clients; its process or its checkpoint may still be at work.
+    finished: bool = false,
+    failed: bool = false,
+    interrupted: bool = false,
+}
+
+@derive(std.Json)
+struct Detail { detail: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct RequestDetail { detail: str, request_id: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct RevertDetail { turn_count: u64, detail: str }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Resolved {
+    request_id: str,
+    @std.Json(omit_empty) request_kind: str = "",
+    @std.Json(omit_empty) request_type: str = "",
+    @std.Json(omit_empty) decision: str = "",
+    @std.Json(raw, omit_empty) answers: str = "",
+}
+
+/// Dispatch a command of the server's own. One that no longer fits, say of a deleted thread, is dropped.
+fn Server.command(mut s: Server, tag: str, move action: contract.Action) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    let _ = s.engine.dispatch(contract.Command { command_id: "server:$tag:${new_id()}", action }) catch { _ => 0u64 }
+}
+
+fn Server.note(mut s: Server, thread_id: str, turn_id: Option<str>, tone: str, kind: str, summary: str, payload: str) needs {
+    Sqlite, std.sys.Clock, std.sys.Random,
+} {
+    let now = now_iso()
+    s.command("activity", .ThreadActivityAppend {
+        thread_id: thread_id.clone(), created_at: now.clone(),
+        activity: contract.Activity {
+            id: new_id(), tone: tone.clone(), kind: kind.clone(), summary: summary.clone(), payload: payload.clone(),
+            turn_id: turn_id.clone(), created_at: now,
+            // Keeps activities of the same millisecond in order.
+            sequence: .Some(s.engine.projection.model.snapshot_sequence + 1),
+        },
+    })
+}
+
+fn Server.thread(s: Server, id: str) -> Option<contract.Thread> {
+    match s.engine.projection.model.thread_index(id) {
+        .Some(i) => .Some(s.engine.projection.model.threads[i].clone())
+        .None => .None
+    }
+}
+
+fn Server.thread_session(s: Server, id: str) -> Option<contract.Session> {
+    match s.engine.projection.model.thread_index(id) {
+        .Some(i) => s.engine.projection.model.threads[i].session.clone()
+        .None => .None
+    }
+}
+
+/// The folder a thread works in.
+fn Server.thread_cwd(s: Server, thread: contract.Thread) -> Option<str> {
+    if thread.worktree_path is .Some(path) { return .Some(path.clone()) }
+    match s.engine.projection.model.project_index(thread.project_id) {
+        .Some(i) => .Some(s.engine.projection.model.projects[i].workspace_root.clone())
+        .None => .None
+    }
+}
+
+fn Server.git(s: Server, cwd: str) -> Git { Git { cwd: cwd.clone(), env: s.env.clone(), temp: s.config.file("tmp") } }
+
+fn Server.running_index(s: Server, thread_id: str) -> Option<u64> { s.turns.find_index { t => t.thread_id == thread_id } }
+
+fn Server.set_session(mut s: Server, move session: contract.Session) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    session.updated_at = now_iso()
+    s.command("session-set", .ThreadSessionSet { thread_id: session.thread_id.clone(), created_at: session.updated_at.clone(), session })
+}
+
+/// Remember and store the provider session of a thread.
+fn Server.keep_session(mut s: Server, move row: SessionRow) needs { Sqlite, std.sys.Clock } {
+    s.sessions.retain { old => old.thread_id != row.thread_id }
+    s.engine.save_session(row)
+    s.sessions.push(row)
+}
+
+fn Server.note_resolved(mut s: Server, thread_id: str, turn_id: str, request: OpenRequest, decision: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    s.note(thread_id, .Some(turn_id.clone()), "approval", "approval.resolved", "Approval resolved", std.json.encode(Resolved {
+        request_id: request.id.clone(), request_kind: request.kind.clone(), request_type: request_type(request.kind), decision: decision.clone(),
+    }))
+}
+
+fn Server.revert_failed(mut s: Server, thread_id: str, turn_count: u64, detail: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    s.note(thread_id, .None, "error", "checkpoint.revert.failed", "Checkpoint revert failed", std.json.encode(RevertDetail { turn_count, detail: detail.clone() }))
+}

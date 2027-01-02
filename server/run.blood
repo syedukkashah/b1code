@@ -10,7 +10,7 @@ fn argument(args: [str], name: str) -> Option<str> {
 }
 
 /// Run until the sockets close. Answers the exit code.
-pub fn run_server(args: [str]) -> u8 needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_server(args: [str]) -> u8 needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, backend.AgentProcess, backend.FallbackProvider, FileCopy } {
     let token = (argument(args, "--auth-token") ?? std.os.env("B1CODE_AUTH_TOKEN") ?? "").clone()
     let host = (argument(args, "--host") ?? "127.0.0.1").clone()
     if host != "127.0.0.1" && host != "localhost" { return refuse("the server listens on 127.0.0.1 only") }
@@ -34,7 +34,7 @@ fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { DbError, std.sys.IoError } {
+fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, backend.AgentProcess, backend.FallbackProvider, FileCopy } fails { DbError, std.sys.IoError } {
     let server = Server.open(config)?
     let (listener, port) = listen_loopback(config.port)?
     let raw = std.os.into_raw(move listener)
@@ -45,10 +45,15 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
     defer inbound.close_drain(|move _m: Inbound| ())
     let outbound = std.sync.Channel.unbounded<Vec<Outbound>>()
     defer outbound.close_drain(|move _m: Vec<Outbound>| ())
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer jobs.close_drain(|move _j: Job| ())
+    let desk = std.sync.Mutex.new(Desk {})
+    defer { let _ = std.sync.Mutex.into_inner(move desk) }
     let attachments = config.attachments()
     scope {
+        let workers = fork { run_jobs(jobs, desk, inbound) }
         let sockets = fork { serve_sockets(raw, wakers, config.token, attachments, inbound, outbound) }
-        let waker = wakers.recv() catch { _ => { sockets.join(); return } }
+        let waker = wakers.recv() catch { _ => { jobs.close(); workers.join(); sockets.join(); return } }
         let running = true
         while running {
             let first = inbound.recv() catch { _ => break }
@@ -60,9 +65,15 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
                 taken += 1
                 message = if taken >= BATCH { .None } else if inbound.try_recv() is .Ok(next) { .Some(next) } else { .None }
             }
-            let _ = outbound.send(server.settle())
+            let out = server.settle()
+            for order in std.mem.take(mut server.orders) { desk.with { mut d => { d.take(order) } } }
+            for job in move std.mem.take(mut server.jobs) { let _ = jobs.try_send(job) }
+            let _ = outbound.send(out)
             waker.wake()
         }
+        desk.with { mut d => { d.close() } }
+        jobs.close()
+        workers.join()
         sockets.join()
         waker.release()
     }

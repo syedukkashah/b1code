@@ -50,16 +50,69 @@ pub struct Server {
     priv pushes: u64 = 0,
     priv bootstrap_project: Option<str> = .None,
     priv bootstrap_thread: Option<str> = .None,
+    /// The provider CLIs, and the environment they get.
+    pub registry: backend.AdapterRegistry,
+    priv vars: Vec<(str, str)>,
+    /// The environment of the git processes.
+    priv env: Vec<str>,
+    priv sessions: Vec<SessionRow> = [],
+    priv turns: Vec<RunningTurn> = [],
+    priv waiting: Vec<contract.ThreadTurnStartRequested> = [],
+    /// The threads whose files are being put back.
+    priv reverting: Vec<str> = [],
+    /// What to start and to tell running turns once the batch is stored.
+    pub jobs: Vec<Job> = [],
+    pub orders: Vec<Order> = [],
+    /// How many events of the open batch were reacted to.
+    priv reacted: u64 = 0,
 }
 
 pub fn Server.open(config: Config) -> Server needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { DbError } {
     config.make_folders() catch { e => fail DbError { message: "$e" } }
     let engine = Engine.open(config.database())?
     let environment = read_environment(config)
-    let s = Server { config: config.clone(), engine, environment }
+    let vars = std.sys.Env.vars()
+    let registry = if config.mock { backend.AdapterRegistry.all_fallback() } else { backend.AdapterRegistry.unchecked(read_settings(config), vars) }
+    let sessions = engine.db.load_provider_sessions()?
+    let s = Server { config: config.clone(), engine, environment, registry, env: git_env(vars), vars, sessions }
+    s.recover()
     if config.bootstrap { s.bootstrap() }
     let _ = s.engine.commit()?
     s
+}
+
+/// The provider settings of b1code's home. What cannot be read leaves the defaults.
+fn read_settings(config: Config) -> backend.CliSettings needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(std.path.join(config.home, "settings.json")) catch { _ => return backend.CliSettings.default() }
+    backend.decode_settings(std.text.from_utf8_lossy(bytes.view_of())).settings
+}
+
+/// Turns end with the server that runs them. The sessions stay, so the next turn continues them.
+fn Server.recover(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    let cut: Vec<contract.Session> = []
+    for thread in s.engine.projection.model.threads {
+        if thread.session is .Some(session) && (session.status == .Running || session.status == .Starting) { cut.push(session.clone()) }
+    }
+    for session in cut {
+        if session.active_turn_id.is_some() {
+            s.command("turn-cut-off", .ThreadTurnInterrupt { thread_id: session.thread_id.clone(), turn_id: session.active_turn_id.clone(), created_at: now_iso() })
+        }
+        let next = session.clone()
+        next.status = .Interrupted
+        next.active_turn_id = .None
+        s.set_session(next)
+    }
+}
+
+/// The batch is lost, so what it was to start does not happen.
+fn Server.drop_jobs(mut s: Server) {
+    for job in std.mem.replace(mut s.jobs, []) {
+        match job {
+            .Turn(turn) => s.turns.retain { t => t.turn_id != turn.turn_id }
+            .Revert(revert) => s.reverting.retain { id => id != revert.thread_id }
+            .Name(_) => ()
+        }
+    }
 }
 
 /// Add the folder the server runs in as a project with a thread, unless it is there.
@@ -100,7 +153,8 @@ fn Server.bootstrap(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random
 pub fn Server.receive(mut s: Server, inbound: Inbound) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
     match inbound {
         .Joined { client } => s.joined.push(client)
-        .Left { .. } | .Closed | .Job(_) => ()
+        .Left { .. } | .Closed => ()
+        .Job(report) => s.take_report(report)
         .Message { client, text } => {
             let request: Request = std.json.decode(text) catch { e => {
                 s.replies.push(Reply { client, id: "unknown", result: .Err("Invalid request format: $e") })
@@ -185,10 +239,12 @@ fn Server.push(mut s: Server, channel: str, data: str) -> str {
 }
 
 /// Store the batch, then tell the clients: events first, then answers.
-pub fn Server.settle(mut s: Server) -> Vec<Outbound> needs { Sqlite, std.sys.Clock } {
+pub fn Server.settle(mut s: Server) -> Vec<Outbound> needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let out: Vec<Outbound> = []
     let failure: Option<str> = .None
+    s.send_streamed()
     let events = s.engine.commit() catch { e => { failure = .Some("The database failed: ${e.message}"); [] } }
+    if failure.is_some() { s.drop_jobs() }
     for stored in events {
         out.push(.Broadcast { text: s.push(DOMAIN_EVENT, stored.json) })
     }
