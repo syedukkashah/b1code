@@ -1,0 +1,203 @@
+// The server's settings with the names of t1code's `ServerSettings` (`packages/contracts/src/settings.ts`).
+// Those of the providers are the ones of the app, in `settings.json` of b1code's home. The others are for
+// clients only and are kept next to the database.
+namespace app
+
+/// What `settings.json` has no place for, with its defaults.
+const GENERAL_SETTINGS: str = "{\"enableAssistantStreaming\":false,\"automaticGitFetchInterval\":30000,\"defaultThreadEnvMode\":\"local\",\"addProjectBaseDirectory\":\"\",\"textGenerationModelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-5.4-mini\"},\"observability\":{\"otlpTracesUrl\":\"\",\"otlpMetricsUrl\":\"\"}}"
+const TEXT_MODEL: str = "textGenerationModelSelection"
+
+struct ServedFiles {
+    home: str,
+    /// The file of the general settings.
+    general: str,
+}
+
+fn refuse_setting(reason: str) fails { server.RequestError } { fail server.RequestError { message: "Invalid settings: $reason" } }
+
+/// `patch` over `base`. Members that `base` does not have are left out.
+fn overlaid(base: std.json.Value, patch: std.json.Value, place: str) -> str fails { server.RequestError } {
+    if base.kind() != patch.kind() { refuse_setting("$place has the wrong type")? }
+    let .Object { keys, values } = base else { return patch.encode() }
+    let members: Vec<str> = []
+    for i in 0..base.len() {
+        let key = std.buf.get(keys, i).clone()
+        let old = std.buf.get(values, i)
+        let value = if patch.get_view(key) is .Some(new) {
+            if key == TEXT_MODEL { text_selection(old, new)? } else { overlaid(old, new, key)? }
+        } else { old.encode() }
+        members.push("${std.json.encode(key)}:$value")
+    }
+    "{${std.text.join(members, ",")}}"
+}
+
+/// A selection changed by a patch. Options belong to the model they were chosen for.
+fn text_selection(old: std.json.Value, new: std.json.Value) -> str fails { server.RequestError } {
+    if !new.is_object() { refuse_setting("$TEXT_MODEL has the wrong type")? }
+    let instance = payload_text(new, "instanceId")
+    let model = payload_text(new, "model")
+    let options = if new.get_view("options") is .Some(given) { given.encode() } else if instance.is_empty() && model.is_empty() && old.get_view("options") is .Some(kept) { kept.encode() } else { "" }
+    if instance.is_empty() { instance = payload_text(old, "instanceId") }
+    if model.is_empty() { model = payload_text(old, "model") }
+    "{\"instanceId\":${std.json.encode(instance)},\"model\":${std.json.encode(model)}${if options.is_empty() { "" } else { ",\"options\":$options" }}}"
+}
+
+fn parsed(text: str) -> std.json.Value { std.json.Value.parse(text) catch { _ => .Null } }
+
+fn ServedFiles.general_settings(f: ServedFiles) -> std.json.Value needs { std.sys.Fs } {
+    let base = parsed(GENERAL_SETTINGS)
+    let text = settings_text(f.general) catch { _ => return base }
+    let whole = overlaid(base, parsed(text), "file") catch { _ => return base }
+    parsed(whole)
+}
+
+fn ServedFiles.settings_answer(f: ServedFiles) -> str needs { std.sys.Fs } {
+    let settings = load_settings(f.home).store.saved
+    let general = f.general_settings()
+    let chosen = settings.get("codex").extra.text_model
+    if !chosen.is_empty() && general.get_view(TEXT_MODEL) is .Some(selection) && payload_text(selection, "instanceId") == "codex" && payload_text(selection, "model") != chosen {
+        general = parsed(overlaid(general, parsed("{\"$TEXT_MODEL\":{\"model\":${std.json.encode(chosen)}}}"), "") catch { _ => general.encode() })
+    }
+    let providers: Vec<str> = []
+    let instances: Vec<str> = []
+    for kind in backend.configurable_providers() { providers.push("\"${kind.id()}\":${served_config(kind, settings.get(kind.id()))}") }
+    for i in settings.instances() {
+        let x = i.config.extra
+        if i.is_default() && i.name.is_empty() && x.accent_color.is_empty() && x.environment.is_empty() { continue }
+        let more = if i.name.is_empty() { "" } else { ",\"displayName\":${std.json.encode(i.name)}" }
+        if !x.accent_color.is_empty() { more.push(",\"accentColor\":${std.json.encode(x.accent_color)}") }
+        if !x.environment.is_empty() { more.push(",\"environment\":[${std.text.join(x.environment.map { v => served_variable(v) }, ",")}]") }
+        instances.push("${std.json.encode(i.id)}:{\"driver\":\"${i.kind.id()}\",\"enabled\":${i.config.enabled}$more,\"config\":${served_config(i.kind, i.config)}}")
+    }
+    let text = general.encode()
+    "${text[0..text.len() - 1]},\"providers\":{${std.text.join(providers, ",")}},\"providerInstances\":{${std.text.join(instances, ",")}}}"
+}
+
+/// A sensitive value stays on the server.
+fn served_variable(v: backend.EnvVariable) -> str {
+    let value = if v.sensitive { "" } else { v.value.clone() }
+    "{\"name\":${std.json.encode(v.name)},\"value\":${std.json.encode(value)},\"sensitive\":${v.sensitive}${if v.sensitive { ",\"valueRedacted\":true" } else { "" }}}"
+}
+
+fn field_name(key: backend.FieldKey) -> str {
+    match key {
+        .Binary => "binaryPath"
+        .Home => "homePath"
+        .LaunchArgs => "launchArgs"
+        .ApiEndpoint => "apiEndpoint"
+        .ServerUrl => "serverUrl"
+        .ServerPassword => "serverPassword"
+    }
+}
+
+fn served_config(kind: provider.ProviderKind, c: backend.CliConfig) -> str {
+    let members: Vec<str> = ["\"enabled\":${c.enabled}"]
+    for f in backend.config_fields(kind) {
+        let value = c.field(f.key)
+        if f.key == .Binary && value.is_empty() { value = backend.default_binary(kind) }
+        members.push("\"${field_name(f.key)}\":${std.json.encode(value)}")
+    }
+    if kind == .Codex { members.push("\"shadowHomePath\":\"\"") }
+    members.push("\"customModels\":${std.json.encode(c.custom_models)}")
+    "{${std.text.join(members, ",")}}"
+}
+
+/// Change a provider's settings as a client asks. `user` is the home folder that `~` means.
+fn apply_config(mut c: backend.CliConfig, kind: provider.ProviderKind, value: std.json.Value, user: str) fails { server.RequestError } {
+    if !value.is_object() { refuse_setting("${kind.id()} has the wrong type")? }
+    if value.get_view("enabled") is .Some(on) {
+        if !on.is_bool() { refuse_setting("enabled has the wrong type")? }
+        c.enabled = on.as_bool() ?? c.enabled
+    }
+    for f in backend.config_fields(kind) {
+        let name = field_name(f.key)
+        let .Some(given) = value.get_view(name) else { continue }
+        if !given.is_str() { refuse_setting("$name has the wrong type")? }
+        let text = (given.as_str() ?? "").trim().clone()
+        if f.key == .Binary && text == backend.default_binary(kind) { text = "" }
+        if f.key == .Home && (text == "~" || text.starts_with("~/") || text.starts_with("~\\")) { text = "$user${text[1..]}" }
+        if c.set_field(f.key, text) is .Some(problem) { refuse_setting("$name: $problem")? }
+    }
+    if !payload_text(value, "shadowHomePath").trim().is_empty() { refuse_setting("shadowHomePath is not supported")? }
+    if value.get_view("customModels") is .Some(list) {
+        if !list.is_array() { refuse_setting("customModels has the wrong type")? }
+        let models: Vec<str> = []
+        let i: u64 = 0
+        while list.at_view(i) is .Some(item) {
+            i += 1
+            let id = (item.as_str() ?? "").trim().clone()
+            if !backend.is_custom_model_id(id) { refuse_setting("\"$id\" is no model id")? }
+            if !models.contains(id) { models.push(id) }
+        }
+        c.custom_models = models
+    }
+}
+
+fn read_variables(list: std.json.Value, old: Vec<backend.EnvVariable>) -> Vec<backend.EnvVariable> fails { server.RequestError } {
+    if !list.is_array() { refuse_setting("environment has the wrong type")? }
+    let found: Vec<backend.EnvVariable> = []
+    let i: u64 = 0
+    while list.at_view(i) is .Some(item) {
+        i += 1
+        let v = backend.EnvVariable { name: payload_text(item, "name").trim().clone(), value: payload_text(item, "value"), sensitive: flag(item, "sensitive") }
+        if !backend.is_env_name(v.name) { refuse_setting("\"${v.name}\" is no name of a variable")? }
+        // The client was never told the value, so it cannot send it back.
+        if flag(item, "valueRedacted") && v.value.is_empty() {
+            for known in old { if known.name == v.name { v.value = known.value.clone() } }
+        }
+        found.push(v)
+    }
+    found
+}
+
+/// Make the instances those of `all`, a whole `providerInstances` record.
+fn apply_instances(mut settings: backend.CliSettings, all: std.json.Value, user: str) fails { server.RequestError } {
+    let .Object { keys, values } = all else { refuse_setting("providerInstances has the wrong type")?; return }
+    for old in settings.instances() { if !old.is_default() && all.get_view(old.id).is_none() { settings.remove(old.id) } }
+    for i in 0..all.len() {
+        let id = std.buf.get(keys, i).clone()
+        let value = std.buf.get(values, i)
+        let .Some(kind) = provider.ProviderKind.from_id(payload_text(value, "driver")) else { continue }
+        let next = settings.find(id) ?? backend.Instance { id: id.clone(), kind, name: "", config: backend.CliConfig.default() }
+        if next.removed || next.kind != kind || !provider.is_instance_id(id) { refuse_setting("the instance id \"$id\" cannot be used")? }
+        let name = payload_text(value, "displayName").trim().clone()
+        if name.is_empty() && !next.is_default() { name = id.clone() }
+        if !name.is_empty() && settings.name_problem(id, name) is .Some(problem) { refuse_setting("$id: $problem")? }
+        next.name = name
+        let accent = payload_text(value, "accentColor")
+        if !accent.is_empty() && !backend.is_accent_color(accent) { refuse_setting("accentColor is no color")? }
+        next.config.extra.accent_color = accent
+        next.config.extra.environment = if value.get_view("environment") is .Some(list) { read_variables(list, next.config.extra.environment)? } else { [] }
+        if value.get_view("config") is .Some(config) { apply_config(mut next.config, kind, config, user)? }
+        if value.get_view("enabled") is .Some(_) { next.config.enabled = flag(value, "enabled") }
+        settings.put(next)
+    }
+}
+
+/// Change what `patch` names. Either all of it or nothing is written.
+fn ServedFiles.update_settings(f: ServedFiles, patch: std.json.Value, user: str) needs { std.sys.Clock, std.sys.Fs } fails { server.RequestError } {
+    let store = load_settings(f.home).store
+    let ours = store.saved.clone()
+    if patch.get_view("providers") is .Some(providers) {
+        for kind in backend.configurable_providers() {
+            let .Some(value) = providers.get_view(kind.id()) else { continue }
+            let config = ours.get(kind.id())
+            apply_config(mut config, kind, value, user)?
+            ours.set(kind.id(), config)
+        }
+    }
+    if patch.get_view("providerInstances") is .Some(all) { apply_instances(mut ours, all, user)? }
+    let old = f.general_settings()
+    let general = overlaid(old, patch, "settings")?
+    let mode = payload_text(parsed(general), "defaultThreadEnvMode")
+    if mode != "local" && mode != "worktree" { refuse_setting("defaultThreadEnvMode is local or worktree")? }
+    if patch.get_view(TEXT_MODEL).is_some() && parsed(general).get_view(TEXT_MODEL) is .Some(selection) && payload_text(selection, "instanceId") == "codex" {
+        let codex = ours.get("codex")
+        codex.extra.text_model = payload_text(selection, "model")
+        ours.set("codex", codex)
+    }
+    try {
+        if ours != store.saved { let _ = write_settings(store, ours)? }
+        if general != old.encode() { std.sys.Fs.write_atomic(f.general, std.bytes.of_str("$general\n"))? }
+    } catch { e => fail server.RequestError { message: "Cannot save the settings: $e" } }
+}

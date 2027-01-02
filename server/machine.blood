@@ -12,18 +12,25 @@ pub struct MachineAsk {
     pub config: Config,
     /// What the server tells clients about its computer, as JSON.
     pub environment: str,
+    /// The environment for what is started, without the server's token.
+    pub vars: Vec<(str, str)>,
+}
+
+/// Answer the request: the result as JSON, or why there is none.
+pub fn MachineAsk.reply(a: MachineAsk, tell: std.sync.Channel<Inbound>, result: Result<str, str>) {
+    let _ = tell.try_send(.Answer { client: a.client, id: a.id.clone(), result: result.clone() })
 }
 
 pub service Machine {
-    /// The result as JSON, or why there is none. Several run at once. What clients are to hear meanwhile goes to `tell`.
-    fn answer(ask: MachineAsk, tell: std.sync.Channel<Inbound>) -> Result<str, str>
+    /// Calls `ask.reply`. What else clients are to hear goes to `tell` too. Several run at once.
+    fn answer(ask: MachineAsk, tell: std.sync.Channel<Inbound>)
     /// Answers the `terminal.*` requests in their order, until `asks` closes, and then ends the shells.
     fn serve_terminals(asks: std.sync.Channel<MachineAsk>, tell: std.sync.Channel<Inbound>)
 }
 
 /// Knows no request. For tests of what the engine does itself.
 pub layer NoMachine: Machine {
-    fn answer(ask: MachineAsk, tell: std.sync.Channel<Inbound>) -> Result<str, str> { .Err(unknown_method(ask.tag)) }
+    fn answer(ask: MachineAsk, tell: std.sync.Channel<Inbound>) { ask.reply(tell, .Err(unknown_method(ask.tag))) }
     fn serve_terminals(asks: std.sync.Channel<MachineAsk>, tell: std.sync.Channel<Inbound>) { }
 }
 

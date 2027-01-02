@@ -82,7 +82,7 @@ pub fn CliSettings.set(mut s: CliSettings, id: str, config: CliConfig) {
 }
 
 /// Add an instance, or replace the one with its id.
-fn CliSettings.put(mut s: CliSettings, instance: Instance) {
+pub fn CliSettings.put(mut s: CliSettings, instance: Instance) {
     if s.entries.find_index({ entry => entry.id == instance.id }) is .Some(i) {
         s.entries[i] = instance.clone()
     } else {
@@ -132,7 +132,7 @@ pub fn CliSettings.remove(mut s: CliSettings, id: str) {
     }
 }
 
-fn is_instance_name(name: str) -> bool {
+pub fn is_instance_name(name: str) -> bool {
     let count: u64 = 0
     for c: u32 in name.chars() { count += 1 }
     count > 0 && count <= 32 && !has_control(name) && name.trim() == name

@@ -1,0 +1,73 @@
+namespace app
+
+/// What a client gets for a request to a server whose home is `home`; "! " starts an error.
+fn asked(home: str, tag: str, more: str, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let ask = server.MachineAsk {
+        client: 1, id: "q", tag: tag.clone(), body: "{\"_tag\":${std.json.encode(tag)}$more}", environment: "{}", vars: [],
+        config: server.Config { home: home.clone(), cwd: home.clone(), token: "" },
+    }
+    serve(ask, state) catch { server.RequestError { message } => "! $message" }
+}
+
+test "the server's settings have t1code's names and are those of the app" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let home = folder.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(home, "userdata"))?
+        let state = std.sync.Shared.new_mutex(ServeState {})
+        defer std.sync.Shared.release_mutex(move state)
+
+        let first = asked(home, "server.getSettings", "", state)
+        assert first.contains("\"enableAssistantStreaming\":false,\"automaticGitFetchInterval\":30000,\"defaultThreadEnvMode\":\"local\"")
+        assert first.contains("\"codex\":{\"enabled\":true,\"binaryPath\":\"codex\",\"homePath\":\"\"") && first.ends_with("\"providerInstances\":{}}")
+
+        let next = asked(home, "server.updateSettings", ",\"defaultThreadEnvMode\":\"worktree\",\"textGenerationModelSelection\":{\"model\":\"m-1\"},\"providers\":{\"claudeAgent\":{\"enabled\":false,\"launchArgs\":\"--chrome\",\"customModels\":[\"own-1\"]}},\"other\":1", state)
+        assert next.contains("\"defaultThreadEnvMode\":\"worktree\"") && next.contains("{\"instanceId\":\"codex\",\"model\":\"m-1\"}") && !next.contains("other")
+        assert next.contains("\"claudeAgent\":{\"enabled\":false,\"binaryPath\":\"claude\",\"homePath\":\"\",\"launchArgs\":\"--chrome\",\"customModels\":[\"own-1\"]}")
+        assert asked(home, "server.getSettings", "", state) == next
+        // The app and the turns of the server use the same file.
+        let saved = load_settings(home).store.saved
+        assert !saved.get("claudeAgent").enabled && saved.get("claudeAgent").extra.launch_args == "--chrome" && saved.get("codex").extra.text_model == "m-1"
+    }
+}
+
+test "settings that cannot be used change nothing" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let home = folder.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(home, "userdata"))?
+        let state = std.sync.Shared.new_mutex(ServeState {})
+        defer std.sync.Shared.release_mutex(move state)
+        let before = asked(home, "server.getSettings", "", state)
+        for bad in [
+            ",\"enableAssistantStreaming\":1", ",\"defaultThreadEnvMode\":\"moon\"", ",\"providers\":{\"codex\":{\"enabled\":\"yes\"}}",
+            ",\"providers\":{\"claudeAgent\":{\"enabled\":false},\"codex\":{\"homePath\":\"not/full\"}}", ",\"providers\":{\"codex\":{\"customModels\":[\"a b\"]}}",
+            ",\"providerInstances\":{\"codex_2\":{\"driver\":\"codex\",\"accentColor\":\"red\"}}",
+        ] {
+            assert asked(home, "server.updateSettings", bad, state).starts_with("! Invalid settings: ")
+            assert asked(home, "server.getSettings", "", state) == before
+        }
+        assert asked(home, "git.unheard", "", state) == "! Unknown method: git.unheard"
+    }
+}
+
+test "provider instances are replaced as a whole and keep what a client was not told" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let home = folder.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(home, "userdata"))?
+        let state = std.sync.Shared.new_mutex(ServeState {})
+        defer std.sync.Shared.release_mutex(move state)
+        let one = asked(home, "server.updateSettings", ",\"providerInstances\":{\"codex_work\":{\"driver\":\"codex\",\"displayName\":\"Work\",\"environment\":[{\"name\":\"API_KEY\",\"value\":\"hidden-1\",\"sensitive\":true}]},\"claudeAgent_x\":{\"driver\":\"claudeAgent\"}}", state)
+        assert one.contains("\"codex_work\":{\"driver\":\"codex\",\"enabled\":true,\"displayName\":\"Work\"") && one.contains("\"valueRedacted\":true") && !one.contains("hidden-1")
+        let two = asked(home, "server.updateSettings", ",\"providerInstances\":{\"codex_work\":{\"driver\":\"codex\",\"displayName\":\"Job\",\"environment\":[{\"name\":\"API_KEY\",\"value\":\"\",\"sensitive\":true,\"valueRedacted\":true}]}}", state)
+        assert two.contains("\"displayName\":\"Job\"") && !two.contains("claudeAgent_x")
+        let saved = load_settings(home).store.saved
+        assert saved.get("codex_work").extra.environment[0].value == "hidden-1"
+        // An id is never given to another account.
+        assert asked(home, "server.updateSettings", ",\"providerInstances\":{\"claudeAgent_x\":{\"driver\":\"claudeAgent\"}}", state).contains("cannot be used")
+    }
+}

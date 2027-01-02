@@ -70,10 +70,10 @@ test "a request in a batch that could not be stored is still answered" {
 }
 
 layer TalkingMachine: Machine {
-    fn answer(ask: MachineAsk, tell: std.sync.Channel<Inbound>) -> Result<str, str> {
+    fn answer(ask: MachineAsk, tell: std.sync.Channel<Inbound>) {
         let _ = tell.try_send(.Push { client: .Some(ask.client), channel: "git.actionProgress", data: "{\"step\":1}" })
         let _ = tell.try_send(.Push { client: .None, channel: "server.configUpdated", data: "{}" })
-        .Ok("{\"tag\":\"${ask.tag}\"}")
+        ask.reply(tell, .Ok("{\"tag\":\"${ask.tag}\"}"))
     }
     fn serve_terminals(asks: std.sync.Channel<MachineAsk>, tell: std.sync.Channel<Inbound>) { }
 }

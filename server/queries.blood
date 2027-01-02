@@ -30,7 +30,7 @@ fn Server.query(s: Server, client: u64, id: str, tag: str, body: str) -> Option<
             .Some(s.diff_query(asked)?)
         }
         other => if is_machine_request(other) {
-            .Some(.Machine(MachineAsk { client, id: id.clone(), tag: other.clone(), body: body.clone(), config: s.config.clone(), environment: std.json.encode(s.environment) }))
+            .Some(.Machine(MachineAsk { client, id: id.clone(), tag: other.clone(), body: body.clone(), config: s.config.clone(), environment: std.json.encode(s.environment), vars: s.vars.clone() }))
         } else { .None }
     }
 }
@@ -58,12 +58,9 @@ fn turn_ref(thread: contract.Thread, count: u64) -> str fails { RequestError } {
 }
 
 /// The answer as JSON.
-fn Query.answer(q: Query, reports: std.sync.Channel<Inbound>) -> str needs { Machine, std.sys.Process } fails { RequestError } {
+fn Query.answer(q: Query) -> str needs { std.sys.Process } fails { RequestError } {
     match q {
-        .Machine(ask) => match Machine.answer(ask, reports) {
-            .Ok(json) => json.clone()
-            .Err(message) => fail RequestError { message: message.clone() }
-        }
+        .Machine(ask) => fail RequestError { message: unknown_method(ask.tag) }
         .TurnDiff { git, thread_id, from_count, to_count, from, to, ignore_space } => {
             let diff = ""
             if from_count != to_count {
@@ -80,6 +77,7 @@ fn Query.answer(q: Query, reports: std.sync.Channel<Inbound>) -> str needs { Mac
 }
 
 fn run_query(job: QueryJob, reports: std.sync.Channel<Inbound>) needs { Machine, std.sys.Process } {
-    let result: Result<str, str> = try { .Ok(job.query.answer(reports)?) } catch { RequestError { message } => .Err(message.clone()) }
+    if job.query is .Machine(ask) { Machine.answer(ask, reports); return }
+    let result: Result<str, str> = try { .Ok(job.query.answer()?) } catch { RequestError { message } => .Err(message.clone()) }
     let _ = reports.try_send(.Answer { client: job.client, id: job.id.clone(), result })
 }

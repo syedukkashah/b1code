@@ -1,0 +1,46 @@
+// The server's requests about its computer (server/machine.blood), answered with what the app does for
+// itself. After t1code `apps/server/src/wsServer.ts`, `routeRequest`.
+namespace app
+
+/// Settings are read, changed and written under its lock.
+pub struct ServeState {}
+
+pub layer ServeMachine(state: std.sync.Shared<std.sync.Mutex<ServeState>>): server.Machine needs { std.sys.Clock, std.sys.Fs } {
+    fn answer(ask: server.MachineAsk, tell: std.sync.Channel<server.Inbound>) {
+        let result: Result<str, str> = try { .Ok(serve(ask, state)?) } catch { server.RequestError { message } => .Err(message.clone()) }
+        ask.reply(tell, result)
+    }
+    fn serve_terminals(asks: std.sync.Channel<server.MachineAsk>, tell: std.sync.Channel<server.Inbound>) {
+        loop {
+            let ask = asks.recv() catch { _ => break }
+            ask.reply(tell, .Err(server.unknown_method(ask.tag)))
+        }
+    }
+}
+
+fn serve(ask: server.MachineAsk, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> str needs { std.sys.Clock, std.sys.Fs } fails { server.RequestError } {
+    let files = ServedFiles { home: ask.config.home.clone(), general: ask.config.file("settings.json") }
+    match ask.tag {
+        "server.getSettings" => files.settings_answer()
+        "server.updateSettings" => {
+            let patch = request_value(ask)?
+            let user = user_folder(ask.vars)
+            let problem = std.sync.Shared.with_mutex(state) { _s =>
+                let done: Result<(), str> = try { .Ok(files.update_settings(patch, user)?) } catch { server.RequestError { message } => .Err(message.clone()) }
+                done
+            }
+            if problem is .Err(message) { fail server.RequestError { message: message.clone() } }
+            files.settings_answer()
+        }
+        other => fail server.RequestError { message: server.unknown_method(other) }
+    }
+}
+
+fn request_value(ask: server.MachineAsk) -> std.json.Value fails { server.RequestError } {
+    std.json.Value.parse(ask.body) catch { _ => fail server.RequestError { message: "Invalid request format" } }
+}
+
+fn user_folder(vars: Vec<(str, str)>) -> str {
+    let found = env_value(vars, if std.os.target() == .Windows { "USERPROFILE" } else { "HOME" })
+    if found.is_empty() { "~" } else { found }
+}
