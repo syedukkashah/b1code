@@ -101,6 +101,34 @@ test "a turn runs, asks and ends, and the next one continues its session" {
     }
 }
 
+test "messages are split where the provider says so" {
+    provide { std.sys.Host, Sqlite } {
+        let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let r = open_rig(folder.path())?
+        assert r.turn("m1", "") == ""
+        let .Some((turn, _, _)) = r.started() else { assert false; return }
+        let item = provider.WorkItem { title: "Ran command", item_type: "command_execution", detail: "ls" }
+        r.event(turn, .MessageStarted("x1"))
+        r.event(turn, .AssistantDelta("Bye"))
+        // A tool call in between does not end a marked message.
+        r.event(turn, .ToolStarted(item.clone()))
+        r.event(turn, .AssistantDelta(" now"))
+        r.event(turn, .ToolUpdated(item))
+        r.event(turn, .MessageEnded)
+        r.event(turn, .MessageStarted("x1"))
+        r.event(turn, .AssistantDelta("Again"))
+        r.event(turn, .Completed)
+        let said = r.thread().messages[1..].to_vec()
+        assert said.map({ m => m.text.clone() }) == ["Bye now", "Again"]
+        assert said[0].id == "assistant:x1" && said[1].id == "assistant:x1:$turn"
+        let notes = r.thread().activities
+        assert notes.map({ a => a.summary.clone() }) == ["Ran command started", "Ran command"]
+        assert notes[1].payload == "{\"itemType\":\"command_execution\",\"status\":\"inProgress\",\"detail\":\"ls\"}"
+        r.server.engine.db.close()
+    }
+}
+
 test "a server that starts again ends cut off turns and keeps their sessions" {
     provide { std.sys.Host, Sqlite } {
         let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?

@@ -34,6 +34,7 @@ struct UpdatedStep { step: str, status: str }
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 struct ToolPayload {
     @std.Json(omit_empty) item_type: str,
+    @std.Json(omit_empty) status: str,
     @std.Json(omit_empty) detail: str,
     @std.Json(omit_empty) request_kind: str,
     @std.Json(omit_empty) data: Option<ToolData>,
@@ -71,11 +72,11 @@ fn short_detail(text: str) -> str {
     out
 }
 
-fn tool_payload(item: provider.WorkItem) -> str {
+fn tool_payload(item: provider.WorkItem, status: str) -> str {
     let files: Vec<ToolFile> = []
     for path in item.files { files.push(ToolFile { path: path.clone() }) }
     let data: Option<ToolData> = if item.command.is_empty() && files.is_empty() { .None } else { .Some(ToolData { command: item.command.clone(), files }) }
-    std.json.encode(ToolPayload { item_type: item.item_type.clone(), detail: short_detail(item.detail), request_kind: item.request_kind.clone(), data })
+    std.json.encode(ToolPayload { item_type: item.item_type.clone(), status: status.clone(), detail: short_detail(item.detail), request_kind: item.request_kind.clone(), data })
 }
 
 fn plan_payload(explanation: str, steps: Vec<provider.PlanStep>) -> str {
@@ -136,14 +137,20 @@ fn Server.forget_session(mut s: Server, thread_id: str) needs { Sqlite, std.sys.
 fn Server.take_event(mut s: Server, i: u64, event: backend.ProviderEvent) needs { Sqlite, std.sys.Clock, std.sys.Random } {
     let thread_id = s.turns[i].thread_id.clone()
     let turn_id = s.turns[i].turn_id.clone()
+    if event is .MessageStarted(item) {
+        s.end_message(i)
+        s.turns[i].marked = true
+        s.turns[i].message_id = .Some(s.message_id(thread_id, turn_id, item))
+        return
+    }
     if event is .AssistantDelta(delta) {
         if s.turns[i].message_id.is_none() { s.turns[i].message_id = .Some("assistant:${new_id()}") }
         s.turns[i].held.push(delta)
         if s.turns[i].held.len() > MAX_HELD_TEXT { s.send_text(i) }
         return
     }
-    // Whatever else the agent does ends the message before it.
-    if !(event is .SessionReady { .. }) { s.end_message(i) }
+    // Without marks, whatever else the agent does ends the message before it.
+    if !s.turns[i].marked && !(event is .SessionReady { .. }) { s.end_message(i) }
     let turn: Option<str> = .Some(turn_id.clone())
     match event {
         .SessionReady { session_id } => {
@@ -154,17 +161,14 @@ fn Server.take_event(mut s: Server, i: u64, event: backend.ProviderEvent) needs 
             row.last_seen_at = now_iso()
             s.keep_session(row)
         }
-        .Activity { tone, summary } => match tone {
-            // The reactor says when an approval is resolved.
-            "approval" => ()
-            "error" => s.note(thread_id, turn, "info", "runtime.warning", "Runtime warning", std.json.encode(MessagePayload { message: short_detail(summary) }))
-            "tool" => s.note(thread_id, turn, "tool", "tool.completed", summary, "{}")
-            _ => s.note(thread_id, turn, "info", "task.progress", summary, "{}")
-        }
+        .MessageEnded => s.end_message(i)
+        .Activity { tone, summary } => s.note_activity(thread_id, turn, tone, summary)
+        .ToolStarted(item) => s.note(thread_id, turn, "tool", "tool.started", "${item.title} started", tool_payload(item, ""))
+        .ToolUpdated(item) => s.note(thread_id, turn, "tool", "tool.updated", item.title, tool_payload(item, "inProgress"))
         .Tool(item) => {
             // A row about a request, which has an activity of its own here.
             if !item.request_kind.is_empty() { return }
-            s.note(thread_id, turn, "tool", "tool.completed", item.title, tool_payload(item))
+            s.note(thread_id, turn, "tool", "tool.completed", item.title, tool_payload(item, ""))
         }
         .ApprovalRequested { id, summary, kind } => {
             let request = OpenRequest { id: new_id(), adapter_id: id.clone(), kind: kind.clone(), is_question: false }
@@ -201,10 +205,26 @@ fn Server.take_event(mut s: Server, i: u64, event: backend.ProviderEvent) needs 
             s.note(thread_id, turn, "error", "runtime.error", "Runtime error", std.json.encode(MessagePayload { message: short_detail(reason) }))
             s.finish(i, .Some(reason.clone()))
         }
-        .AssistantDelta(_) | .LoginDetected { .. } | .CliDetected { .. } | .ModelsDetected { .. } | .OfTurn { .. } => ()
-        .TurnBegan | .TurnJoined | .Interrupted | .MessageStarted(_) | .MessageEnded => ()
-        .ToolStarted(_) | .ToolUpdated(_) | .Usage(_) | .RolledBack { .. } => ()
+        // The rest is no news for a turn that runs.
+        _ => ()
     }
+}
+
+fn Server.note_activity(mut s: Server, thread_id: str, turn: Option<str>, tone: str, summary: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    match tone {
+        // The reactor says when an approval is resolved.
+        "approval" => ()
+        "error" => s.note(thread_id, turn, "info", "runtime.warning", "Runtime warning", std.json.encode(MessagePayload { message: short_detail(summary) }))
+        "tool" => s.note(thread_id, turn, "tool", "tool.completed", summary, "{}")
+        _ => s.note(thread_id, turn, "info", "task.progress", summary, "{}")
+    }
+}
+
+/// The id of a message that the provider calls `item`. A provider may use a name again in another turn.
+fn Server.message_id(s: Server, thread_id: str, turn_id: str, item: str) -> str {
+    let id = "assistant:$item"
+    let .Some(i) = s.engine.projection.model.thread_index(thread_id) else { return id }
+    if s.engine.projection.model.threads[i].messages.any({ m => m.id == id }) { "$id:$turn_id" } else { id }
 }
 
 /// Pass on the text that no event has yet.

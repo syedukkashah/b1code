@@ -75,7 +75,7 @@ fn Server.import_thread(s: Server, t: orchestration.Thread, mut events: Vec<cont
             "error" => { activity.tone = "error"; activity.kind = "runtime.error"; activity.payload = std.json.encode(MessagePayload { message: a.summary.clone() }) }
             _ => ()
         }
-        if a.work is .Some(item) { activity.payload = tool_payload(item) }
+        if a.work is .Some(item) { activity.payload = tool_payload(item, "") }
         events.push(import_event("thread", t.id, a.created_at, .ThreadActivityAppended(contract.ThreadActivityAppended { thread_id: t.id.clone(), activity })))
     }
     if t.tasks is .Some(tasks) {

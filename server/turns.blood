@@ -16,6 +16,8 @@ struct RunningTurn {
     streaming: bool,
     /// The assistant message being written, and the part of it no event has yet.
     message_id: Option<str> = .None,
+    /// Whether the provider says where its messages begin and end.
+    marked: bool = false,
     held: str = "",
     requests: Vec<OpenRequest> = [],
     /// Over for the clients; its process or its checkpoint may still be at work.
