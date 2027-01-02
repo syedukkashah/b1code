@@ -2,17 +2,6 @@
 // (remote_link.blood). Without any I/O. After t1code `packages/client-core/src/sessionLogic.ts`.
 namespace app
 
-/// What changed in one thread since the last report. `head` has neither messages nor activities unless
-/// `whole`; then it has all of them.
-@derive(Eq, Show)
-struct ThreadChange {
-    head: orchestration.Thread,
-    whole: bool,
-    checkpoints: Vec<RemoteCheckpoint>,
-    /// The open requests, if they may have changed.
-    asks: Option<OpenAsks> = .None,
-}
-
 @derive(Eq, Show)
 struct OpenAsks { approvals: Vec<RemoteApproval> = [], questions: Vec<RemoteQuestions> = [] }
 
@@ -209,9 +198,11 @@ fn mirror_checkpoints(t: contract.Thread) -> Vec<RemoteCheckpoint> {
 /// Whether an activity asks the user something, or settles that.
 fn is_ask(kind: str) -> bool { kind.starts_with("approval.") || kind.starts_with("user-input.") || kind.starts_with("provider.approval.") || kind.starts_with("provider.user-input.") }
 
-/// The open requests of a thread, oldest first.
+/// The open requests of a thread, oldest first. Without a running turn nobody waits for an answer.
 fn open_asks(t: contract.Thread) -> OpenAsks {
     let open = OpenAsks {}
+    let busy = if t.session is .Some(session) { session.status == .Running || session.status == .Starting } else { false }
+    if !busy { return open }
     for a in t.activities {
         if !is_ask(a.kind) { continue }
         let payload = payload_of(a)

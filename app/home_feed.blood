@@ -1,0 +1,229 @@
+// What b1code's own server sends, as changes to what the app shows. Without any I/O.
+//
+// Unlike t1code's TUI, which asks for everything again after each event, this applies the events with the
+// server's own code (contract/projector.blood). It asks for a snapshot on connecting and whenever that
+// cannot be done: after a gap, an event it does not know, or a revert, for which a snapshot tells too little.
+namespace app
+
+@derive(Eq, Show)
+struct HomeThread {
+    /// Its messages are not in here, and its activities are the new ones only.
+    thread: orchestration.Thread,
+    checkpoints: Vec<RemoteCheckpoint>,
+    asks: OpenAsks,
+}
+
+/// Changes, to be applied in the order of the fields.
+@derive(Eq, Show)
+struct HomeChanges {
+    projects: Option<Vec<orchestration.Project>> = .None,
+    threads: Vec<HomeThread> = [],
+    deleted: Vec<str> = [],
+    /// Messages of threads, or text to add to them; see `Engine.mirror_message`.
+    messages: Vec<(str, orchestration.Message)> = [],
+}
+
+fn HomeChanges.is_empty(c: HomeChanges) -> bool { c.projects.is_none() && c.threads.is_empty() && c.deleted.is_empty() && c.messages.is_empty() }
+
+enum HomeNews {
+    Online,
+    /// Not connected; the worker starts the server again.
+    Waiting { reason: str },
+    /// Not connected, and trying again would not help.
+    Failed { reason: str },
+    /// The project and the thread the server made for the current folder.
+    Welcome { project: Option<str>, thread: Option<str> },
+    Snapshot(RemoteSnapshot),
+    Changes(HomeChanges),
+    /// The server carried out a command, or refused it with a reason.
+    Done { command: str, problem: Option<str> },
+    /// The whole answer to a call, or why there is none.
+    Answer { tag: CallTag, answer: Result<str, str> },
+    Diff { id: u64, outcome: DiffOutcome },
+}
+
+/// A request that waits for its answer.
+enum HomeAsk { Snapshot, Command(str), Call(CallTag), Diff(u64) }
+
+@derive(std.Json)
+struct HomeEnvelope {
+    id: Option<str> = .None,
+    error: Option<WireError> = .None,
+    channel: Option<str> = .None,
+    @std.Json(raw) data: str = "",
+    @std.Json(raw) result: str = "",
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct HomeWelcome { bootstrap_project_id: Option<str> = .None, bootstrap_thread_id: Option<str> = .None }
+
+struct HomeFeed {
+    /// The folder with the server's images.
+    images: str,
+    /// Holds no text of messages: that is passed on and not needed here.
+    projection: contract.Projection = contract.Projection.new(),
+    loaded: bool = false,
+    /// Events that came while a snapshot was on its way.
+    early: Vec<contract.Event> = [],
+    last_id: u64 = 0,
+    asked: Vec<(str, HomeAsk)> = [],
+    changes: HomeChanges = HomeChanges {},
+    /// Threads with changes other than messages, and their new activities.
+    touched: Vec<(str, Vec<orchestration.Activity>)> = [],
+    news: Vec<HomeNews> = [],
+}
+
+/// The text of a request whose answer `receive` will know as `what`.
+fn HomeFeed.ask(mut f: HomeFeed, move what: HomeAsk, body: str) -> str {
+    f.last_id += 1
+    f.asked.push(("${f.last_id}", what))
+    wire_request(f.last_id, body)
+}
+
+fn HomeFeed.ask_snapshot(mut f: HomeFeed) -> str {
+    f.loaded = false
+    f.ask(.Snapshot, REQUEST_SNAPSHOT)
+}
+
+/// Take in a message. Answers a request to send, if that is needed.
+fn HomeFeed.receive(mut f: HomeFeed, text: str) -> Option<str> {
+    let envelope: HomeEnvelope = std.json.decode(text) catch { _ => return .None }
+    if envelope.id is .Some(id) {
+        let .Some(i) = f.asked.find_index({ a => a.0 == id }) else { return .None }
+        let (_, what) = f.asked.remove(i) catch { _ => return .None }
+        let problem: Option<str> = if envelope.error is .Some(e) { .Some(read_error(e.message)) } else { .None }
+        match what {
+            .Snapshot => {
+                let model: contract.ReadModel = std.json.decode(envelope.result) catch { _ => {
+                    f.news.push(.Failed { reason: problem ?? "its state was not understood" })
+                    return .None
+                } }
+                return f.load(model)
+            }
+            .Command(command) => {
+                f.flush()
+                f.news.push(.Done { command, problem })
+            }
+            .Call(tag) => f.news.push(.Answer { tag, answer: if problem is .Some(reason) { .Err(reason.clone()) } else { .Ok(text.clone()) } })
+            .Diff(number) => f.news.push(.Diff { id: number, outcome: read_diff_answer(text, problem) })
+        }
+        return .None
+    }
+    let channel = envelope.channel ?? ""
+    if channel == "server.welcome" {
+        let welcome: HomeWelcome = std.json.decode(envelope.data) catch { _ => HomeWelcome {} }
+        f.news.push(.Welcome { project: welcome.bootstrap_project_id, thread: welcome.bootstrap_thread_id })
+        return .Some(f.ask_snapshot())
+    }
+    if channel != DOMAIN_EVENT_CHANNEL { return .None }
+    let decoded: Option<contract.Event> = contract.decode_event(envelope.data) catch { _ => .None }
+    let .Some(event) = decoded else {
+        // Before the first snapshot one is on its way already, but it may be older than this event.
+        return .Some(f.ask_snapshot())
+    }
+    if f.loaded { return f.apply(event) }
+    f.early.push(event)
+    .None
+}
+
+fn HomeFeed.load(mut f: HomeFeed, move model: contract.ReadModel) -> Option<str> {
+    // A later request for a snapshot is open: this one came too early.
+    if f.asked.any({ a => a.1 is .Snapshot }) { return .None }
+    f.news.push(.Snapshot(mirror_snapshot(model, f.images)))
+    for thread in mut model.threads {
+        for message in mut thread.messages { message.text = "" }
+        for activity in mut thread.activities { if !is_read_again(activity.kind) { activity.payload = "" } }
+    }
+    f.projection = contract.Projection.from_snapshot(model)
+    f.loaded = true
+    f.changes = HomeChanges {}
+    f.touched = []
+    for event in move std.mem.replace(mut f.early, []) {
+        if f.apply(event) is .Some(request) { return .Some(request) }
+    }
+    .None
+}
+
+/// Whether the payload of an activity is looked at again after it was passed on.
+fn is_read_again(kind: str) -> bool { is_ask(kind) || kind == "turn.plan.updated" }
+
+fn HomeFeed.touch(mut f: HomeFeed, thread_id: str) -> u64 {
+    if f.touched.find_index({ t => t.0 == thread_id }) is .Some(i) { return i }
+    f.touched.push((thread_id.clone(), []))
+    f.touched.len() - 1
+}
+
+fn HomeFeed.apply(mut f: HomeFeed, move event: contract.Event) -> Option<str> {
+    let last = f.projection.model.snapshot_sequence
+    if event.sequence <= last { return .None }
+    if event.sequence != last + 1 || event.payload is .ThreadReverted(_) {
+        // What came before it is still right, and the event is in the snapshot to come.
+        f.flush()
+        return .Some(f.ask_snapshot())
+    }
+    let payload = event.payload.clone()
+    match payload {
+        .ProjectCreated(_) | .ProjectMetaUpdated(_) | .ProjectDeleted(_) => {
+            f.projection.apply(event)
+            f.changes.projects = .Some([])
+            return .None
+        }
+        .ThreadMessageSent(x) => {
+            f.changes.messages.push((x.thread_id.clone(), mirror_message(contract.Message {
+                id: x.message_id.clone(), role: x.role, text: x.text.clone(), attachments: x.attachments.clone(), turn_id: x.turn_id.clone(),
+                streaming: x.streaming, created_at: x.created_at.clone(), updated_at: x.updated_at.clone(),
+            }, f.images)))
+            // The text is not needed, and a long one would be copied here again with every addition.
+            let bare = x.clone()
+            bare.text = ""
+            event.payload = .ThreadMessageSent(bare)
+            f.projection.apply(event)
+            // Only the first and the last part of a reply change more than the message.
+            if !x.streaming || f.is_first_part(x) { let _ = f.touch(x.thread_id) }
+            return .None
+        }
+        .ThreadActivityAppended(x) => {
+            let i = f.touch(x.thread_id)
+            if !is_hidden_activity(x.activity) { f.touched[i].1.push(mirror_activity(x.activity)) }
+            if !is_read_again(x.activity.kind) {
+                let bare = x.clone()
+                bare.activity.payload = ""
+                event.payload = .ThreadActivityAppended(bare)
+            }
+        }
+        .ThreadDeleted(x) => {
+            f.touched.retain { t => t.0 != x.thread_id }
+            f.changes.messages.retain { m => m.0 != x.thread_id }
+            f.changes.deleted.push(x.thread_id.clone())
+        }
+        _ => { let _ = f.touch(event.aggregate_id) }
+    }
+    f.projection.apply(event)
+    .None
+}
+
+/// Whether the turn did not know its reply before this part.
+fn HomeFeed.is_first_part(f: HomeFeed, x: contract.ThreadMessageSent) -> bool {
+    let .Some(i) = f.projection.model.thread_index(x.thread_id) else { return false }
+    let .Some(m) = f.projection.model.threads[i].message_index(x.message_id) else { return false }
+    f.projection.model.threads[i].messages[m].created_at == x.created_at && x.created_at == x.updated_at
+}
+
+/// Put the changes so far into `news`.
+fn HomeFeed.flush(mut f: HomeFeed) {
+    let changes = std.mem.replace(mut f.changes, HomeChanges {})
+    if changes.projects.is_some() {
+        let projects: Vec<orchestration.Project> = []
+        for p in f.projection.model.projects { if p.deleted_at.is_none() { projects.push(mirror_project(p)) } }
+        changes.projects = .Some(projects)
+    }
+    for (id, activities) in move std.mem.replace(mut f.touched, []) {
+        let .Some(i) = f.projection.model.thread_index(id) else { continue }
+        let t = f.projection.model.threads[i]
+        if t.deleted_at.is_some() { continue }
+        let thread = mirror_head(t)
+        thread.activities = activities
+        changes.threads.push(HomeThread { thread, checkpoints: mirror_checkpoints(t), asks: open_asks(t) })
+    }
+    if !changes.is_empty() { f.news.push(.Changes(changes)) }
+}

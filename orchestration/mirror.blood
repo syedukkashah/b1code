@@ -41,20 +41,18 @@ pub fn Engine.forget_log(mut e: Engine) { e.log = [] }
 /// Show `projects` instead of the known ones.
 pub fn Engine.mirror_projects(mut e: Engine, move projects: Vec<Project>) { e.model.projects = projects }
 
-/// Show `next` instead of the thread with its id. Without `whole` the messages and activities stay and the
-/// activities of `next` are added. A new thread takes its place by the time it was made.
-pub fn Engine.mirror_thread(mut e: Engine, move next: Thread, whole: bool) {
+/// Show `next` instead of the thread with its id, whose messages and activities stay; the activities of
+/// `next` are added. A new thread takes its place by the time it was made.
+pub fn Engine.mirror_thread(mut e: Engine, move next: Thread) {
     let .Some(i) = e.model.threads.find_index({ t => t.id == next.id }) else {
         let at = e.model.threads.len()
         while at > 0 && e.model.threads[at - 1].created_at > next.created_at { at -= 1 }
         e.model.threads.insert(at, next) catch { _ => () }
         return
     }
-    if !whole {
-        let added = std.mem.replace(mut next.activities, std.mem.take(mut e.model.threads[i].activities))
-        next.messages = std.mem.take(mut e.model.threads[i].messages)
-        for activity in move added { add_activity(mut next.activities, activity) }
-    }
+    let added = std.mem.replace(mut next.activities, std.mem.take(mut e.model.threads[i].activities))
+    next.messages = std.mem.take(mut e.model.threads[i].messages)
+    for activity in move added { add_activity(mut next.activities, activity) }
     e.model.threads[i] = next
 }
 

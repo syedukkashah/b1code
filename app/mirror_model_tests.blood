@@ -52,13 +52,13 @@ test "a mirrored thread replaces its old self and keeps its messages" {
     let head = mirror_head(model.threads[1])
     head.title = "Renamed"
     head.activities = [mirror_activity(contract_activity("tool.updated", "Ran command", "{\"itemType\":\"x\",\"title\":\"Ran\"}"))]
-    engine.mirror_thread(head, false)
+    engine.mirror_thread(head)
     let thread = engine.model().threads[1]
     assert thread.title == "Renamed" && thread.messages.len() == 1 && thread.activities.len() == 2
     let fresh = mirror_head(model.threads[0])
     fresh.id = "t9"
     fresh.created_at = thread.created_at - 1
-    engine.mirror_thread(fresh, true)
+    engine.mirror_thread(fresh)
     assert engine.model().threads.map({ t => t.id.clone() }) == ["t0", "t9", "t1"]
     engine.forget_thread("t9")
     assert engine.model().threads.len() == 2

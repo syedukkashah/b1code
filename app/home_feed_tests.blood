@@ -1,0 +1,156 @@
+namespace app
+
+/// The engine side of a server: commands in, pushes out.
+struct FeedRig { stored: contract.Projection = contract.Projection.new(), feed: HomeFeed, ids: u64 = 0 }
+
+const FEED_AT: str = "2026-01-01T00:00:00.000Z"
+
+/// The pushes that carrying out `command` leads to.
+fn FeedRig.run(mut r: FeedRig, command: str) -> Vec<str> {
+    let action: contract.Action = std.json.decode(command) catch { _ => { assert false; return [] } }
+    r.ids += 1
+    let at = "2026-01-01T00:00:${if r.ids < 10 { "0" } else { "" }}${r.ids}.000Z"
+    let input = contract.DecideInput { now: at, first_id: "e${r.ids}a", second_id: "e${r.ids}b" }
+    let events = contract.decide(contract.Command { command_id: "c${r.ids}", action }, r.stored.model, input) catch { e => { assert "$e" == ""; return [] } }
+    let out: Vec<str> = []
+    for event in move events {
+        event.sequence = r.stored.model.snapshot_sequence + 1
+        r.stored.apply(event)
+        out.push("{\"type\":\"push\",\"sequence\":1,\"channel\":\"orchestration.domainEvent\",\"data\":${event.encode_with(event.payload.encode())}}")
+    }
+    out
+}
+
+/// Carry out `command` and pass its events on.
+fn FeedRig.push(mut r: FeedRig, command: str) { for text in r.run(command) { assert r.feed.receive(text).is_none() } }
+
+fn FeedRig.snapshot(r: FeedRig, id: u64) -> str { "{\"id\":\"$id\",\"result\":${std.json.encode(r.stored.model)}}" }
+
+fn feed_rig() -> FeedRig {
+    let r = FeedRig { feed: HomeFeed { images: "" } }
+    let _ = r.run("{\"type\":\"project.create\",\"projectId\":\"p1\",\"title\":\"One\",\"workspaceRoot\":\"/one\",\"createdAt\":\"$FEED_AT\"}")
+    let _ = r.run(feed_thread("t1"))
+    assert r.feed.receive("{\"type\":\"push\",\"channel\":\"server.welcome\",\"data\":{\"cwd\":\"/one\",\"bootstrapThreadId\":\"t1\"}}").is_some()
+    r
+}
+
+fn feed_thread(id: str) -> str {
+    "{\"type\":\"thread.create\",\"threadId\":\"$id\",\"projectId\":\"p1\",\"title\":\"New\",\"model\":\"gpt-5.4\",\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"branch\":null,\"worktreePath\":null,\"createdAt\":\"$FEED_AT\"}"
+}
+
+fn feed_session(status: str, turn: str) -> str {
+    "{\"type\":\"thread.session.set\",\"threadId\":\"t1\",\"createdAt\":\"$FEED_AT\",\"session\":{\"threadId\":\"t1\",\"status\":\"$status\",\"providerName\":\"codex\",\"runtimeMode\":\"full-access\",\"activeTurnId\":$turn,\"lastError\":null,\"updatedAt\":\"$FEED_AT\"}}"
+}
+
+fn feed_start(id: str) -> str {
+    "{\"type\":\"thread.turn.start\",\"threadId\":\"t1\",\"message\":{\"messageId\":\"$id\",\"role\":\"user\",\"text\":\"do $id\",\"attachments\":[]},\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"createdAt\":\"$FEED_AT\"}"
+}
+
+fn feed_text(text: str) -> str { "{\"type\":\"thread.message.assistant.delta\",\"threadId\":\"t1\",\"messageId\":\"a1\",\"delta\":\"$text\",\"turnId\":\"turn1\",\"createdAt\":\"2026-01-01T00:00:30.000Z\"}" }
+
+fn feed_activity(id: str, kind: str, payload: str) -> str {
+    "{\"type\":\"thread.activity.append\",\"threadId\":\"t1\",\"activity\":{\"id\":\"$id\",\"tone\":\"tool\",\"kind\":\"$kind\",\"summary\":\"$kind\",\"payload\":$payload,\"turnId\":\"turn1\",\"createdAt\":\"$FEED_AT\"},\"createdAt\":\"$FEED_AT\"}"
+}
+
+/// Apply the news to a mirror, as the app does.
+fn take_feed(mut feed: HomeFeed, mut engine: orchestration.Engine) {
+    feed.flush()
+    for news in move std.mem.replace(mut feed.news, []) {
+        match move news {
+            .Snapshot(snapshot) => engine.replace_model(snapshot.model)
+            .Changes(changes) => {
+                if changes.projects is .Some(projects) { engine.mirror_projects(projects.clone()) }
+                for t in changes.threads { engine.mirror_thread(t.thread.clone()) }
+                for id in changes.deleted { engine.forget_thread(id) }
+                for (id, message) in changes.messages { engine.mirror_message(id, message) }
+            }
+            _ => ()
+        }
+    }
+}
+
+test "applying the server's events shows the same as a new snapshot" {
+    let r = feed_rig()
+    let engine = orchestration.Engine.mirror(orchestration.ReadModel {}, "r")
+    assert r.feed.receive(r.snapshot(1)).is_none()
+    take_feed(mut r.feed, mut engine)
+    for command in [
+        feed_start("m1"), feed_session("running", "\"turn1\""), feed_text("Hel"), feed_text("lo"),
+        feed_activity("x1", "tool.updated", "{\"itemType\":\"command_execution\",\"title\":\"Ran\",\"data\":{\"command\":\"ls\"}}"),
+        feed_activity("x2", "tool.completed", "{\"itemType\":\"command_execution\",\"title\":\"Ran\",\"data\":{}}"),
+        feed_activity("x3", "approval.requested", "{\"requestId\":\"r1\",\"requestKind\":\"command\",\"detail\":\"rm\"}"),
+        feed_activity("x4", "turn.plan.updated", "{\"plan\":[{\"step\":\"one\",\"status\":\"pending\"}]}"),
+        feed_thread("t2"), "{\"type\":\"project.meta.update\",\"projectId\":\"p1\",\"title\":\"Renamed\"}",
+    ] {
+        r.push(command)
+        take_feed(mut r.feed, mut engine)
+        let fresh = mirror_snapshot(r.stored.model, "").model
+        assert engine.model().projects == fresh.projects
+        assert engine.model().threads == fresh.threads
+    }
+    assert engine.model().threads[0].is_running()
+    // Many events at once are one report.
+    for command in [
+        feed_activity("x5", "approval.resolved", "{\"requestId\":\"r1\"}"), feed_text("!"),
+        "{\"type\":\"thread.message.assistant.complete\",\"threadId\":\"t1\",\"messageId\":\"a1\",\"turnId\":\"turn1\",\"createdAt\":\"$FEED_AT\"}",
+        feed_session("ready", "null"), "{\"type\":\"thread.delete\",\"threadId\":\"t2\"}",
+    ] { r.push(command) }
+    r.feed.flush()
+    assert r.feed.news.len() == 1
+    take_feed(mut r.feed, mut engine)
+    let fresh = mirror_snapshot(r.stored.model, "").model
+    assert engine.model().threads == fresh.threads
+    assert engine.model().threads[0].messages[1].text == "Hello!"
+    assert !engine.model().threads[0].is_running()
+}
+
+test "open requests are reported with the change that opens or settles them" {
+    let r = feed_rig()
+    let _ = r.feed.receive(r.snapshot(1))
+    r.feed.news = []
+    r.push(feed_session("running", "\"turn1\""))
+    r.push(feed_activity("x1", "approval.requested", "{\"requestId\":\"r1\",\"requestKind\":\"command\",\"detail\":\"rm\"}"))
+    r.feed.flush()
+    assert r.feed.news[0] is .Changes(opened) && opened.threads[0].asks.approvals.len() == 1
+    r.feed.news = []
+    r.push(feed_session("interrupted", "null"))
+    r.feed.flush()
+    assert r.feed.news[0] is .Changes(ended) && ended.threads[0].asks.approvals.is_empty()
+}
+
+test "a gap, an unknown event and a revert lead to a new snapshot" {
+    for bad in ["gap", "unknown", "revert"] {
+        let r = feed_rig()
+        let engine = orchestration.Engine.mirror(orchestration.ReadModel {}, "r")
+        let _ = r.feed.receive(r.snapshot(1))
+        r.push(feed_start("m1"))
+        let request = match bad {
+            "gap" => {
+                let _ = r.run(feed_thread("t3"))
+                r.feed.receive(r.run(feed_thread("t4"))[0])
+            }
+            "unknown" => r.feed.receive("{\"type\":\"push\",\"channel\":\"orchestration.domainEvent\",\"data\":{\"sequence\":5,\"type\":\"thread.exploded\",\"payload\":{}}}")
+            _ => r.feed.receive(r.run("{\"type\":\"thread.revert.complete\",\"threadId\":\"t1\",\"turnCount\":0,\"createdAt\":\"$FEED_AT\"}")[0])
+        }
+        assert request is .Some(text) && text.contains("getSnapshot")
+        let old = r.snapshot(2)
+        // Events go on meanwhile and are applied to the snapshot.
+        for text in r.run(feed_thread("t5")) { assert r.feed.receive(text).is_none() }
+        assert r.feed.receive(old).is_none()
+        take_feed(mut r.feed, mut engine)
+        assert engine.model().threads == mirror_snapshot(r.stored.model, "").model.threads
+    }
+}
+
+test "an event older than the snapshot is ignored, and answers find their request" {
+    let r = feed_rig()
+    let pushes = r.run(feed_start("m1"))
+    for text in pushes { assert r.feed.receive(text).is_none() }
+    assert r.feed.receive(r.snapshot(1)).is_none()
+    r.feed.flush()
+    assert r.feed.news.len() == 2
+    r.feed.news = []
+    let _ = r.feed.ask(.Command("c9"), "{}")
+    let _ = r.feed.receive("{\"id\":\"2\",\"error\":{\"message\":\"no\"}}")
+    assert r.feed.news[0] is .Done { command, problem } && command == "c9" && problem == Option.Some("no")
+}
