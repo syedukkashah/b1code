@@ -1,0 +1,171 @@
+// Checkpoints: the project's files before and after each turn, as commits under `refs/t3/checkpoints`
+// in the project's own repository. The user's index, branches and files stay as they are.
+// Ported from t1code `apps/server/src/checkpointing/{Utils,Diffs,Layers/CheckpointStore}.ts`.
+namespace server
+
+const CHECKPOINT_REFS: str = "refs/t3/checkpoints"
+const GIT_NS: u64 = 30_000_000_000
+/// Reading every file of a large project for the first time takes a while.
+const GIT_ADD_NS: u64 = 120_000_000_000
+const GIT_OUTPUT_BYTES: u64 = 10_000_000
+
+/// Variables that would point git at another repository than the project's.
+const GIT_PLACES: [str; 6] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+]
+
+const CHECKPOINT_AUTHOR: [str; 4] = [
+    "GIT_AUTHOR_NAME=T3 Code", "GIT_AUTHOR_EMAIL=t3code@users.noreply.github.com",
+    "GIT_COMMITTER_NAME=T3 Code", "GIT_COMMITTER_EMAIL=t3code@users.noreply.github.com",
+]
+
+/// Its C code holds no state.
+pub shareable extern service FileCopy {
+    /// Copies a file with its modification time. Paths end in NUL. 1 when it is complete.
+    fn copy(from: [u8], to: [u8]) -> i32 = "b1files_copy"
+}
+
+@derive(Eq, Show)
+pub struct GitError { pub message: str }
+
+/// Runs git in one folder. `env` is the whole environment, `temp` a folder for passing files.
+pub struct Git { pub cwd: str, pub env: Vec<str>, pub temp: str }
+
+/// The server's environment for git, without what would lead it to another repository.
+pub fn git_env(vars: Vec<(str, str)>) -> Vec<str> {
+    let env: Vec<str> = []
+    for entry in vars {
+        let places = false
+        for name in GIT_PLACES { places = places || entry.0.upper() == name }
+        if !places && !entry.0.is_empty() { env.push("${entry.0}=${entry.1}") }
+    }
+    env.push("LC_ALL=C")
+    env
+}
+
+/// Run git. Returns its output and whether it succeeded.
+fn Git.run(g: Git, args: Vec<str>, more_env: Vec<str>, timeout_ns: u64) -> (str, bool) needs { std.sys.Process } fails { GitError } {
+    let command = std.sys.command("git")
+    command.args = args.clone()
+    command.cwd = g.cwd.clone()
+    command.timeout_ns = timeout_ns
+    let env = g.env.clone()
+    for entry in more_env { env.push(entry.clone()) }
+    command.env = .Some(env)
+    let output = std.sys.run_bytes(command, GIT_OUTPUT_BYTES) catch { e => fail GitError { message: "git ${args[0]} failed: ${e.kind.message()}" } }
+    let ok = output.status is .Code { code: 0 } && !output.truncated
+    if ok { return (std.text.from_utf8_lossy(output.stdout), true) }
+    let said = std.text.from_utf8_lossy(output.stderr).trim().clone()
+    (if output.truncated { "git ${args[0]} wrote too much" } else if said.is_empty() { "git ${args[0]} failed" } else { said }, false)
+}
+
+/// Run git, failing with what it says.
+fn Git.ask(g: Git, args: Vec<str>) -> str needs { std.sys.Process } fails { GitError } { g.ask_with(args, [], GIT_NS)? }
+
+fn Git.ask_with(g: Git, args: Vec<str>, more_env: Vec<str>, timeout_ns: u64) -> str needs { std.sys.Process } fails { GitError } {
+    let (output, ok) = g.run(args, more_env, timeout_ns)?
+    if !ok { fail GitError { message: output } }
+    output
+}
+
+pub fn is_repository(cwd: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(cwd, ".git")) ?? false }
+
+pub fn checkpoint_ref(thread_id: str, turn_count: u64) -> str {
+    "$CHECKPOINT_REFS/${std.enc.base64_str(thread_id, .UrlNoPad)}/turn/$turn_count"
+}
+
+/// The commit `name` stands for, if there is one.
+fn Git.commit_of(g: Git, name: str) -> Option<str> needs { std.sys.Process } fails { GitError } {
+    let (output, ok) = g.run(["rev-parse", "--verify", "--quiet", "$name^{commit}"], [], GIT_NS)?
+    if ok && !output.trim().is_empty() { .Some(output.trim().clone()) } else { .None }
+}
+
+/// Record the project's files under `ref`.
+pub fn Git.capture(g: Git, ref: str) needs { std.sys.Process, std.sys.Fs, FileCopy } fails { GitError } {
+    // One capture at a time has this name. A crash may have left the file.
+    let index = std.path.join(g.temp, "index-${ref.replace("/", "-")}")
+    remove_file(index)
+    defer remove_file(index)
+    let env: Vec<str> = ["GIT_INDEX_FILE=$index"]
+    for entry in CHECKPOINT_AUTHOR { env.push(entry.clone()) }
+    // Without a first commit there is no HEAD to start from, and git says so after the path.
+    let (places, has_head) = g.run(["rev-parse", "--path-format=absolute", "--git-path", "index", "--verify", "HEAD^{commit}"], [], GIT_NS)?
+    let started = false
+    if has_head {
+        // The user's index knows which files did not change, so git need not read them all. The copy
+        // keeps its time: git reads again what changed too close to it to tell.
+        let lines = places.replace("\r", "").split("\n")
+        started = FileCopy.copy("${lines[0]}\0", "$index\0") == 1
+    }
+    if has_head && !started { let _ = g.ask_with(["read-tree", "HEAD"], env, GIT_NS)? }
+    let quiet: Vec<str> = ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", "-c", "core.untrackedCache=false"]
+    let add = quiet.clone()
+    for arg in ["add", "-A", "--", "."] { add.push(arg.clone()) }
+    let _ = g.ask_with(add, env, GIT_ADD_NS)?
+    let tree = g.ask_with(["write-tree"], env, GIT_NS)?.trim().clone()
+    let commit = g.ask_with(["commit-tree", tree, "-m", "t3 checkpoint ref=$ref"], env, GIT_NS)?.trim().clone()
+    let _ = g.ask(["update-ref", ref.clone(), commit])?
+}
+
+fn remove_file(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { _ => () } }
+
+pub fn Git.has_checkpoint(g: Git, ref: str) -> bool needs { std.sys.Process } fails { GitError } { g.commit_of(ref)?.is_some() }
+
+/// The files that differ between two checkpoints.
+pub fn Git.changed_files(g: Git, from: str, to: str) -> Vec<contract.CheckpointFile> needs { std.sys.Process } fails { GitError } {
+    let output = g.diff(["--numstat", "-z"], from, to)?
+    let files: Vec<contract.CheckpointFile> = []
+    let fields = output.split("\0")
+    let i: u64 = 0
+    while i < fields.len() {
+        let cells = fields[i].split("\t")
+        i += 1
+        if cells.len() < 3 { continue }
+        let path = cells[2].clone()
+        // A renamed file: an empty path here, then the old and the new one.
+        if path.is_empty() && i + 1 < fields.len() {
+            path = fields[i + 1].clone()
+            i += 2
+        }
+        files.push(contract.CheckpointFile { path, kind: "modified", additions: line_count(cells[0]), deletions: line_count(cells[1]) })
+    }
+    files.sort_by { a, b => if a.path < b.path { .Less } else if a.path == b.path { .Equal } else { .Greater } }
+    files
+}
+
+/// Git writes `-` for a file that is not text.
+fn line_count(text: str) -> u64 { std.json.decode(text) catch { _ => 0u64 } }
+
+/// The patch between two checkpoints.
+pub fn Git.patch(g: Git, from: str, to: str) -> str needs { std.sys.Process } fails { GitError } { g.diff(["--patch"], from, to)? }
+
+fn Git.diff(g: Git, form: Vec<str>, from: str, to: str) -> str needs { std.sys.Process } fails { GitError } {
+    let args: Vec<str> = ["diff"]
+    for arg in form { args.push(arg.clone()) }
+    for arg in ["--minimal", "--no-color", "--no-ext-diff", from.clone(), to.clone(), "--"] { args.push(arg.clone()) }
+    let (output, ok) = g.run(args, [], GIT_NS)?
+    if ok { return output }
+    if g.commit_of(from)?.is_none() || g.commit_of(to)?.is_none() {
+        fail GitError { message: "Checkpoint ref is unavailable for diff operation." }
+    }
+    fail GitError { message: output }
+}
+
+/// Put the project's files back as they were. False when the checkpoint is gone.
+pub fn Git.restore(g: Git, ref: str, or_head: bool) -> bool needs { std.sys.Process } fails { GitError } {
+    let commit = g.commit_of(ref)?
+    let head = g.commit_of("HEAD")?
+    if commit.is_none() && or_head { commit = head.clone() }
+    let .Some(from) = commit else { return false }
+    let _ = g.ask(["restore", "--source", from.clone(), "--worktree", "--staged", "--", "."])?
+    let _ = g.ask(["clean", "-fd", "--", "."])?
+    if head.is_some() { let _ = g.ask(["reset", "--quiet", "--", "."])? }
+    true
+}
+
+pub fn Git.delete_checkpoints(g: Git, refs: Vec<str>) needs { std.sys.Process } fails { GitError } {
+    for ref in refs {
+        // Nothing but a checkpoint is ever deleted, whatever a stored row says.
+        if ref.starts_with("$CHECKPOINT_REFS/") { let _ = g.run(["update-ref", "-d", ref.clone()], [], GIT_NS)? }
+    }
+}
