@@ -8,14 +8,14 @@ fn git_ask(home: str, tag: str, folder: str, more: str) -> server.MachineAsk nee
 }
 
 fn git_asked(home: str, tag: str, folder: str, more: str, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> str needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, backend.AgentProcess, PackageVersions, OwnProcess,
 } {
     let all = told(git_ask(home, tag, folder, more), state)
     all[all.len() - 1].clone()
 }
 
 test "clients read and change a repository on the server's computer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm, OwnProcess } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = std.path.join(temp.path(), "home")
@@ -50,7 +50,7 @@ test "clients read and change a repository on the server's computer" {
 }
 
 test "the client that runs a git action hears what it is at" {
-    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm, OwnProcess } {
         let temp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = std.path.join(temp.path(), "home")

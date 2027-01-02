@@ -3,7 +3,7 @@ namespace app
 fn write_of(root: str, path: str) -> str { ",\"cwd\":${std.json.encode(root)},\"relativePath\":${std.json.encode(path)},\"contents\":\"é\\n\"" }
 
 test "clients search and write the files of a project" {
-    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm, OwnProcess } {
         let temp = std.r#test.TempDir.with_prefix("b1-serve-test")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = std.path.join(temp.path(), "proj")
@@ -25,7 +25,7 @@ test "clients search and write the files of a project" {
 }
 
 test "a key binding of a client takes the place of the old one" {
-    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm, OwnProcess } {
         let temp = std.r#test.TempDir.with_prefix("b1-serve-test")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = temp.path().clone()

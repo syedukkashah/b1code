@@ -1,0 +1,45 @@
+namespace app
+
+test "a server tells about its traces, its processes and its address" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm, OwnProcess } {
+        let temp = std.r#test.TempDir.with_prefix("b1-serve-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path().clone()
+        let state = std.sync.Shared.new_mutex(ServeState {})
+        defer std.sync.Shared.release_mutex(move state)
+        let none = asked(home, "server.getTraceDiagnostics", "", state)
+        assert none.contains("\"error\":{\"kind\":\"trace-file-not-found\"") && none.contains("\"firstSpanAt\":null,\"lastSpanAt\":null") && none.contains("\"logLevelCounts\":{}")
+        record_span(home, turn_span("t", "1", 1000, 9000, "Failure", "no login"))?
+        let some = asked(home, "server.getTraceDiagnostics", "", state)
+        assert some.contains("\"logLevelCounts\":{\"Error\":1}") && some.contains("\"slowestSpans\":[{\"name\":\"provider.turn\",\"durationMs\":8000")
+        assert some.contains("\"commonFailures\":[{\"name\":\"provider.turn\",\"cause\":\"no login\",\"count\":1") && some.ends_with("\"error\":null}")
+        let refused = asked(home, "server.signalProcess", ",\"pid\":1,\"signal\":\"SIGKILL\"", state)
+        assert refused.starts_with("{\"pid\":1,\"signal\":\"SIGKILL\",\"signaled\":false,\"message\":\"")
+        assert asked(home, "server.signalProcess", ",\"pid\":1,\"signal\":\"SIGTERM\"", state) == "! Invalid request format"
+        let endpoints = std.json.Value.parse(asked(home, "server.getAdvertisedEndpoints", "", state))?
+        assert endpoints.get("endpoints")?.at(0)?.get("wsBaseUrl")?.as_str() == .Some("ws://127.0.0.1:0/")
+    }
+}
+
+test "what was found for source control has t1code's names" {
+    let found = Discovery {
+        systems: [FoundTool { label: "Git", hint: "h", available: true, version: "git 2" }, FoundTool { label: "Jujutsu", hint: "j", implemented: false }],
+        hosts: [FoundTool { label: "GitHub", hint: "g", available: true, auth: .Some(HostAuth { sign_in: .Yes, account: "me", host: "github.com" }) }],
+    }
+    let value = std.json.Value.parse(served_discovery(found))?
+    let git = value.get("versionControlSystems")?.at(0)?
+    assert payload_text(git, "kind") == "git" && payload_text(git, "status") == "available" && payload_text(git, "version") == "git 2" && flag(git, "implemented")
+    let host = value.get("sourceControlProviders")?.at(0)?
+    assert payload_text(host, "kind") == "github" && payload_text(host, "executable") == "gh" && payload_text(host.get("auth")?, "status") == "authenticated"
+}
+
+test "one provider is updated at a time, and the others wait" {
+    let s = ServeState {}
+    let ask = machine_ask("h", "server.updateProvider", ",\"provider\":\"codex\"")
+    assert updated_instance(ask) == "codex" && updated_instance(machine_ask("h", "", ",\"provider\":\"codex\",\"instanceId\":\"codex_2\"")) == "codex_2"
+    assert s.claim_update(ask, "codex", 5) == Result.Ok(true)
+    assert s.claim_update(ask, "codex", 6) == Result.Err("An update is already running for this provider.")
+    assert s.claim_update(ask, "claudeAgent", 7) == Result.Ok(false) && s.waiting.len() == 1
+    let shown = s.served_providers(backend.CliSettings.default(), false, 8).instances
+    assert shown.contains("\"updateState\":{\"status\":\"running\",\"startedAt\":\"1970-01-01T00:00:00.005Z\",\"finishedAt\":null,\"message\":\"Updating provider.\"") && shown.contains("\"status\":\"queued\"")
+}

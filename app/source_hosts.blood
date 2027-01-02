@@ -146,6 +146,12 @@ fn bitbucket_auth(setup: SnapshotSetup) -> HostAuth {
     HostAuth { sign_in: .No, host: "bitbucket.org", detail: BITBUCKET_HINT.clone() }
 }
 
+fn probe_system(setup: SnapshotSetup, program: str, found: FoundTool) -> FoundTool needs { std.sys.Process, std.sys.Fs } {
+    let tool = found.clone()
+    probe_tool(setup, program, mut tool)
+    tool
+}
+
 fn probe_tool(setup: SnapshotSetup, program: str, mut tool: FoundTool) needs { std.sys.Process, std.sys.Fs } {
     let output = run_host_tool(setup, setup.base, program, ["--version"], HOST_PROBE_NS) catch {
         e => {
@@ -193,29 +199,28 @@ fn host_label(host: HostKind) -> str {
     }
 }
 
-fn discover(setup: SnapshotSetup) -> Discovery needs { std.sys.Process, std.sys.Fs } {
+/// Ask all tools at once: each takes its time to start.
+fn discover(setup: SnapshotSetup) -> Discovery needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let git = FoundTool { label: "Git", hint: "Install Git and make sure `git` is available on PATH." }
-    probe_tool(setup, "git", mut git)
     let jj = FoundTool {
         label: "Jujutsu", hint: "Install Jujutsu with `brew install jj` or from https://github.com/jj-vcs/jj.", implemented: false,
     }
-    probe_tool(setup, "jj", mut jj)
-    Discovery {
-        systems: [git, jj],
-        hosts: [
-            probe_host(setup, .GitHub, "gh", "Install GitHub CLI and run `gh auth login`."),
-            probe_host(setup, .GitLab, "glab", "Install GitLab CLI and run `glab auth login`."),
-            probe_host(setup, .AzureDevOps, "az", "Install Azure CLI, install the Azure DevOps extension, and run `az login`."),
-            FoundTool {
-                label: host_label(.Bitbucket), hint: BITBUCKET_HINT.clone(), available: true,
-                detail: "Configured through server environment variables.", auth: .Some(bitbucket_auth(setup)),
-            },
-        ],
+    let bitbucket = FoundTool {
+        label: host_label(.Bitbucket), hint: BITBUCKET_HINT.clone(), available: true,
+        detail: "Configured through server environment variables.", auth: .Some(bitbucket_auth(setup)),
+    }
+    scope {
+        let a = fork { probe_system(setup, "git", git) }
+        let b = fork { probe_system(setup, "jj", jj) }
+        let c = fork { probe_host(setup, .GitHub, "gh", "Install GitHub CLI and run `gh auth login`.") }
+        let d = fork { probe_host(setup, .GitLab, "glab", "Install GitLab CLI and run `glab auth login`.") }
+        let e = fork { probe_host(setup, .AzureDevOps, "az", "Install Azure CLI, install the Azure DevOps extension, and run `az login`.") }
+        Discovery { systems: [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b)], hosts: [std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d), std.tasks.Task.join_ok(move e), bitbucket] }
     }
 }
 
 /// Probe the tools for each job, on a worker of its own: `az` alone can take seconds.
-fn run_discovery(setup: SnapshotSetup, jobs: std.sync.Channel<u64>, reports: std.sync.Channel<Discovery>) needs { std.sys.Process, std.sys.Fs } {
+fn run_discovery(setup: SnapshotSetup, jobs: std.sync.Channel<u64>, reports: std.sync.Channel<Discovery>) needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     loop {
         let _ = jobs.recv() catch { _ => break }
         let _ = reports.send(discover(setup))

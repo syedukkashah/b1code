@@ -22,7 +22,7 @@ fn machine_ask(home: str, tag: str, more: str) -> server.MachineAsk {
 
 /// What the clients get for a request to a server whose home is `home`: pushes start with their channel, errors with "! ".
 fn told(ask: server.MachineAsk, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> Vec<str> needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions, OwnProcess,
 } {
     let tell = std.sync.Channel.unbounded<server.Inbound>()
     defer tell.close_drain(|move _m: server.Inbound| ())
@@ -40,11 +40,11 @@ fn told(ask: server.MachineAsk, state: std.sync.Shared<std.sync.Mutex<ServeState
 }
 
 fn asked(home: str, tag: str, more: str, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> str needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions, OwnProcess,
 } { told(machine_ask(home, tag, more), state)[0].clone() }
 
 test "the server's settings have t1code's names and are those of the app" {
-    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm, OwnProcess } {
         let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let home = folder.path().clone()
@@ -67,7 +67,7 @@ test "the server's settings have t1code's names and are those of the app" {
 }
 
 test "settings that cannot be used change nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm, OwnProcess } {
         let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let home = folder.path().clone()
@@ -88,7 +88,7 @@ test "settings that cannot be used change nothing" {
 }
 
 test "provider instances are replaced as a whole and keep what a client was not told" {
-    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm, OwnProcess } {
         let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let home = folder.path().clone()
@@ -107,7 +107,7 @@ test "provider instances are replaced as a whole and keep what a client was not 
 }
 
 test "the configuration is answered at once and again when the CLIs were asked" {
-    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm, OwnProcess } {
         let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let home = folder.path().clone()

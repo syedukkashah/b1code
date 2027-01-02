@@ -109,6 +109,15 @@ fn provider_health(name: str, kind: provider.ProviderKind, enabled: bool, checke
 /// The instances, and the two providers every client knows.
 struct ServedProviders { instances: str, legacy: str }
 
+/// An update that a client asked for. It is shown until the server ends.
+struct ServedUpdate { instance: str, status: backend.UpdateStatus, message: str, started: u64 = 0, finished: u64 = 0 }
+
+fn ServedUpdate.served(u: ServedUpdate) -> str {
+    let status = match u.status { .Idle => "idle", .Queued => "queued", .Running => "running", .Succeeded => "succeeded", .Failed => "failed", .Unchanged => "unchanged" }
+    let (started, finished) = (if u.started == 0 { "null" } else { "\"${iso_time(u.started)}\"" }, if u.finished == 0 { "null" } else { "\"${iso_time(u.finished)}\"" })
+    "{\"status\":\"$status\",\"startedAt\":$started,\"finishedAt\":$finished,\"message\":${or_null(u.message)},\"output\":null}"
+}
+
 fn ServeState.served_providers(s: ServeState, settings: backend.CliSettings, mock: bool, now: u64) -> ServedProviders {
     let instances: Vec<str> = []
     let legacy: Vec<str> = []
@@ -133,6 +142,7 @@ fn ServeState.served_providers(s: ServeState, settings: backend.CliSettings, moc
             let command = if v.update is .Some(u) { "${u.program} ${std.text.join(u.args, " ")}" } else { "" }
             more.push(",\"versionAdvisory\":{\"status\":\"$state\",\"currentVersion\":${or_null(v.version)},\"latestVersion\":${or_null(v.latest)},\"updateCommand\":${or_null(command)},\"canUpdate\":${v.update.is_some()},\"checkedAt\":\"$at\",\"message\":${if v.behind() { "\"Update available.\"" } else { "null" }}}")
         }
+        for u in s.updates { if u.instance == i.id { more.push(",\"updateState\":${u.served()}") } }
         instances.push("{\"instanceId\":${std.json.encode(i.id)},\"driver\":\"${i.kind.id()}\",\"displayName\":${std.json.encode(i.label())},\"enabled\":${i.config.enabled},\"installed\":$installed,\"version\":${or_null(version)},\"status\":\"$status\",\"auth\":$auth,\"checkedAt\":\"$at\"$note,\"models\":[${std.text.join(models, ",")}],\"slashCommands\":[],\"skills\":[]$more}")
         if i.is_default() && (i.kind == .Codex || i.kind == .ClaudeAgent) {
             let auth_state = if auth.contains("unauthenticated") { "unauthenticated" } else if auth.contains("authenticated") { "authenticated" } else { "unknown" }

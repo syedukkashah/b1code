@@ -1,0 +1,118 @@
+// The server's requests about its own state and its tools: diagnostics, updates of the provider CLIs, the
+// tools for source control, and its address.
+namespace app
+
+fn signal_answer(ask: server.MachineAsk) -> str needs { std.sys.Process, OwnProcess } fails { server.RequestError } {
+    let body = request_value(ask)?
+    let signal = payload_text(body, "signal")
+    if signal != "SIGINT" && signal != "SIGKILL" { fail server.RequestError { message: "Invalid request format" } }
+    let pid = number_field(body, "pid").to_u64()
+    let problem = signal_process(pid, signal == "SIGKILL", env_value(ask.vars, "SystemRoot"))
+    "{\"pid\":$pid,\"signal\":\"$signal\",\"signaled\":${problem.is_empty()},\"message\":${or_null(problem)}}"
+}
+
+/// t1code's `buildCoreAdvertisedEndpoints`. This server listens on this computer only.
+fn endpoints_answer(port: u64) -> str {
+    let provider = "{\"id\":\"t1code-core\",\"label\":\"T1Code\",\"kind\":\"core\",\"isAddon\":false}"
+    let works = "{\"hostedHttpsApp\":\"mixed-content-blocked\",\"desktopApp\":\"compatible\"}"
+    "{\"endpoints\":[{\"id\":\"local-backend\",\"label\":\"Local backend\",\"provider\":$provider,\"httpBaseUrl\":\"http://127.0.0.1:$port/\",\"wsBaseUrl\":\"ws://127.0.0.1:$port/\",\"reachability\":\"loopback\",\"compatibility\":$works,\"source\":\"server\",\"status\":\"available\",\"isDefault\":true,\"description\":\"Current T1Code backend endpoint for local browsers and attachable TUI sessions.\"}]}"
+}
+
+fn served_tool(tool: FoundTool, kind: str, program: str) -> str {
+    let executable = if program.is_empty() { "" } else { ",\"executable\":\"$program\"" }
+    let status = if tool.available { "available" } else { "missing" }
+    "\"kind\":\"$kind\",\"label\":${std.json.encode(tool.label)}$executable,\"status\":\"$status\",\"version\":${or_null(tool.version)},\"installHint\":${std.json.encode(tool.hint)},\"detail\":${or_null(tool.detail)}"
+}
+
+fn served_discovery(found: Discovery) -> str {
+    let systems: Vec<str> = []
+    let hosts: Vec<str> = []
+    for i in 0..found.systems.len() {
+        let kind = if i == 0 { "git" } else { "jj" }
+        systems.push("{${served_tool(found.systems[i], kind, kind)},\"implemented\":${found.systems[i].implemented}}")
+    }
+    let kinds: Vec<(str, str)> = [("github", "gh"), ("gitlab", "glab"), ("azure-devops", "az"), ("bitbucket", "")]
+    for i in 0..found.hosts.len() {
+        let auth = found.hosts[i].auth ?? HostAuth {}
+        let status = match auth.sign_in { .Yes => "authenticated", .No => "unauthenticated", .Unknown => "unknown" }
+        hosts.push("{${served_tool(found.hosts[i], kinds[i].0, kinds[i].1)},\"auth\":{\"status\":\"$status\",\"account\":${or_null(auth.account)},\"host\":${or_null(auth.host)},\"detail\":${or_null(auth.detail)}}}")
+    }
+    "{\"versionControlSystems\":[${std.text.join(systems, ",")}],\"sourceControlProviders\":[${std.text.join(hosts, ",")}]}"
+}
+
+// --- Updates of the provider CLIs ---
+
+fn updated_instance(ask: server.MachineAsk) -> str {
+    let body = std.json.Value.parse(ask.body) catch { _ => return "" }
+    let id = payload_text(body, "instanceId")
+    if id.is_empty() { payload_text(body, "provider") } else { id }
+}
+
+fn ServeState.set_update(mut s: ServeState, next: ServedUpdate) {
+    s.updates.retain { u => u.instance != next.instance }
+    s.updates.push(next.clone())
+}
+
+/// Take the update that `ask` is for, or let it wait for the one that runs.
+fn ServeState.claim_update(mut s: ServeState, ask: server.MachineAsk, instance: str, now: u64) -> Result<bool, str> {
+    if s.updates.any({ u => u.instance == instance && (u.status == .Queued || u.status == .Running) }) { return .Err("An update is already running for this provider.") }
+    if s.updating {
+        s.set_update(ServedUpdate { instance: instance.clone(), status: .Queued, message: "Waiting for another provider update to finish." })
+        s.waiting.push(ask.clone())
+        return .Ok(false)
+    }
+    s.updating = true
+    s.set_update(ServedUpdate { instance: instance.clone(), status: .Running, message: "Updating provider.", started: now })
+    .Ok(true)
+}
+
+/// Answer `server.updateProvider`, and after it what waited meanwhile: one update runs at a time.
+fn serve_updates(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+} {
+    let now = now_ms()
+    let instance = updated_instance(ask)
+    let settings = load_settings(files.home).store.saved
+    if ask.config.mock || settings.find(instance).is_none() {
+        ask.reply(tell, .Err("This provider does not support one-click updates."))
+        return
+    }
+    let claimed = std.sync.Shared.with_mutex(state) { mut s => s.claim_update(ask, instance, now) }
+    match claimed {
+        .Err(message) => { ask.reply(tell, .Err(message.clone())); return }
+        .Ok(false) => { let _ = tell_config(ask, files, state, tell); return }
+        .Ok(true) => ()
+    }
+    let next = ask.clone()
+    loop {
+        update_one(next, files, state, tell)
+        let now = now_ms()
+        let waiting = std.sync.Shared.with_mutex(state) { mut s =>
+            let first: Option<server.MachineAsk> = try s.waiting.remove(0)
+            match first {
+                .Some(ask) => s.set_update(ServedUpdate { instance: updated_instance(ask), status: .Running, message: "Updating provider.", started: now })
+                .None => { s.updating = false }
+            }
+            first
+        }
+        let .Some(ask) = waiting else { break }
+        next = ask
+    }
+}
+
+fn update_one(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+} {
+    let _ = tell_config(ask, files, state, tell)
+    let started = now_ms()
+    let id = updated_instance(ask)
+    let settings = load_settings(files.home).store.saved
+    let registry = ask_registry(ask, settings)
+    let path_list = env_value(ask.vars, "PATH")
+    let latest = std.sync.Shared.with_mutex(state) { mut s => s.latest.clone() }
+    let (status, message) = if settings.find(id) is .Some(instance) { run_update(registry, instance, path_list, mut latest) } else { (backend.UpdateStatus.Failed, "This provider was removed.") }
+    if settings.find(id) is .Some(instance) { check_providers(registry, [instance], path_list, state) }
+    let finished = now_ms()
+    std.sync.Shared.with_mutex(state) { mut s => s.set_update(ServedUpdate { instance: id, status, message, started, finished }) }
+    ask.reply(tell, .Ok("{\"providers\":${tell_config(ask, files, state, tell)}}"))
+}

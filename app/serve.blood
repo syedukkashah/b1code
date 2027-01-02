@@ -12,10 +12,14 @@ pub struct ServeState {
     fetched: Vec<(str, u64)> = [],
     /// The files of the projects searched last, newest last.
     indexes: Vec<FileIndex> = [],
+    updates: Vec<ServedUpdate> = [],
+    /// The requests for an update that wait, and whether one runs.
+    waiting: Vec<server.MachineAsk> = [],
+    updating: bool = false,
 }
 
 pub layer ServeMachine(state: std.sync.Shared<std.sync.Mutex<ServeState>>): server.Machine needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks, backend.AgentProcess, http.HostLookup, tls.Tls,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks, backend.AgentProcess, http.HostLookup, tls.Tls, OwnProcess,
 } {
     fn answer(ask: server.MachineAsk, tell: std.sync.Channel<server.Inbound>) {
         provide { http.ClientFetch(http.ClientFetchConfig.default()), NpmRegistry } { serve(ask, state, tell) }
@@ -30,22 +34,31 @@ pub layer ServeMachine(state: std.sync.Shared<std.sync.Mutex<ServeState>>): serv
 
 /// Answer a request, and do what may follow on the answer.
 fn serve(ask: server.MachineAsk, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions, OwnProcess,
 } {
     let files = ServedFiles { home: ask.config.home.clone(), general: ask.config.file("settings.json") }
+    if ask.tag == "server.updateProvider" {
+        serve_updates(ask, files, state, tell)
+        return
+    }
     let result: Result<str, str> = try { .Ok(served(ask, files, state, tell)?) } catch { server.RequestError { message } => .Err(message.clone()) }
     ask.reply(tell, result)
     if result.is_ok() && (ask.tag == "server.getConfig" || ask.tag == "server.updateSettings") { refresh_due(ask, files, state, tell) }
 }
 
 fn served(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) -> str needs {
-    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions, OwnProcess,
 } fails { server.RequestError } {
     if ask.tag.starts_with("git.") { return git_answer(ask, files, state, tell)? }
     match ask.tag {
         "server.getConfig" => config_answer(ask, files, state)
         "server.refreshProviders" => refresh_providers(ask, files, state, tell, payload_text(request_value(ask)?, "instanceId"))
         "server.getSettings" => files.settings_answer()
+        "server.getTraceDiagnostics" => std.json.encode(read_trace_report(files.home, now_ms()))
+        "server.getProcessDiagnostics" => std.json.encode(read_process_report(env_value(ask.vars, "SystemRoot")))
+        "server.signalProcess" => signal_answer(ask)?
+        "server.discoverSourceControl" => served_discovery(discover(served_snapshots(ask)))
+        "server.getAdvertisedEndpoints" => endpoints_answer(ask.config.port.to_u64())
         "server.upsertKeybinding" => upsert_keybinding(ask, files, state, tell)?
         "projects.searchEntries" => search_answer(ask, state)?
         "projects.writeFile" => write_answer(ask)?

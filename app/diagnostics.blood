@@ -21,10 +21,13 @@ pub shareable extern service OwnProcess {
 // --- The results, with the names of t1code's contracts, so that a server's answer decodes too ---
 
 @derive(std.Json, Eq, Show)
-struct DiagnosticsProblem { message: str = "" }
+struct DiagnosticsProblem { @std.Json(omit_empty) kind: str = "", message: str = "" }
 
 @derive(std.Json, Eq, Show)
-struct ProcessEntry { pid: u64, status: str = "", cpuPercent: f64 = 0.0, rssBytes: u64 = 0, command: str = "", depth: u64 = 0 }
+struct ProcessEntry {
+    pid: u64, ppid: u64 = 0, pgid: Option<i64> = .None, status: str = "", cpuPercent: f64 = 0.0, rssBytes: u64 = 0, elapsed: str = "n/a", command: str = "", depth: u64 = 0,
+    childPids: Vec<u64> = [],
+}
 
 @derive(std.Json, Eq, Show)
 struct ProcessReport {
@@ -38,25 +41,37 @@ struct ProcessReport {
 }
 
 @derive(std.Json, Eq, Show)
-struct TraceSummary { name: str, count: u64 = 0, averageDurationMs: f64 = 0.0, maxDurationMs: f64 = 0.0 }
+struct TraceSummary { name: str, count: u64 = 0, failureCount: u64 = 0, totalDurationMs: f64 = 0.0, averageDurationMs: f64 = 0.0, maxDurationMs: f64 = 0.0 }
 
 @derive(std.Json, Eq, Show)
-struct TraceFailure { name: str, cause: str = "", durationMs: f64 = 0.0, endedAt: str = "" }
+struct TraceSpan { name: str, durationMs: f64 = 0.0, endedAt: str = "", traceId: str = "", spanId: str = "" }
 
 @derive(std.Json, Eq, Show)
-struct TraceLog { spanName: str, level: str = "", message: str = "", seenAt: str = "" }
+struct TraceFailureKind { name: str, cause: str = "", count: u64 = 0, lastSeenAt: str = "", traceId: str = "", spanId: str = "" }
+
+@derive(std.Json, Eq, Show)
+struct TraceFailure { name: str, cause: str = "", durationMs: f64 = 0.0, endedAt: str = "", traceId: str = "", spanId: str = "" }
+
+@derive(std.Json, Eq, Show)
+struct TraceLog { spanName: str, level: str = "", message: str = "", seenAt: str = "", traceId: str = "", spanId: str = "" }
 
 @derive(std.Json, Eq, Show)
 struct TraceReport {
     traceFilePath: str = "",
+    scannedFilePaths: Vec<str> = [],
     readAt: str = "",
     recordCount: u64 = 0,
     parseErrorCount: u64 = 0,
+    firstSpanAt: Option<str> = .None,
+    lastSpanAt: Option<str> = .None,
     failureCount: u64 = 0,
     interruptionCount: u64 = 0,
     slowSpanThresholdMs: f64 = 1000.0,
     slowSpanCount: u64 = 0,
+    logLevelCounts: std.Map<str, u64> = std.Map.new(),
     topSpansByCount: Vec<TraceSummary> = [],
+    slowestSpans: Vec<TraceSpan> = [],
+    commonFailures: Vec<TraceFailureKind> = [],
     latestFailures: Vec<TraceFailure> = [],
     latestWarningAndErrorLogs: Vec<TraceLog> = [],
     partialFailure: Option<bool> = .None,
@@ -71,7 +86,7 @@ enum DiagnosticsReport { Processes(ProcessReport), Traces(TraceReport), Signaled
 
 /// A process of the system. `created` is 0 where the system tells the age of a process another way.
 @derive(Eq, Show)
-struct ProcessRow { pid: u64, ppid: u64, status: str, cpu: f64, rss: u64, command: str, created: u64 = 0 }
+struct ProcessRow { pid: u64, ppid: u64, status: str, cpu: f64, rss: u64, command: str, created: u64 = 0, pgid: Option<i64> = .None, elapsed: str = "n/a" }
 
 /// The rows of `ps -axo PS_ARGS`. Lines that do not have all columns are skipped.
 fn read_ps_rows(text: str) -> Vec<ProcessRow> {
@@ -89,7 +104,10 @@ fn read_ps_rows(text: str) -> Vec<ProcessRow> {
         let ppid = std.num.parse_u64(words[1]) catch { _ => continue }
         let cpu = std.num.parse_f64(words[4]) catch { _ => continue }
         let rss = std.num.parse_u64(words[5]) catch { _ => continue }
-        rows.push(ProcessRow { pid, ppid, status: words[3].clone(), cpu, rss: rss * 1024, command: rest })
+        rows.push(ProcessRow {
+            pid, ppid, status: words[3].clone(), cpu, rss: rss * 1024, command: rest,
+            pgid: try std.num.parse_i64(words[2]), elapsed: words[6].clone(),
+        })
     }
     rows
 }
@@ -140,7 +158,8 @@ fn descendants(rows: Vec<ProcessRow>, own: u64) -> Vec<ProcessEntry> {
             for row in sorted {
                 if row.pid != parent.0 { continue }
                 found.push(ProcessEntry {
-                    pid: row.pid, status: row.status.clone(), cpuPercent: row.cpu, rssBytes: row.rss, command: row.command.clone(), depth: parent.1 - 1,
+                    pid: row.pid, ppid: row.ppid, pgid: row.pgid, status: row.status.clone(), cpuPercent: row.cpu, rssBytes: row.rss, elapsed: row.elapsed.clone(),
+                    command: row.command.clone(), depth: parent.1 - 1,
                 })
                 break
             }
@@ -150,6 +169,7 @@ fn descendants(rows: Vec<ProcessRow>, own: u64) -> Vec<ProcessEntry> {
             if row.ppid != parent.0 || row.pid == parent.0 || row.pid == own || is_process_query(row, own) { continue }
             if row.created > 0 && row.created < parent.2 { continue }
             open.push((row.pid, parent.1 + 1, row.created))
+            if parent.1 > 0 { found[found.len() - 1].childPids.insert(0, row.pid) catch { _ => () } }
         }
     }
     found
@@ -163,6 +183,14 @@ fn process_report(rows: Vec<ProcessRow>, own: u64, now: u64) -> ProcessReport {
         report.totalCpuPercent += entry.cpuPercent
     }
     report
+}
+
+fn read_process_report(system_root: str) -> ProcessReport needs { std.sys.Process, std.sys.Clock, OwnProcess } {
+    let own = OwnProcess.pid().to_u64()
+    match query_processes(system_root) {
+        .Ok(rows) => process_report(rows, own, now_ms())
+        .Err(reason) => ProcessReport { serverPid: own, readAt: iso_time(now_ms()), error: .Some(DiagnosticsProblem { message: reason }) }
+    }
 }
 
 /// All processes of the system, or why they cannot be listed.
@@ -189,7 +217,7 @@ fn query_processes(system_root: str) -> Result<Vec<ProcessRow>, str> needs { std
     .Err(if said.is_empty() { if windows { "PowerShell process query failed." } else { "ps failed." } } else { said })
 }
 
-/// Signal a process, if it still is one b1code started.
+/// Signal a process, if it still is one b1code started. Returns what went wrong, or nothing.
 fn signal_process(pid: u64, kill: bool, system_root: str) -> str needs { std.sys.Process, OwnProcess } {
     let rows = match query_processes(system_root) {
         .Ok(rows) => rows
@@ -199,7 +227,7 @@ fn signal_process(pid: u64, kill: bool, system_root: str) -> str needs { std.sys
         return "Process $pid is not a live descendant of b1code."
     }
     let name = if kill { "SIGKILL" } else { "SIGINT" }
-    if OwnProcess.signal(pid.to_u32(), if kill { 1 } else { 0 }) == 0 { "Sent $name to $pid" } else { "Failed to signal process $pid with $name." }
+    if OwnProcess.signal(pid.to_u32(), if kill { 1 } else { 0 }) == 0 { "" } else { "Failed to signal process $pid with $name." }
 }
 
 // --- Traces ---
@@ -242,10 +270,21 @@ fn turn_span(thread_id: str, turn_id: str, from: u64, to: u64, exit: str, cause:
 /// Nanoseconds since 1970 as text, in milliseconds; 0 if it is no such number.
 fn nano_ms(text: str) -> u64 { (std.num.parse_u64(text) catch { _ => return 0 }) / 1_000_000 }
 
+/// Keep `span` if it is one of the slowest.
+fn note_slow_span(mut slowest: Vec<TraceSpan>, span: TraceSpan) {
+    let at = slowest.len()
+    while at > 0 && slowest[at - 1].durationMs < span.durationMs { at -= 1 }
+    if at >= TRACE_TOP { return }
+    slowest.insert(at, span.clone()) catch { _ => () }
+    slowest.truncate(TRACE_TOP)
+}
+
 /// Sum up the lines of trace files, oldest first.
 fn trace_report(path: str, text: str, now: u64) -> TraceReport {
     let report = TraceReport { traceFilePath: path.clone(), readAt: iso_time(now) }
-    let totals: std.Map<str, (u64, f64, f64)> = std.Map.new()
+    let totals: std.Map<str, TraceSummary> = std.Map.new()
+    let kinds: std.Map<(str, str), TraceFailureKind> = std.Map.new()
+    let (first, last): (u64, u64) = (0, 0)
     let failures: Vec<(u64, TraceFailure)> = []
     let logs: Vec<(u64, TraceLog)> = []
     for line in text.replace("\r", "").split("\n") {
@@ -258,25 +297,47 @@ fn trace_report(path: str, text: str, now: u64) -> TraceReport {
         }
         report.recordCount += 1
         if span.durationMs >= SLOW_SPAN_MS { report.slowSpanCount += 1 }
-        let (count, total, longest) = totals.get(span.name) ?? (0, 0.0, 0.0)
-        totals.insert(span.name.clone(), (count + 1, total + span.durationMs, if span.durationMs > longest { span.durationMs } else { longest }))
+        let started = nano_ms(span.startTimeUnixNano)
+        if started > 0 && (first == 0 || started < first) { first = started }
+        if ended > last { last = ended }
+        let sums = totals.get(span.name) ?? TraceSummary { name: span.name.clone() }
+        sums.count += 1
+        sums.totalDurationMs += span.durationMs
+        if span.durationMs > sums.maxDurationMs { sums.maxDurationMs = span.durationMs }
+        if span.exit._tag == "Failure" { sums.failureCount += 1 }
+        totals.insert(span.name.clone(), sums)
+        note_slow_span(mut report.slowestSpans, TraceSpan { name: span.name.clone(), durationMs: span.durationMs, endedAt: iso_time(ended), traceId: span.traceId.clone(), spanId: span.spanId.clone() })
         if span.exit._tag == "Interrupted" { report.interruptionCount += 1 }
         if span.exit._tag == "Failure" {
             report.failureCount += 1
             let cause = if span.exit.cause.trim().is_empty() { "Failure" } else { span.exit.cause.trim().clone() }
-            failures.push((ended, TraceFailure { name: span.name.clone(), cause, durationMs: span.durationMs, endedAt: iso_time(ended) }))
+            let kind = kinds.get((span.name.clone(), cause.clone())) ?? TraceFailureKind { name: span.name.clone(), cause: cause.clone() }
+            kind.count += 1
+            if iso_time(ended) > kind.lastSeenAt {
+                kind.lastSeenAt = iso_time(ended)
+                kind.traceId = span.traceId.clone()
+                kind.spanId = span.spanId.clone()
+            }
+            kinds.insert((span.name.clone(), cause.clone()), kind)
+            failures.push((ended, TraceFailure { name: span.name.clone(), cause, durationMs: span.durationMs, endedAt: iso_time(ended), traceId: span.traceId.clone(), spanId: span.spanId.clone() }))
         }
         for event in span.events {
             let level = event.attributes.level.lower()
+            if !level.is_empty() { report.logLevelCounts.insert(event.attributes.level.clone(), (report.logLevelCounts.get(event.attributes.level) ?? 0) + 1) }
             if level != "warning" && level != "warn" && level != "error" && level != "fatal" { continue }
             let seen = nano_ms(event.timeUnixNano)
-            logs.push((seen, TraceLog { spanName: span.name.clone(), level: event.attributes.level.clone(), message: event.name.clone(), seenAt: iso_time(seen) }))
+            logs.push((seen, TraceLog { spanName: span.name.clone(), level: event.attributes.level.clone(), message: event.name.clone(), seenAt: iso_time(seen), traceId: span.traceId.clone(), spanId: span.spanId.clone() }))
         }
     }
     for name in totals.keys() {
-        let sums = totals.get(name) ?? (1, 0.0, 0.0)
-        report.topSpansByCount.push(TraceSummary { name: name.clone(), count: sums.0, averageDurationMs: sums.1 / sums.0.to_f64(), maxDurationMs: sums.2 })
+        let sums = totals.get(name) catch { _ => continue }
+        report.topSpansByCount.push(TraceSummary { averageDurationMs: sums.totalDurationMs / sums.count.to_f64(), ..sums })
     }
+    for key in kinds.keys() { report.commonFailures.push(kinds.get(key) catch { _ => continue }) }
+    report.commonFailures.sort_by { a, b => if a.count == b.count { b.lastSeenAt.cmp(a.lastSeenAt) } else { b.count.cmp(a.count) } }
+    report.commonFailures.truncate(TRACE_TOP)
+    if first > 0 { report.firstSpanAt = .Some(iso_time(first)) }
+    if last > 0 { report.lastSpanAt = .Some(iso_time(last)) }
     report.topSpansByCount.sort_by { a, b => if a.count == b.count { a.name.cmp(b.name) } else { b.count.cmp(a.count) } }
     failures.sort_by { a, b => b.0.cmp(a.0) }
     logs.sort_by { a, b => b.0.cmp(a.0) }
@@ -300,10 +361,11 @@ fn read_trace_report(data_dir: str, now: u64) -> TraceReport needs { std.sys.Fs 
         text.push("${std.text.from_utf8_lossy(bytes.view_of())}\n")
     }
     let report = trace_report(path, text, now)
+    report.scannedFilePaths = ["$path.1", path.clone()]
     if !problem.is_empty() {
         report.partialFailure = .Some(true)
-        report.error = .Some(DiagnosticsProblem { message: problem })
-    } else if !found { report.error = .Some(DiagnosticsProblem { message: "No local trace files were found." }) }
+        report.error = .Some(DiagnosticsProblem { kind: "trace-file-read-failed", message: problem })
+    } else if !found { report.error = .Some(DiagnosticsProblem { kind: "trace-file-not-found", message: "No local trace files were found." }) }
     report
 }
 
@@ -331,12 +393,7 @@ fn run_diagnostics(setup: DiagnosticsSetup, jobs: std.sync.Channel<DiagnosticsJo
         let job = jobs.recv() catch { _ => return }
         match job {
             .Processes => {
-                let own = OwnProcess.pid().to_u64()
-                let report = match query_processes(setup.system_root) {
-                    .Ok(rows) => process_report(rows, own, now_ms())
-                    .Err(reason) => ProcessReport { serverPid: own, readAt: iso_time(now_ms()), error: .Some(DiagnosticsProblem { message: reason }) }
-                }
-                let _ = reports.try_send(.Processes(report))
+                let _ = reports.try_send(.Processes(read_process_report(setup.system_root)))
             }
             .Traces => {
                 let report = if setup.data_dir is .Some(dir) { read_trace_report(dir, now_ms()) } else {
@@ -344,7 +401,10 @@ fn run_diagnostics(setup: DiagnosticsSetup, jobs: std.sync.Channel<DiagnosticsJo
                 }
                 let _ = reports.try_send(.Traces(report))
             }
-            .Signal { pid, kill } => { let _ = reports.try_send(.Signaled(signal_process(pid, kill, setup.system_root))) }
+            .Signal { pid, kill } => {
+                let problem = signal_process(pid, kill, setup.system_root)
+                let _ = reports.try_send(.Signaled(if problem.is_empty() { "Sent ${if kill { "SIGKILL" } else { "SIGINT" }} to $pid" } else { problem }))
+            }
             .Record(line) => if setup.data_dir is .Some(dir) { record_span(dir, line) catch { _ => () } }
         }
     }
