@@ -1,0 +1,95 @@
+// The provider session of each thread, kept so that a later turn can continue it.
+// Ported from t1code `apps/server/src/{provider/Layers/ProviderSessionDirectory,persistence/Layers/ProviderSessionRuntime}.ts`.
+namespace server
+
+@derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
+pub struct SessionPayload {
+    pub cwd: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub active_turn_id: Option<str> = .None,
+    pub last_error: Option<str> = .None,
+    @std.Json(raw, omit_empty) pub model_options: str = "",
+    @std.Json(raw, omit_empty) pub provider_options: str = "",
+    @std.Json(omit_empty) pub last_runtime_event: Option<str> = .None,
+    @std.Json(omit_empty) pub last_runtime_event_at: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct SessionRow {
+    pub thread_id: str,
+    pub provider: str,
+    pub instance: str,
+    pub runtime_mode: contract.RuntimeMode,
+    pub status: str,
+    pub last_seen_at: str,
+    /// JSON of the provider's own shape, empty without a session to continue.
+    pub cursor: str = "",
+    pub payload: SessionPayload = SessionPayload {},
+}
+
+/// What the cursors of all providers are read as.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Cursor {
+    thread_id: str = "",
+    @std.Json(omit_empty) resume: str = "",
+    @std.Json(omit_empty) session_id: str = "",
+}
+
+/// The id to continue the provider's session with. Claude and Cursor name it apart from the thread.
+pub fn SessionRow.resume_id(s: SessionRow) -> Option<str> {
+    if s.cursor.is_empty() { return .None }
+    let cursor: Cursor = std.json.decode(s.cursor) catch { _ => return .None }
+    let id = match s.provider {
+        "claudeAgent" => cursor.resume
+        "cursor" => cursor.session_id
+        _ => cursor.thread_id
+    }
+    if id.is_empty() { .None } else { .Some(id) }
+}
+
+/// Remember the provider's session. An empty id forgets it.
+pub fn SessionRow.set_resume_id(mut s: SessionRow, id: str) {
+    if id.is_empty() {
+        s.cursor = ""
+        return
+    }
+    s.cursor = match s.provider {
+        "claudeAgent" => std.json.encode(Cursor { thread_id: s.thread_id.clone(), resume: id.clone() })
+        "cursor" => "{\"schemaVersion\":1,\"sessionId\":${std.json.encode(id.clone())}}"
+        _ => std.json.encode(Cursor { thread_id: id.clone() })
+    }
+}
+
+pub fn Db.load_provider_sessions(mut db: Db) -> Vec<SessionRow> needs { Sqlite } fails { DbError } {
+    let s = db.statement("SELECT thread_id, provider_name, provider_instance_id, runtime_mode, status, last_seen_at, resume_cursor_json, runtime_payload_json FROM provider_session_runtime")?
+    let rows: Vec<SessionRow> = []
+    while db.next(s)? {
+        let provider = s.get(1)
+        let payload: SessionPayload = if s.get_optional(7) is .Some(json) { std.json.decode(json) catch { _ => SessionPayload {} } } else { SessionPayload {} }
+        rows.push(SessionRow {
+            thread_id: s.get(0), instance: s.get_optional(2) ?? provider.clone(), provider,
+            runtime_mode: contract.from_wire_name(s.get(3)) catch { _ => .FullAccess },
+            status: s.get(4), last_seen_at: s.get(5), cursor: s.get_optional(6) ?? "", payload,
+        })
+    }
+    rows
+}
+
+pub fn Db.save_provider_session(mut db: Db, row: SessionRow) needs { Sqlite } fails { DbError } {
+    let s = db.statement("INSERT INTO provider_session_runtime (thread_id, provider_name, provider_instance_id, adapter_key, runtime_mode, status, last_seen_at, resume_cursor_json, runtime_payload_json) VALUES (?1, ?2, ?3, ?2, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (thread_id) DO UPDATE SET provider_name = excluded.provider_name, provider_instance_id = excluded.provider_instance_id, adapter_key = excluded.adapter_key, runtime_mode = excluded.runtime_mode, status = excluded.status, last_seen_at = excluded.last_seen_at, resume_cursor_json = excluded.resume_cursor_json, runtime_payload_json = excluded.runtime_payload_json")?
+    s.text(1, row.thread_id)
+    s.text(2, row.provider)
+    s.text(3, row.instance)
+    s.text(4, contract.wire_name(row.runtime_mode))
+    s.text(5, row.status)
+    s.text(6, row.last_seen_at)
+    s.optional(7, if row.cursor.is_empty() { Option<str>.None } else { .Some(row.cursor.clone()) })
+    s.text(8, std.json.encode(row.payload))
+    db.run(s)?
+}
+
+pub fn Db.delete_provider_session(mut db: Db, thread_id: str) needs { Sqlite } fails { DbError } {
+    let s = db.statement("DELETE FROM provider_session_runtime WHERE thread_id = ?1")?
+    s.text(1, thread_id)
+    db.run(s)?
+}

@@ -17,7 +17,9 @@ pub struct Engine {
 }
 
 /// A committed event and its JSON, the same text for every client.
-pub struct StoredEvent { pub event: contract.Event, pub json: str }
+///
+/// `ours` is false for an event of another server on the same database.
+pub struct StoredEvent { pub event: contract.Event, pub json: str, pub ours: bool = true }
 
 @derive(Eq)
 pub enum DispatchError { Refused { error: contract.InvariantError }, Rejected { command_id: str, detail: str }, Storage { message: str } }
@@ -67,12 +69,29 @@ pub fn Engine.dispatch(mut e: Engine, command: contract.Command) -> u64 needs { 
     }
 }
 
+fn Engine.begin(mut e: Engine) needs { Sqlite } fails { DbError } {
+    if e.open { return }
+    e.db.exec("BEGIN IMMEDIATE")?
+    e.open = true
+    e.catch_up()?
+}
+
+/// The events of the open batch so far.
+pub fn Engine.pending(e: Engine) -> [StoredEvent] { e.stored.view_of() }
+
+/// Store a provider session as part of the open batch.
+pub fn Engine.save_session(mut e: Engine, row: SessionRow) needs { Sqlite, std.sys.Clock } {
+    if e.failure.is_some() { return }
+    try { e.begin()?; e.db.save_provider_session(row)? } catch { DbError { message } => e.abandon(message) }
+}
+
+pub fn Engine.delete_session(mut e: Engine, thread_id: str) needs { Sqlite, std.sys.Clock } {
+    if e.failure.is_some() { return }
+    try { e.begin()?; e.db.delete_provider_session(thread_id)? } catch { DbError { message } => e.abandon(message) }
+}
+
 fn Engine.run(mut e: Engine, command: contract.Command) -> u64 needs { Sqlite, std.sys.Clock, std.sys.Random } fails { DispatchError, DbError } {
-    if !e.open {
-        e.db.exec("BEGIN IMMEDIATE")?
-        e.open = true
-        e.catch_up()?
-    }
+    e.begin()?
     if e.db.receipt(command.command_id)? is .Some(receipt) {
         if receipt.accepted { return receipt.sequence }
         fail DispatchError.Rejected { command_id: command.command_id.clone(), detail: receipt.error.clone() }
@@ -104,7 +123,7 @@ fn Engine.catch_up(mut e: Engine) needs { Sqlite } fails { DbError } {
     if e.db.last_sequence()? == e.projection.model.snapshot_sequence { return }
     for event in e.db.events_after(e.projection.model.snapshot_sequence, std.i64.MAX.to_u64())? {
         e.projection.apply(event)
-        e.stored.push(StoredEvent { event: event.clone(), json: event.encode_with(event.payload.encode()) })
+        e.stored.push(StoredEvent { event: event.clone(), json: event.encode_with(event.payload.encode()), ours: false })
     }
 }
 
