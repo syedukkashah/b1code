@@ -1,16 +1,50 @@
 namespace app
 
-/// What a client gets for a request to a server whose home is `home`; "! " starts an error.
-fn asked(home: str, tag: str, more: str, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> str needs { std.sys.Clock, std.sys.Fs } {
-    let ask = server.MachineAsk {
-        client: 1, id: "q", tag: tag.clone(), body: "{\"_tag\":${std.json.encode(tag)}$more}", environment: "{}", vars: [],
-        config: server.Config { home: home.clone(), cwd: home.clone(), token: "" },
+/// A computer with a Claude that is logged in and no other CLI, and no way to npm.
+layer OneCli: backend.AgentProcess {
+    fn detect(bin: str) -> bool { bin == "claude" }
+    fn stream(command: std.sys.Command, on_line: |str| -> ()) -> backend.StreamResult { .StartFailed { reason: "no turns here" } }
+    fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> backend.StreamResult {
+        let _ = answered("{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"pro\"}")
+        .Exited { success: true, stderr: "" }
     }
-    serve(ask, state) catch { server.RequestError { message } => "! $message" }
+    fn hold(command: std.sys.Command, input: str, on_line: |Option<str>| -> backend.Step) -> backend.StreamResult { .StartFailed { reason: "no turns here" } }
 }
 
+layer NoNpm: PackageVersions { fn latest(package: str) -> str { "" } }
+
+fn machine_ask(home: str, tag: str, more: str) -> server.MachineAsk {
+    server.MachineAsk {
+        client: 1, id: "q", tag: tag.clone(), body: "{\"_tag\":${std.json.encode(tag)}$more}", environment: "{\"label\":\"here\"}", vars: [],
+        config: server.Config { home: home.clone(), cwd: home.clone(), token: "", mock: true },
+    }
+}
+
+/// What the clients get for a request to a server whose home is `home`: pushes start with their channel, errors with "! ".
+fn told(ask: server.MachineAsk, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> Vec<str> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+} {
+    let tell = std.sync.Channel.unbounded<server.Inbound>()
+    defer tell.close_drain(|move _m: server.Inbound| ())
+    serve(ask, state, tell)
+    let out: Vec<str> = []
+    while tell.try_recv() is .Ok(next) {
+        match next {
+            .Answer { result: .Ok(text), .. } => out.push(text.clone())
+            .Answer { result: .Err(text), .. } => out.push("! $text")
+            .Push { channel, data, .. } => out.push("$channel $data")
+            _ => {}
+        }
+    }
+    out
+}
+
+fn asked(home: str, tag: str, more: str, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+} { told(machine_ask(home, tag, more), state)[0].clone() }
+
 test "the server's settings have t1code's names and are those of the app" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
         let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let home = folder.path().clone()
@@ -33,7 +67,7 @@ test "the server's settings have t1code's names and are those of the app" {
 }
 
 test "settings that cannot be used change nothing" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
         let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let home = folder.path().clone()
@@ -54,7 +88,7 @@ test "settings that cannot be used change nothing" {
 }
 
 test "provider instances are replaced as a whole and keep what a client was not told" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
         let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
         defer std.r#test.TempDir.close_quiet(move folder)
         let home = folder.path().clone()
@@ -70,4 +104,55 @@ test "provider instances are replaced as a whole and keep what a client was not 
         // An id is never given to another account.
         assert asked(home, "server.updateSettings", ",\"providerInstances\":{\"claudeAgent_x\":{\"driver\":\"claudeAgent\"}}", state).contains("cannot be used")
     }
+}
+
+test "the configuration is answered at once and again when the CLIs were asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+        let folder = std.r#test.TempDir.with_prefix("b1-serve-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let home = folder.path().clone()
+        std.sys.Fs.make_dir_all(std.path.join(home, "userdata"))?
+        let state = std.sync.Shared.new_mutex(ServeState {})
+        defer std.sync.Shared.release_mutex(move state)
+        let ask = machine_ask(home, "server.getConfig", "")
+        ask.config.mock = false
+        // No CLI of this computer may run: the paths lead nowhere.
+        let settings = backend.CliSettings.default()
+        for kind in backend.configurable_providers() {
+            let c = settings.get(kind.id())
+            c.binary_path = std.path.join(home, "none-${kind.id()}.exe")
+            settings.set(kind.id(), c)
+        }
+        std.sys.write_text(std.path.join(home, "settings.json"), settings.encode())?
+        let out = told(ask, state)
+        assert out.len() == 2
+        let config = std.json.Value.parse(out[0])?
+        for member in ["environment", "cwd", "keybindingsConfigPath", "keybindings", "issues", "providers", "providerInstances", "availableEditors", "observability"] {
+            assert config.get_view(member).is_some()
+        }
+        assert out[0].contains("has not been checked in this session yet") && out[0].contains("\"command\":\"terminal.toggle\"")
+        assert out[1].starts_with("server.configUpdated ") && out[1].contains("Codex CLI (`codex`) is not installed or not on PATH.")
+        let served = read_instances("{\"result\":${out[0]}}", "result") ?? []
+        assert served.len() == 2 && !served[0].usable
+        // What is known is not asked again.
+        assert told(ask, state).len() == 1
+        let again = machine_ask(home, "server.refreshProviders", ",\"instanceId\":\"codex\"")
+        again.config.mock = false
+        let refreshed = told(again, state)
+        assert refreshed.len() == 2 && refreshed[0].starts_with("server.configUpdated ") && refreshed[1].starts_with("{\"providers\":[")
+    }
+}
+
+test "a provider is described by what its CLI said" {
+    let instance = backend.CliSettings.default().find("claudeAgent") ?? { assert false; return }
+    let state = ServeState {}
+    state.providers.push(CheckedProvider {
+        instance: instance.clone(), login: .LoggedIn { plan: .Some("Pro") }, at: 1000,
+        version: backend.ProviderVersion { instance: "claudeAgent", kind: .ClaudeAgent, installed: true, version: "2.1.0", latest: "2.2.0" },
+    })
+    let served = state.served_providers(backend.CliSettings.default(), false, 2000)
+    assert served.instances.contains("\"version\":\"2.1.0\",\"status\":\"ready\",\"auth\":{\"status\":\"authenticated\",\"label\":\"Pro\"}")
+    assert served.instances.contains("\"status\":\"behind_latest\"") && served.legacy.contains("\"provider\":\"claudeAgent\",\"status\":\"ready\",\"available\":true,\"authStatus\":\"authenticated\"")
+    let found = read_instances("{\"result\":{\"providerInstances\":${served.instances}}}", "result") ?? []
+    assert found[1].usable && found[1].login == .LoggedIn { plan: .Some("Pro") }
 }

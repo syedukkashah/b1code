@@ -3,7 +3,7 @@
 namespace app
 
 /// An editor and its programs. t1code's order, which is also its order of preference.
-struct Editor { programs: Vec<str> }
+struct Editor { id: str, programs: Vec<str> }
 
 const EDITOR_TIMEOUT_NS: u64 = 15_000_000_000
 const WINDOWS_ENDINGS: [str; 3] = [".exe", ".cmd", ".bat"]
@@ -18,8 +18,11 @@ enum Opener { Editor, Folder, EditorOrFolder, Viewer }
 struct EditorJob { path: str, with: Opener }
 
 fn editors() -> Vec<Editor> {
-    let all: Vec<Vec<str>> = [["cursor"], ["trae"], ["code"], ["code-insiders"], ["codium"], ["zed", "zeditor"], ["agy"], ["idea"]]
-    all.map { programs => Editor { programs: programs.clone() } }
+    let all: Vec<(str, Vec<str>)> = [
+        ("cursor", ["cursor"]), ("trae", ["trae"]), ("vscode", ["code"]), ("vscode-insiders", ["code-insiders"]), ("vscodium", ["codium"]),
+        ("zed", ["zed", "zeditor"]), ("antigravity", ["agy"]), ("idea", ["idea"]),
+    ]
+    all.map { e => Editor { id: e.0.clone(), programs: e.1.clone() } }
 }
 
 fn is_full_path(path: str, windows: bool) -> bool {
@@ -46,6 +49,19 @@ fn find_editor(path_list: str, windows: bool) -> Option<str> needs { std.sys.Fs 
         for program in editor.programs { if find_program(program, path_list, windows) is .Some(path) { return .Some(path) } }
     }
     .None
+}
+
+fn file_manager() -> str { if std.os.target() is .Windows { "explorer" } else if std.os.target() is .MacOs { "open" } else { "xdg-open" } }
+
+/// t1code's ids of the editors there are.
+fn available_editors(path_list: str) -> Vec<str> needs { std.sys.Fs } {
+    let windows = std.os.target() is .Windows
+    let found: Vec<str> = []
+    for editor in editors() {
+        if editor.programs.any({ program => find_program(program, path_list, windows).is_some() }) { found.push(editor.id.clone()) }
+    }
+    if find_program(file_manager(), path_list, windows).is_some() { found.push("file-manager") }
+    found
 }
 
 /// How to start `program` for `name` in `folder`, so that it goes on after b1code. Only the name is an
@@ -98,7 +114,7 @@ fn open_path(job: EditorJob, path_list: str) -> str needs { std.sys.Fs, std.sys.
     if by_system && job.with == .Editor { return "No editor found" }
     // The system's file manager also opens a file, with the program for its kind.
     // By full path: Windows would look in the folder first, whose files are not ours to run.
-    let manager = find_program(if windows { "explorer" } else if std.os.target() is .MacOs { "open" } else { "xdg-open" }, path_list, windows)
+    let manager = find_program(file_manager(), path_list, windows)
     let found = if by_system { manager } else { editor }
     let .Some(program) = found else { return "No file manager found" }
     let .Some(command) = editor_command(program, folder, name, windows) else { return "This path cannot be opened" }

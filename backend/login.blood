@@ -51,37 +51,40 @@ pub fn AdapterRegistry.detect_logins(
     for kind in kinds {
         for entry in r.settings.instances() { if entry.kind == kind && entry.config.enabled { instances.push(entry.clone()) } }
     }
-    for entry in instances {
-        let instance = entry.id.clone()
-        let setup = r.setup(instance, "")
-        let status = if !r.is_real(instance) {
-            LoginStatus.NotInstalled
-        } else {
-            match entry.kind {
-                .ClaudeAgent => claude_login(setup)
-                .Codex => {
-                    let (status, models) = codex_login(setup)
+    for entry in instances { r.detect_login(entry, emit) }
+}
+
+/// Ask the CLI of one instance, as `detect_logins` does.
+pub fn AdapterRegistry.detect_login(r: AdapterRegistry, entry: Instance, emit: |ProviderEvent| -> ()) needs { AgentProcess } {
+    let instance = entry.id.clone()
+    let setup = r.setup(instance, "")
+    let status = if !r.is_real(instance) {
+        LoginStatus.NotInstalled
+    } else {
+        match entry.kind {
+            .ClaudeAgent => claude_login(setup)
+            .Codex => {
+                let (status, models) = codex_login(setup)
+                if !models.is_empty() { emit(.ModelsDetected { instance: instance.clone(), models }) }
+                status
+            }
+            .Cursor => {
+                let status = cursor_login(setup)
+                if status is .LoggedIn { .. } {
+                    let folder = r.env.fold("/") { found, v => if v.0 == "TEMP" || v.0 == "TMPDIR" { v.1.clone() } else { found } }
+                    let models = cursor_models(setup, folder)
                     if !models.is_empty() { emit(.ModelsDetected { instance: instance.clone(), models }) }
-                    status
                 }
-                .Cursor => {
-                    let status = cursor_login(setup)
-                    if status is .LoggedIn { .. } {
-                        let folder = r.env.fold("/") { found, v => if v.0 == "TEMP" || v.0 == "TMPDIR" { v.1.clone() } else { found } }
-                        let models = cursor_models(setup, folder)
-                        if !models.is_empty() { emit(.ModelsDetected { instance: instance.clone(), models }) }
-                    }
-                    status
-                }
-                .OpenCode => {
-                    let models = opencode_models(setup)
-                    if !models.is_empty() { emit(.ModelsDetected { instance: instance.clone(), models }) }
-                    LoginStatus.Installed
-                }
+                status
+            }
+            .OpenCode => {
+                let models = opencode_models(setup)
+                if !models.is_empty() { emit(.ModelsDetected { instance: instance.clone(), models }) }
+                LoginStatus.Installed
             }
         }
-        emit(.LoginDetected { instance, status })
     }
+    emit(.LoginDetected { instance, status })
 }
 
 fn status_command(setup: CliSetup, args: Vec<str>) -> std.sys.Command {

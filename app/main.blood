@@ -17,7 +17,7 @@ pub fn main() -> u8 {
         defer std.sync.Shared.release_mutex(move state)
         return provide {
             std.sys.Host, std.os.Libc, std.tasks.PoolTasks, server.Sqlite, server.FileCopy, backend.SystemAgentProcess, server.NoFallback,
-            ServeMachine(state),
+            http.DnsLookup, tls.Unaudited, OwnProcess, ServeMachine(state),
         } { server.run_server(args[1..]) }
     }
     provide {

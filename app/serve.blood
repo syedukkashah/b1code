@@ -3,12 +3,18 @@
 namespace app
 
 /// Settings are read, changed and written under its lock.
-pub struct ServeState {}
+pub struct ServeState {
+    providers: Vec<CheckedProvider> = [],
+    /// Somebody asks the CLIs that were due.
+    checking: bool = false,
+    latest: LatestVersions = LatestVersions {},
+}
 
-pub layer ServeMachine(state: std.sync.Shared<std.sync.Mutex<ServeState>>): server.Machine needs { std.sys.Clock, std.sys.Fs } {
+pub layer ServeMachine(state: std.sync.Shared<std.sync.Mutex<ServeState>>): server.Machine needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks, backend.AgentProcess, http.HostLookup, tls.Tls,
+} {
     fn answer(ask: server.MachineAsk, tell: std.sync.Channel<server.Inbound>) {
-        let result: Result<str, str> = try { .Ok(serve(ask, state)?) } catch { server.RequestError { message } => .Err(message.clone()) }
-        ask.reply(tell, result)
+        provide { http.ClientFetch(http.ClientFetchConfig.default()), NpmRegistry } { serve(ask, state, tell) }
     }
     fn serve_terminals(asks: std.sync.Channel<server.MachineAsk>, tell: std.sync.Channel<server.Inbound>) {
         loop {
@@ -18,18 +24,31 @@ pub layer ServeMachine(state: std.sync.Shared<std.sync.Mutex<ServeState>>): serv
     }
 }
 
-fn serve(ask: server.MachineAsk, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> str needs { std.sys.Clock, std.sys.Fs } fails { server.RequestError } {
+/// Answer a request, and do what may follow on the answer.
+fn serve(ask: server.MachineAsk, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+} {
     let files = ServedFiles { home: ask.config.home.clone(), general: ask.config.file("settings.json") }
+    let result: Result<str, str> = try { .Ok(served(ask, files, state, tell)?) } catch { server.RequestError { message } => .Err(message.clone()) }
+    ask.reply(tell, result)
+    if result.is_ok() && (ask.tag == "server.getConfig" || ask.tag == "server.updateSettings") { refresh_due(ask, files, state, tell) }
+}
+
+fn served(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+} fails { server.RequestError } {
     match ask.tag {
+        "server.getConfig" => config_answer(ask, files, state)
+        "server.refreshProviders" => refresh_providers(ask, files, state, tell, payload_text(request_value(ask)?, "instanceId"))
         "server.getSettings" => files.settings_answer()
         "server.updateSettings" => {
             let patch = request_value(ask)?
             let user = user_folder(ask.vars)
-            let problem = std.sync.Shared.with_mutex(state) { _s =>
+            let done = std.sync.Shared.with_mutex(state) { _s =>
                 let done: Result<(), str> = try { .Ok(files.update_settings(patch, user)?) } catch { server.RequestError { message } => .Err(message.clone()) }
                 done
             }
-            if problem is .Err(message) { fail server.RequestError { message: message.clone() } }
+            if done is .Err(message) { fail server.RequestError { message: message.clone() } }
             files.settings_answer()
         }
         other => fail server.RequestError { message: server.unknown_method(other) }

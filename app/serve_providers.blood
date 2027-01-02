@@ -1,0 +1,143 @@
+// What a server knows about the provider CLIs of its computer, with the names of t1code's `ServerProvider`
+// (`packages/contracts/src/server.ts`). Asking the CLIs takes seconds, so it starts with the first client
+// that wants to know, which hears at once what is known and the rest as `server.configUpdated`.
+namespace app
+
+/// How long the answers of the CLIs are used.
+const PROVIDERS_FRESH_MS: u64 = 300_000
+
+/// The answers of one instance's CLI. They hold for the settings they were asked with.
+struct CheckedProvider {
+    instance: backend.Instance,
+    version: backend.ProviderVersion,
+    login: backend.LoginStatus = .Unknown,
+    models: Vec<provider.ProviderModel> = [],
+    at: u64 = 0,
+}
+
+fn ask_registry(ask: server.MachineAsk, settings: backend.CliSettings) -> backend.AdapterRegistry {
+    if ask.config.mock { backend.AdapterRegistry.all_fallback() } else { backend.AdapterRegistry.unchecked(settings, ask.vars) }
+}
+
+fn check_provider(registry: backend.AdapterRegistry, instance: backend.Instance, path_list: str, mut latest: LatestVersions) -> CheckedProvider needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, backend.AgentProcess, PackageVersions,
+} {
+    let found = CheckedProvider { instance: instance.clone(), version: check_version(registry, instance, path_list, mut latest) }
+    if !found.version.installed { found.login = .NotInstalled } else if instance.config.enabled {
+        registry.detect_login(instance) { event =>
+            if event is .LoginDetected { status, .. } { found.login = status.clone() }
+            if event is .ModelsDetected { models, .. } { found.models = models.clone() }
+        }
+    }
+    found.at = now_ms()
+    found
+}
+
+/// Ask the CLIs of `instances`, all at once, and keep the answers.
+fn check_providers(registry: backend.AdapterRegistry, instances: Vec<backend.Instance>, path_list: str, state: std.sync.Shared<std.sync.Mutex<ServeState>>) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+} {
+    let next = std.sync.Atomic.new<u64>(0)
+    scope {
+        let asked: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in instances {
+            asked.push(fork {
+                let i = next.fetch_add(1, .Relaxed)
+                let latest = std.sync.Shared.with_mutex(state) { mut s => s.latest.clone() }
+                let found = check_provider(registry, instances[i], path_list, mut latest)
+                std.sync.Shared.with_mutex(state) { mut s =>
+                    s.providers.retain { p => p.instance.id != found.instance.id }
+                    s.providers.push(found)
+                    for entry in latest.known {
+                        if s.latest.known.find_index({ k => k.0 == entry.0 && k.2 >= entry.2 }).is_some() { continue }
+                        s.latest.known.retain { k => k.0 != entry.0 }
+                        s.latest.known.push(entry.clone())
+                    }
+                }
+            })
+        }
+        for task in move asked { std.tasks.Task.join_ok(move task) }
+    }
+}
+
+/// The instances whose answers are missing, old or for other settings. Those are then the caller's to ask.
+fn ServeState.claim_checks(mut s: ServeState, settings: backend.CliSettings, now: u64) -> Vec<backend.Instance> {
+    if s.checking { return [] }
+    let due = settings.instances().filter { i => !s.providers.any({ p => p.instance == i && now < p.at + PROVIDERS_FRESH_MS }) }
+    s.checking = !due.is_empty()
+    due
+}
+
+// --- As JSON ---
+
+fn or_null(text: str) -> str { if text.is_empty() { "null" } else { std.json.encode(text) } }
+
+fn served_model(m: provider.ProviderModel, kind: provider.ProviderKind, custom: bool) -> str {
+    let efforts: Vec<str> = []
+    for d in backend.option_descriptors(kind, m.efforts) { if d.id == "effort" { efforts = d.choices.clone() } }
+    // t1code's names of the option.
+    let (id, label) = if kind == .Codex { ("reasoningEffort", "Reasoning") } else { ("effort", "Reasoning") }
+    let options = std.text.join(efforts.map { e => "{\"id\":${std.json.encode(e)},\"label\":${std.json.encode(titled(e))}}" }, ",")
+    let descriptors = if efforts.is_empty() { "" } else { "{\"id\":\"$id\",\"label\":\"$label\",\"type\":\"select\",\"options\":[$options]}" }
+    "{\"slug\":${std.json.encode(m.slug)},\"name\":${std.json.encode(m.name)},\"isCustom\":$custom,\"capabilities\":{\"optionDescriptors\":[$descriptors]}}"
+}
+
+fn titled(word: str) -> str {
+    if word == "xhigh" { return "Extra High" }
+    if word.is_empty() { word.clone() } else { "${word[0..1].upper()}${word[1..]}" }
+}
+
+/// `status`, `auth` as JSON, and what to tell the user.
+fn provider_health(name: str, kind: provider.ProviderKind, enabled: bool, checked: Option<CheckedProvider>, mock: bool) -> (str, str, str) {
+    let unknown = "{\"status\":\"unknown\"}"
+    if !enabled { return ("disabled", unknown, "$name is disabled in the settings.") }
+    if mock { return ("ready", unknown, "") }
+    let .Some(c) = checked else { return ("warning", unknown, "$name provider status has not been checked in this session yet.") }
+    let program = backend.default_binary(kind)
+    match c.login {
+        .NotInstalled => ("error", unknown, "$name CLI (`$program`) is not installed or not on PATH.")
+        .LoggedOut => {
+            let login = match kind { .Codex => "codex login", .ClaudeAgent => "claude auth login", .Cursor => "agent login", .OpenCode => "opencode auth login" }
+            ("error", "{\"status\":\"unauthenticated\"}", "$name is not authenticated. Run `$login` and try again.")
+        }
+        .Unknown => ("warning", unknown, "Could not verify $name authentication status.")
+        .Installed => ("ready", unknown, "")
+        .LoggedIn { plan } => ("ready", "{\"status\":\"authenticated\"${if plan is .Some(p) { ",\"label\":${std.json.encode(p)}" } else { "" }}}", "")
+    }
+}
+
+/// The instances, and the two providers every client knows.
+struct ServedProviders { instances: str, legacy: str }
+
+fn ServeState.served_providers(s: ServeState, settings: backend.CliSettings, mock: bool, now: u64) -> ServedProviders {
+    let instances: Vec<str> = []
+    let legacy: Vec<str> = []
+    for i in settings.instances() {
+        let checked: Option<CheckedProvider> = .None
+        for p in s.providers { if p.instance == i { checked = .Some(p.clone()) } }
+        let (status, auth, message) = provider_health(i.kind.display_name(), i.kind, i.config.enabled, checked, mock)
+        let at = iso_time(if checked is .Some(c) { c.at } else { now })
+        let installed = mock || (if checked is .Some(c) { c.version.installed } else { false })
+        let note = if message.is_empty() { "" } else { ",\"message\":${std.json.encode(message)}" }
+        let known = if checked is .Some(c) && !c.models.is_empty() { c.models.clone() } else { provider.catalog_entry(i.kind).models }
+        let models = i.config.ordered_models(known).filter({ m => !i.config.hides(m.slug) }).map { m => served_model(m, i.kind, false) }
+        for slug in i.config.custom_models {
+            if !known.any({ m => m.slug == slug }) { models.push(served_model(provider.ProviderModel { slug: slug.clone(), name: slug.clone() }, i.kind, true)) }
+        }
+        let more = if i.config.extra.accent_color.is_empty() { "" } else { ",\"accentColor\":${std.json.encode(i.config.extra.accent_color)}" }
+        let version = ""
+        if checked is .Some(c) {
+            let v = c.version
+            version = v.version.clone()
+            let state = if v.behind() { "behind_latest" } else if v.version.is_empty() || v.latest.is_empty() { "unknown" } else { "current" }
+            let command = if v.update is .Some(u) { "${u.program} ${std.text.join(u.args, " ")}" } else { "" }
+            more.push(",\"versionAdvisory\":{\"status\":\"$state\",\"currentVersion\":${or_null(v.version)},\"latestVersion\":${or_null(v.latest)},\"updateCommand\":${or_null(command)},\"canUpdate\":${v.update.is_some()},\"checkedAt\":\"$at\",\"message\":${if v.behind() { "\"Update available.\"" } else { "null" }}}")
+        }
+        instances.push("{\"instanceId\":${std.json.encode(i.id)},\"driver\":\"${i.kind.id()}\",\"displayName\":${std.json.encode(i.label())},\"enabled\":${i.config.enabled},\"installed\":$installed,\"version\":${or_null(version)},\"status\":\"$status\",\"auth\":$auth,\"checkedAt\":\"$at\"$note,\"models\":[${std.text.join(models, ",")}],\"slashCommands\":[],\"skills\":[]$more}")
+        if i.is_default() && (i.kind == .Codex || i.kind == .ClaudeAgent) {
+            let auth_state = if auth.contains("unauthenticated") { "unauthenticated" } else if auth.contains("authenticated") { "authenticated" } else { "unknown" }
+            legacy.push("{\"provider\":\"${i.kind.id()}\",\"status\":\"${if status == "disabled" { "warning" } else { status }}\",\"available\":${installed && i.config.enabled},\"authStatus\":\"$auth_state\",\"checkedAt\":\"$at\"$note}")
+        }
+    }
+    ServedProviders { instances: "[${std.text.join(instances, ",")}]", legacy: "[${std.text.join(legacy, ",")}]" }
+}

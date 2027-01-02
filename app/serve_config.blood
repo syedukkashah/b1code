@@ -1,0 +1,87 @@
+// `server.getConfig` and what belongs to it: key bindings, editors, and the providers with their checks.
+namespace app
+
+fn served_shortcut(s: input.KeybindingShortcut) -> str {
+    "{\"key\":${std.json.encode(s.key)},\"metaKey\":${s.meta_key},\"ctrlKey\":${s.ctrl_key},\"shiftKey\":${s.shift_key},\"altKey\":${s.alt_key},\"modKey\":${s.mod_key}}"
+}
+
+fn served_when(node: input.WhenNode) -> str {
+    match node {
+        .Identifier(name) => "{\"type\":\"identifier\",\"name\":${std.json.encode(name)}}"
+        .Not(inner) => "{\"type\":\"not\",\"node\":${served_when(inner)}}"
+        .And(left, right) => "{\"type\":\"and\",\"left\":${served_when(left)},\"right\":${served_when(right)}}"
+        .Or(left, right) => "{\"type\":\"or\",\"left\":${served_when(left)},\"right\":${served_when(right)}}"
+    }
+}
+
+/// The members `keybindings` and `issues` for the text of the file.
+fn served_keybindings(text: str) -> (str, str) {
+    let file = input.decode_keybindings(text)
+    let rules = input.merge_with_default_keybindings(file.rules).map { r =>
+        "{\"command\":${std.json.encode(r.command)},\"shortcut\":${served_shortcut(r.shortcut)}${if r.when_ast is .Some(w) { ",\"whenAst\":${served_when(w)}" } else { "" }}}"
+    }
+    let issues = file.issues.map { issue =>
+        if file.malformed { return "{\"kind\":\"keybindings.malformed-config\",\"message\":${std.json.encode(issue)}}" }
+        // "entry 3: why"; clients count from 0.
+        let number = std.num.parse_u64((issue.split(":")[0]).replace("entry ", "")) catch { _ => 1 }
+        "{\"kind\":\"keybindings.invalid-entry\",\"index\":${number - 1},\"message\":${std.json.encode(issue)}}"
+    }
+    ("[${std.text.join(rules, ",")}]", "[${std.text.join(issues, ",")}]")
+}
+
+/// The bindings of the file, or the defaults when it cannot be read.
+fn ServedFiles.keybindings(f: ServedFiles) -> (str, str) needs { std.sys.Fs } {
+    let text = synced_keybindings(f.home) catch {
+        e => {
+            let problem = "{\"kind\":\"keybindings.malformed-config\",\"message\":${std.json.encode("$e")}}"
+            return (served_keybindings("[]").0, "[$problem]")
+        }
+    }
+    served_keybindings(text)
+}
+
+fn config_answer(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let settings = load_settings(files.home).store.saved
+    let now = now_ms()
+    let providers = std.sync.Shared.with_mutex(state) { mut s => s.served_providers(settings, ask.config.mock, now) }
+    let (keybindings, issues) = files.keybindings()
+    let editors = std.json.encode(available_editors(env_value(ask.vars, "PATH")))
+    let path = std.path.join(files.home, input.KEYBINDINGS_FILE)
+    let tracing = "{\"logsDirectoryPath\":${std.json.encode(ask.config.logs())},\"localTracingEnabled\":true,\"otlpTracesEnabled\":false,\"otlpMetricsEnabled\":false}"
+    "{\"environment\":${ask.environment},\"cwd\":${std.json.encode(ask.config.cwd)},\"keybindingsConfigPath\":${std.json.encode(path)},\"keybindings\":$keybindings,\"issues\":$issues,\"providers\":${providers.legacy},\"providerInstances\":${providers.instances},\"availableEditors\":$editors,\"observability\":$tracing}"
+}
+
+/// Tell all clients about the providers and the key bindings. Returns the provider instances.
+fn tell_config(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let settings = load_settings(files.home).store.saved
+    let now = now_ms()
+    let providers = std.sync.Shared.with_mutex(state) { mut s => s.served_providers(settings, ask.config.mock, now) }
+    let data = "{\"issues\":${files.keybindings().1},\"providers\":${providers.legacy},\"providerInstances\":${providers.instances}}"
+    let _ = tell.try_send(.Push { client: .None, channel: CONFIG_CHANNEL, data })
+    providers.instances.clone()
+}
+
+/// Ask the CLIs for what is missing and tell the clients. For a request that was answered already.
+fn refresh_due(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+} {
+    if ask.config.mock { return }
+    let settings = load_settings(files.home).store.saved
+    let now = now_ms()
+    let due = std.sync.Shared.with_mutex(state) { mut s => s.claim_checks(settings, now) }
+    if due.is_empty() { return }
+    check_providers(ask_registry(ask, settings), due, env_value(ask.vars, "PATH"), state)
+    std.sync.Shared.with_mutex(state) { mut s => s.checking = false }
+    let _ = tell_config(ask, files, state, tell)
+}
+
+/// `server.refreshProviders`: ask the CLIs again, of one instance or all.
+fn refresh_providers(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>, only: str) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+} {
+    let settings = load_settings(files.home).store.saved
+    if !ask.config.mock {
+        check_providers(ask_registry(ask, settings), settings.instances().filter({ i => only.is_empty() || i.id == only }), env_value(ask.vars, "PATH"), state)
+    }
+    "{\"providers\":${tell_config(ask, files, state, tell)}}"
+}

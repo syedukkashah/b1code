@@ -21,21 +21,27 @@ fn AppState.apply_keybindings_text(mut app: AppState, text: str) {
     app.keybindings = input.merge_with_default_keybindings(file.rules)
 }
 
-/// Use the bindings in `data_dir`, writing the file first if it is missing or lacks new defaults. A
+/// The text of the bindings in `data_dir`, writing the file first if it is missing or lacks new defaults. A
 /// file with problems is never written, so nothing the user typed is lost.
+fn synced_keybindings(data_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(data_dir, input.KEYBINDINGS_FILE)
+    let text = if std.sys.Fs.exists(path)? { settings_text(path)? } else { "[]" }
+    let file = input.decode_keybindings(text)
+    if file.issues.is_empty() && input.backfilled_keybindings(file.rules) is .Some(rules) {
+        text = input.encode_keybindings(rules)
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    }
+    text
+}
+
+/// Use the bindings in `data_dir`.
 fn AppState.attach_keybindings(mut app: AppState, data_dir: str) needs { std.sys.Clock, std.sys.Fs } {
     let path = std.path.join(data_dir, input.KEYBINDINGS_FILE)
     app.views.keybindings.source.path = .Some(path.clone())
     app.views.keybindings.source.checked_at = now_ms()
     try {
-        let text = if std.sys.Fs.exists(path)? { settings_text(path)? } else { "[]" }
-        let file = input.decode_keybindings(text)
-        if file.issues.is_empty() && input.backfilled_keybindings(file.rules) is .Some(rules) {
-            text = input.encode_keybindings(rules)
-            std.sys.Fs.make_dir_all(data_dir)?
-            std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
-        }
-        app.apply_keybindings_text(text)
+        app.apply_keybindings_text(synced_keybindings(data_dir)?)
         app.report_keybinding_issues()
     } catch { e => app.status = .Some("⚠ Keybindings use defaults: cannot use $path ($e)") }
 }
