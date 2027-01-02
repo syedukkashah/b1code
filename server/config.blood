@@ -41,6 +41,12 @@ struct Capabilities { repository_identity: bool }
 @derive(Eq, Show, std.Json) @std.Json(rename_all: "camelCase")
 struct Environment { environment_id: str, label: str, platform: Platform, server_version: str, capabilities: Capabilities }
 
+/// Holds the token clients connect with, unless it is on the command line.
+pub const TOKEN_VARIABLE: str = "B1CODE_AUTH_TOKEN"
+
+/// The environment for what the server starts. An agent that had the token could approve its own requests.
+fn child_env(vars: Vec<(str, str)>) -> Vec<(str, str)> { vars.filter { v => v.0.upper() != TOKEN_VARIABLE } }
+
 /// The last part of a path.
 fn base_name(path: str) -> str {
     let end = path.len()

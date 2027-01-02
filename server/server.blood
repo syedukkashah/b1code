@@ -71,7 +71,7 @@ pub fn Server.open(config: Config) -> Server needs { Sqlite, std.sys.Clock, std.
     config.make_folders() catch { e => fail DbError { message: "$e" } }
     let engine = Engine.open(config.database())?
     let environment = read_environment(config)
-    let vars = std.sys.Env.vars()
+    let vars = child_env(std.sys.Env.vars())
     let registry = if config.mock { backend.AdapterRegistry.all_fallback() } else { backend.AdapterRegistry.unchecked(read_settings(config), vars) }
     let sessions = engine.db.load_provider_sessions()?
     let s = Server { config: config.clone(), engine, environment, registry, env: git_env(vars), vars, sessions }

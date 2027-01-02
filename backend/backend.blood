@@ -285,6 +285,8 @@ pub struct AdapterRegistry {
     /// The user's settings, and the environment the CLIs get (see settings.blood).
     pub settings: CliSettings,
     priv env: Vec<(str, str)>,
+    /// Whether CLIs are always started with `env`, because it is not this process's environment.
+    priv passes_env: bool = false,
 }
 
 /// The production registry: real CLI adapters, each replaced by the fallback when

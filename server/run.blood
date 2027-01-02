@@ -11,10 +11,10 @@ fn argument(args: [str], name: str) -> Option<str> {
 
 /// Run until the sockets close. Answers the exit code.
 pub fn run_server(args: [str]) -> u8 needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, backend.AgentProcess, backend.FallbackProvider, FileCopy } {
-    let token = (argument(args, "--auth-token") ?? std.os.env("B1CODE_AUTH_TOKEN") ?? "").clone()
+    let token = (argument(args, "--auth-token") ?? std.os.env(TOKEN_VARIABLE) ?? "").clone()
     let host = (argument(args, "--host") ?? "127.0.0.1").clone()
     if host != "127.0.0.1" && host != "localhost" { return refuse("the server listens on 127.0.0.1 only") }
-    if token.len() < 16 { return refuse("the server needs a token of at least 16 characters in B1CODE_AUTH_TOKEN") }
+    if token.len() < 16 { return refuse("the server needs a token of at least 16 characters in $TOKEN_VARIABLE") }
     let home = (argument(args, "--home-dir") ?? "").clone()
     if home.is_empty() { return refuse("the server needs --home-dir") }
     let port: u16 = std.json.decode(argument(args, "--port") ?? "0") catch { _ => return refuse("--port is not a port") }

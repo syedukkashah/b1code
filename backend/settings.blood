@@ -392,7 +392,7 @@ pub fn AdapterRegistry.configured(settings: CliSettings, env: Vec<(str, str)>) -
 /// Like `configured`, without looking for the CLIs: every enabled one counts as there. Finding out
 /// takes seconds, and a turn whose CLI is missing says so itself.
 pub fn AdapterRegistry.unchecked(settings: CliSettings, env: Vec<(str, str)>) -> AdapterRegistry {
-    let r = AdapterRegistry { adapters: [], uses_clis: true, settings: settings.clone(), env: env.clone() }
+    let r = AdapterRegistry { adapters: [], uses_clis: true, settings: settings.clone(), env: env.clone(), passes_env: true }
     for instance in settings.instances() { r.set_available(instance.id, instance.config.enabled && !instance.removed) }
     r
 }
@@ -423,7 +423,7 @@ pub fn AdapterRegistry.setup(r: AdapterRegistry, instance: str, model: str) -> C
         if entry.model == model { options = entry.selections.clone() }
     }
     let changes = c.variables(kind)
-    let env: Option<Vec<str>> = if changes.is_empty() { .None } else { .Some(env_with(r.env, changes)) }
+    let env: Option<Vec<str>> = if changes.is_empty() && !r.passes_env { .None } else { .Some(env_with(r.env, changes)) }
     CliSetup {
         binary: if c.binary_path.is_empty() { default_binary(kind) } else { c.binary_path.clone() },
         env, options, args: c.extra_args(kind),
