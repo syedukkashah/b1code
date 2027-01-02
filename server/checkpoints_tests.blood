@@ -99,3 +99,35 @@ test "what a stopped git left does not block a capture" {
         assert std.sys.Fs.list(temp.path())?.len() == 1
     }
 }
+
+test "a checkpoint has the edits of files marked assume-unchanged" {
+    provide { std.sys.Host, FileCopy } {
+        let folder = std.r#test.TempDir.with_prefix("b1-checkpoint-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let temp = std.r#test.TempDir.with_prefix("b1-checkpoint-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let git = Git { cwd: folder.path(), env: git_env(std.sys.Env.vars()), temp: temp.path() }
+        let file = commit_first(git)?
+        for name in ["b.txt", "folder/a-much-longer-name.txt", "folder/a-much-longer-name2.txt"] {
+            std.sys.Fs.make_dir_all(folder.join("folder")?)?
+            std.sys.write_text(folder.join(name)?, name)?
+        }
+        let _ = git.ask(["add", "."])?
+        let index = folder.join(".git/index")?
+        for version in ["2", "4"] {
+            let _ = git.ask(["update-index", "--index-version", version.clone()])?
+            let _ = git.ask(["update-index", "--no-assume-unchanged", "a.txt"])?
+            assert sees_every_file(index, 20)
+            let _ = git.ask(["update-index", "--assume-unchanged", "a.txt"])?
+            assert !sees_every_file(index, 20)
+            std.sys.write_text(file, "edit for $version\n")?
+            git.capture(checkpoint_ref("t", 0))?
+            std.sys.write_text(file, "by the agent\n")?
+            assert git.restore(checkpoint_ref("t", 0))?
+            assert std.sys.Fs.read_text(file)? == "edit for $version\n"
+        }
+        let _ = git.ask(["update-index", "--no-assume-unchanged", "a.txt"])?
+        let _ = git.ask(["update-index", "--split-index"])?
+        assert !sees_every_file(index, 20)
+    }
+}

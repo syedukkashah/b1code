@@ -97,7 +97,8 @@ pub fn Git.capture(g: Git, ref: str) needs { std.sys.Process, std.sys.Fs, std.sy
         // The user's index knows which files did not change, so git need not read them all. The copy
         // keeps its time: git reads again what changed too close to it to tell.
         let lines = places.replace("\r", "").split("\n")
-        started = FileCopy.copy("${lines[0]}\0", "$index\0") == 1
+        let id_bytes = if lines.len() > 1 { lines[1].trim().len() / 2 } else { 0 }
+        started = FileCopy.copy("${lines[0]}\0", "$index\0") == 1 && sees_every_file(index, id_bytes)
     }
     if has_head && !started { let _ = g.ask_with(["read-tree", "HEAD"], env, GIT_NS)? }
     let quiet: Vec<str> = ["-c", "core.fsmonitor=false", "-c", "core.splitIndex=false", "-c", "core.untrackedCache=false"]
@@ -107,6 +108,45 @@ pub fn Git.capture(g: Git, ref: str) needs { std.sys.Process, std.sys.Fs, std.sy
     let tree = g.ask_with(["write-tree"], env, GIT_NS)?.trim().clone()
     let commit = g.ask_with(["commit-tree", tree, "-m", "t3 checkpoint ref=$ref"], env, GIT_NS)?.trim().clone()
     let _ = g.ask(["update-ref", ref.clone(), commit])?
+}
+
+/// Whether git looks at every file when it adds to the index at `path`, as far as can be told. Of a file
+/// marked `assume-unchanged` it would take the old text. `id_bytes` is the size of an object id.
+/// The format is in git's `Documentation/gitformat-index.txt`.
+fn sees_every_file(path: str, id_bytes: u64) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { _ => return false }
+    index_sees_every_file(data.view_of(), id_bytes)
+}
+
+fn index_sees_every_file(data: [u8], id_bytes: u64) -> bool {
+    if data.len() < 12 + id_bytes || !(id_bytes == 20 || id_bytes == 32) { return false }
+    let version = big_endian(data, 4)
+    if big_endian(data, 0) != 0x44495243 || version < 2 || version > 4 { return false }
+    let end = data.len() - id_bytes
+    let at: u64 = 12
+    for _ in 0..big_endian(data, 8) {
+        let flags = at + 40 + id_bytes
+        if flags + 2 > end || data[flags] & 0x80 != 0 { return false }
+        let name = flags + if data[flags] & 0x40 != 0 { 4 } else { 2 }
+        if version == 4 {
+            // How much of the name before this one to drop, in 7 bits a byte.
+            while name < end && data[name] & 0x80 != 0 { name += 1 }
+            name += 1
+        }
+        while name < end && data[name] != 0 { name += 1 }
+        if name >= end { return false }
+        at = if version == 4 { name + 1 } else { at + (name - at + 8) / 8 * 8 }
+    }
+    while at + 8 <= end {
+        // "link": the other entries are in a shared index.
+        if big_endian(data, at) == 0x6c696e6b { return false }
+        at += 8 + big_endian(data, at + 4)
+    }
+    at == end
+}
+
+fn big_endian(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() << 24 | data[at + 1].to_u64() << 16 | data[at + 2].to_u64() << 8 | data[at + 3].to_u64()
 }
 
 fn remove_file(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { _ => () } }
