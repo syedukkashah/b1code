@@ -82,11 +82,24 @@ test "a client that continues from a snapshot matches the server" {
 
 test "a revert keeps the prompts that started the kept turns" {
     let p = seeded()?
-    for json in [start("u1"), session("running", "\"turn1\""), checkpoint("turn1", 1), start("refused"), start("u2"), session("running", "\"turn2\""), checkpoint("turn2", 2),
-        start("u3"), session("running", "\"turn3\""), checkpoint("turn3", 3), "{\"type\":\"thread.revert.complete\",\"threadId\":\"t1\",\"turnCount\":2,\"createdAt\":\"$T2\"}"] {
+    for json in [start("u1"), session("running", "\"turn1\""), checkpoint("turn1", 1), start("refused").replace(T1, T2), start("u2").replace(T1, T2), session("running", "\"turn2\""), checkpoint("turn2", 2),
+        start("u3").replace(T1, T2), session("running", "\"turn3\""), checkpoint("turn3", 3), "{\"type\":\"thread.revert.complete\",\"threadId\":\"t1\",\"turnCount\":2,\"createdAt\":\"$T2\"}"] {
         assert run(mut p, json, T1)? == "ok"
     }
     assert p.model.threads[0].messages.map({ m => m.id.clone() }) == ["u1", "u2"]
+}
+
+test "a revert keeps the history from before the first checkpoint" {
+    let p = seeded()?
+    let old = "{\"type\":\"thread.message.assistant.delta\",\"threadId\":\"t1\",\"messageId\":\"old-a\",\"delta\":\"x\",\"turnId\":\"old\",\"createdAt\":\"$T0\"}"
+    for json in [start("old-q").replace(T1, T0), old, start("u1"), session("running", "\"turn1\""), checkpoint("turn1", 1), start("u2").replace(T1, T2), session("running", "\"turn2\""), checkpoint("turn2", 2)] {
+        assert run(mut p, json, T1)? == "ok"
+    }
+    let revert = "{\"type\":\"thread.revert.complete\",\"threadId\":\"t1\",\"turnCount\":1,\"createdAt\":\"$T2\"}"
+    assert run(mut p, revert, T2)? == "ok"
+    assert p.model.threads[0].messages.map({ m => m.id.clone() }) == ["old-a", "old-q", "u1"]
+    assert run(mut p, revert.replace("\"turnCount\":1", "\"turnCount\":0"), T2)? == "ok"
+    assert p.model.threads[0].messages.map({ m => m.id.clone() }) == ["old-a", "old-q"]
 }
 
 test "commands are refused with t1code's words" {

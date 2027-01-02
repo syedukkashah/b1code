@@ -337,23 +337,63 @@ fn Projection.apply_message(mut p: Projection, index: u64, x: ThreadMessageSent)
 /// Whether an entry stays: it has no turn, or a kept one.
 fn belongs(turn_id: Option<str>, kept: Vec<str>) -> bool { if turn_id is .Some(id) { kept.contains(id) } else { true } }
 
-/// Keep `count` turns and what belongs to them.
+/// Where the messages of the first turn with a checkpoint begin: what is before has no checkpoints, as in
+/// threads taken over from an older b1code.
+fn Projection.first_recorded(p: Projection, index: u64) -> u64 {
+    let first: Option<u64> = .None
+    let count: u64 = 0
+    for i in 0..p.turns[index].turns.len() {
+        let .Some(c) = p.turns[index].turns[i].checkpoint else { continue }
+        if first.is_none() || c.count < count {
+            first = .Some(i)
+            count = c.count
+        }
+    }
+    let .Some(t) = first else { return 0 }
+    let turn = p.turns[index].turns[t]
+    if turn.pending_message_id is .Some(id) && p.model.threads[index].message_index(id) is .Some(at) { return at }
+    let messages = p.model.threads[index].messages
+    messages.find_index({ m => m.created_at >= turn.requested_at || m.turn_id == .Some(turn.turn_id.clone()) }) ?? messages.len()
+}
+
+/// Keep `count` turns and what belongs to them. Unlike in t1code, what came before the first turn with a
+/// checkpoint stays too: no revert can go back behind it.
 ///
 /// A snapshot does not say which prompt started a turn, so a client that continued from one can only
 /// guess here: after a revert it must ask for a new snapshot.
 fn Projection.revert(mut p: Projection, index: u64, count: u64) {
-    let kept: Vec<Turn> = p.turns[index].turns.filter { t => if t.checkpoint is .Some(c) { c.count <= count } else { false } }
+    let start = p.first_recorded(index)
+    let recorded: Vec<str> = []
+    for turn in p.turns[index].turns { if turn.checkpoint.is_some() { recorded.push(turn.turn_id.clone()) } }
+    // What a turn with a checkpoint wrote can sort before its prompt, if both have the same time.
+    let all: Vec<Message> = p.model.threads[index].messages.clone()
+    let history: Vec<bool> = []
+    let old: Vec<str> = []
+    for i in 0..all.len() {
+        let before = i < start && !(all[i].turn_id.is_some() && belongs(all[i].turn_id, recorded))
+        history.push(before)
+        if before && all[i].turn_id is .Some(id) && !old.contains(id) { old.push(id.clone()) }
+    }
+    let kept: Vec<Turn> = p.turns[index].turns.filter { t => if t.checkpoint is .Some(c) { c.count <= count } else { old.contains(t.turn_id) } }
     let ids: Vec<str> = kept.map { t => t.turn_id.clone() }
+    for id in old { if !ids.contains(id) { ids.push(id.clone()) } }
     let own: Vec<str> = []
     for turn in kept {
         if turn.pending_message_id is .Some(id) { own.push(id.clone()) }
         if turn.assistant_message_id is .Some(id) { own.push(id.clone()) }
     }
-    let keep: Vec<bool> = p.model.threads[index].messages.map { m => m.role == .System || own.contains(m.id) || (m.turn_id.is_some() && belongs(m.turn_id, ids)) }
-    keep_oldest(p.model.threads[index].messages, mut keep, .User, ids, count)
-    keep_oldest(p.model.threads[index].messages, mut keep, .Assistant, ids, count)
+    let rest: Vec<Message> = []
+    for i in 0..all.len() { if !history[i] { rest.push(all[i].clone()) } }
+    let keep: Vec<bool> = rest.map { m => m.role == .System || own.contains(m.id) || (m.turn_id.is_some() && belongs(m.turn_id, ids)) }
+    keep_oldest(rest, mut keep, .User, ids, count)
+    keep_oldest(rest, mut keep, .Assistant, ids, count)
     let messages: Vec<Message> = []
-    for i in 0..keep.len() { if keep[i] { messages.push(p.model.threads[index].messages[i].clone()) } }
+    let next: u64 = 0
+    for i in 0..all.len() {
+        if history[i] { messages.push(all[i].clone()); continue }
+        if keep[next] { messages.push(all[i].clone()) }
+        next += 1
+    }
     p.model.threads[index].messages = messages
     p.model.threads[index].activities.retain { a => belongs(a.turn_id, ids) }
     p.model.threads[index].proposed_plans.retain { plan => belongs(plan.turn_id, ids) }
