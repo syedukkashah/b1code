@@ -94,12 +94,14 @@ test "a turn runs, asks and ends, and the next one continues its session" {
         assert r.send(answer) == ""
         assert r.kinds() == ["tool.completed", "approval.requested", "approval.resolved", "provider.approval.respond.failed"]
 
-        // A second prompt waits until the first turn has ended.
+        // A second prompt waits until the first turn has ended, and goes to the same process.
         assert r.turn("m2", "") == ""
         assert r.started().is_none()
         r.event(turn, .Completed)
         let .Some((second, _, _)) = r.started() else { assert false; return }
+        r.event(second, .TurnBegan)
         assert r.thread().session is .Some(session) && session.status == .Running && session.active_turn_id == .Some(second.clone())
+        assert r.server.live.len() == 1
 
         // A buffered message shows when it is done. Marked messages are split where the provider says so.
         r.event(second, .MessageStarted("x1"))
@@ -109,13 +111,14 @@ test "a turn runs, asks and ends, and the next one continues its session" {
         r.event(second, .MessageEnded)
         r.event(second, .MessageStarted("x1"))
         r.event(second, .AssistantDelta("Again"))
+        r.report(.Event { session: r.session(), event: .Usage(backend.TokenUsage { counts: [("usedTokens", 5)] }) })
         r.event(second, .Failed("no luck"))
         let said = r.thread().messages[3..].to_vec()
         assert said.map({ m => m.text.clone() }) == ["Bye", "Again"]
         assert said[0].id == "assistant:x1" && said[1].id == "assistant:x1:$second"
         let notes = r.thread().activities[4..].to_vec()
-        assert notes.map({ a => a.kind.clone() }) == ["tool.started", "runtime.error"]
-        assert notes[0].summary == "Ran command started"
+        assert notes.map({ a => a.kind.clone() }) == ["tool.started", "context-window.updated", "runtime.error"]
+        assert notes[0].summary == "Ran command started" && notes[1].payload == "{\"usedTokens\":5}"
         assert r.thread().session is .Some(session) && session.status == .Error && session.last_error == .Some("no luck")
 
         // The process ends; the next turn starts another that continues the session.
@@ -265,6 +268,7 @@ test "files are recorded turn by turn" {
         let .Some((turn, _, _)) = r.started() else { assert false; return }
         r.server.orders.clear()
         r.ready("codex-1")
+        let session = r.session()
 
         // A stop ends the turn for the clients; its files are recorded once the provider has stopped it.
         assert r.send("{\"type\":\"thread.turn.interrupt\",\"threadId\":\"t1\",\"createdAt\":\"$AT\"}") == ""
@@ -279,7 +283,10 @@ test "files are recorded turn by turn" {
         r.report(.Captured { turn_id: turn.clone(), ref, files: [contract.CheckpointFile { path: "a", kind: "modified", additions: 1, deletions: 0 }], problem: .None })
         assert r.thread().checkpoints[0].checkpoint_turn_count == 1 && r.thread().checkpoints[0].status == .Missing
 
+        // The next one goes to the same process, which has the files before it already.
         let .Some((second, _, _)) = r.started() else { assert false; return }
+        assert r.server.orders[1].news is .Turn { baseline, .. } && baseline.is_none()
+        assert r.session() == session
         r.server.orders.clear()
         r.server.jobs.clear()
         r.event(second, .Completed)

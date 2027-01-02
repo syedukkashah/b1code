@@ -3,7 +3,7 @@
 // comes back to the engine as `Inbound`.
 namespace server
 
-/// A provider session for a single turn.
+/// A provider session to keep until it is told to end, or for a single turn.
 pub struct SessionJob {
     pub session: str,
     pub adapter: backend.ProviderAdapter,
@@ -114,6 +114,28 @@ fn Desk.leave(mut d: Desk, session: str) {
     station.release()
 }
 
+/// Gives a session that stays its orders.
+layer MailDesk(
+    news: std.sync.Channel<SessionNews>,
+    mail: view std.sync.Mutex<Mail>,
+    reports: std.sync.Channel<Inbound>,
+): backend.SessionDesk needs { FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn next(wait: bool) -> backend.SessionOrder {
+        let found = mail.with { mut m => m.next() }
+        if found.is_none() { found = read_news(news, if wait { IDLE_WAIT_NS } else { 0 }) }
+        match move found {
+            .Some(.Turn { turn_id, request, baseline }) => {
+                record_baseline(baseline, turn_id, reports)
+                .Turn { turn_id, request }
+            }
+            .Some(.Stop) => .Interrupt
+            .Some(.Rollback { turns }) => .Rollback { turns }
+            .Some(.End) => .End
+            _ => .Nothing
+        }
+    }
+}
+
 /// The channel takes any number of reports. It is closed only when the server quits.
 fn report(reports: std.sync.Channel<Inbound>, move what: JobReport) { let _ = reports.try_send(.Job(what)) }
 
@@ -133,7 +155,12 @@ fn run_session(job: SessionJob, desk: view std.sync.Mutex<Desk>, reports: std.sy
     defer { let _ = std.sync.Mutex.into_inner(move mail) }
     desk.with { mut d => d.enter(job.session, news.sink()) }
     defer desk.with { mut d => d.leave(job.session) }
-    if (try news.recv()) is .Ok(.Turn { turn_id, request, baseline }) {
+    let problem: Option<str> = .None
+    if job.adapter.keeps_session() {
+        problem = provide { MailDesk(news, mail, reports), MailApprovals(news, mail, true) } {
+            job.adapter.hold(job.first, job.session) { event => report(reports, .Event { session: job.session.clone(), event: event.clone() }) }
+        }
+    } else if (try news.recv()) is .Ok(.Turn { turn_id, request, baseline }) {
         record_baseline(baseline, turn_id, reports)
         // The first arm to end cancels the other; cancelling the first aborts the provider's process.
         race {
@@ -141,7 +168,7 @@ fn run_session(job: SessionJob, desk: view std.sync.Mutex<Desk>, reports: std.sy
             wait_for_stop(news, mail),
         }
     }
-    report(reports, .SessionOver { session: job.session.clone(), problem: .None })
+    report(reports, .SessionOver { session: job.session.clone(), problem })
 }
 
 fn run_once(job: SessionJob, turn_id: str, request: backend.TurnRequest, news: std.sync.Channel<SessionNews>, mail: view std.sync.Mutex<Mail>, reports: std.sync.Channel<Inbound>) needs {

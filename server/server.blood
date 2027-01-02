@@ -62,6 +62,8 @@ pub struct Server {
     priv live: Vec<LiveSession> = [],
     /// The threads whose files are being put back.
     priv reverting: Vec<str> = [],
+    /// Stays when a batch is taken back: an entry too many does no harm.
+    priv launches: Vec<Launch> = [],
     /// What to start and to tell running turns once the batch is stored.
     pub jobs: Vec<Job> = [],
     pub orders: Vec<Order> = [],

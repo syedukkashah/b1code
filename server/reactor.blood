@@ -148,6 +148,8 @@ fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) ne
         resume: row.resume_id(), setup: .Some(s.cli_setup(start, selection, kind, instance, model)), images,
     }
     let streaming = start.assistant_delivery_mode is .Some(mode) && mode == "streaming"
+    let held = s.held_session(thread.id)
+    if held is .Some(l) && !s.takes(l, instance, request) { held = .None }
     s.name_thread(thread, message, cwd)
     s.keep_session(row)
     if start.source_proposed_plan is .Some(plan) { s.mark_implemented(plan, thread.id) }
@@ -155,10 +157,15 @@ fn Server.start_turn(mut s: Server, start: contract.ThreadTurnStartRequested) ne
         thread_id: thread.id.clone(), status: .Running, provider_name: .Some(kind.id()), provider_instance_id: .Some(instance.clone()),
         runtime_mode: thread.runtime_mode, active_turn_id: .Some(turn_id.clone()), last_error: .None, updated_at: now,
     })
+    // The files before this turn were recorded after the one before it, as far as this server knows.
     let turn_count = latest_checkpoint(thread)
     let baseline: Option<Baseline> = .None
-    if is_repository(cwd) { baseline = .Some(Baseline { git: s.git(cwd), ref: checkpoint_ref(thread.id, turn_count) }) }
-    let session = s.start_session(thread.id, instance, request)
+    if (turn_count == 0 || held.is_none()) && is_repository(cwd) { baseline = .Some(Baseline { git: s.git(cwd), ref: checkpoint_ref(thread.id, turn_count) }) }
+    let session = if held is .Some(l) { s.live[l].session.clone() } else {
+        // A CLI with other settings has to go first.
+        s.end_sessions(thread.id)
+        s.start_session(thread.id, instance, request)
+    }
     s.turns.push(RunningTurn { session: session.clone(), thread_id: thread.id.clone(), turn_id: turn_id.clone(), streaming })
     s.order(session, .Turn { turn_id, request, baseline })
 }

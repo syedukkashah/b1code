@@ -1,7 +1,8 @@
 // The provider sessions that run, and the turns in them.
 // After t1code `apps/server/src/orchestration/Layers/{ProviderCommandReactor,ProviderRuntimeIngestion,CheckpointReactor}.ts`.
 //
-// A session runs once for each turn and continues the thread's provider session.
+// The CLIs of Codex and Claude stay for all turns of a thread, as in t1code; the others run once for each
+// turn and continue the thread's provider session.
 namespace server
 
 const OVER_WITHOUT_REASON: str = "The provider process ended."
@@ -13,6 +14,14 @@ struct LiveSession {
     adapter: backend.ProviderAdapter,
     /// It was told to end, so nothing new goes to it.
     ending: bool = false,
+}
+
+/// What a session's CLI was started with, for `ProviderAdapter.fits`.
+struct Launch { session: str, first: backend.TurnRequest }
+
+/// The session that can take the thread's next prompt.
+fn Server.held_session(s: Server, thread_id: str) -> Option<u64> {
+    s.live.find_index { l => l.thread_id == thread_id && !l.ending && l.adapter.keeps_session() }
 }
 
 /// The turn that clients see running.
@@ -27,6 +36,7 @@ fn Server.start_session(mut s: Server, thread_id: str, instance: str, request: b
     first.prompt = ""
     first.images = []
     s.live.push(LiveSession { session: session.clone(), thread_id: thread_id.clone(), instance: instance.clone(), adapter })
+    s.launches.push(Launch { session: session.clone(), first: first.clone() })
     s.jobs.push(.Session(SessionJob { session: session.clone(), adapter, first }))
     session
 }
@@ -39,6 +49,13 @@ fn Server.end_sessions(mut s: Server, thread_id: str) {
     }
 }
 
+/// Whether the session at `i` can run a turn with these settings.
+fn Server.takes(s: Server, i: u64, instance: str, request: backend.TurnRequest) -> bool {
+    if s.live[i].instance != instance { return false }
+    let .Some(k) = s.launches.find_index({ l => l.session == s.live[i].session }) else { return false }
+    s.live[i].adapter.fits(s.launches[k].first, request)
+}
+
 /// What a session told.
 fn Server.take_news(mut s: Server, session: str, event: backend.ProviderEvent) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let .Some(l) = s.live.find_index({ l => l.session == session }) else { return }
@@ -46,6 +63,7 @@ fn Server.take_news(mut s: Server, session: str, event: backend.ProviderEvent) n
     match event {
         .OfTurn { turn_id, event: inner } => {
             let about = inner.view()
+            if about is .TurnBegan { return s.begin_turn(l, turn_id) }
             if s.turns.find_index({ t => t.turn_id == turn_id }) is .Some(i) {
                 if !s.turns[i].finished { s.take_event(i, about) }
                 if about is .Completed | .Failed(_) | .Interrupted | .TurnJoined { s.turn_over(i) }
@@ -60,8 +78,32 @@ fn Server.take_news(mut s: Server, session: str, event: backend.ProviderEvent) n
             row.last_seen_at = now_iso()
             s.keep_session(row)
         }
+        .Usage(usage) => {
+            let turn: Option<str> = if s.active_index(thread_id) is .Some(i) { .Some(s.turns[i].turn_id.clone()) } else { .None }
+            s.note(thread_id, turn, "info", "context-window.updated", "Context window updated", usage.to_json())
+        }
         .Activity { tone, summary } => s.note_activity(thread_id, .None, tone, summary)
         _ => ()
+    }
+}
+
+/// The provider began a turn: one that runs already for the clients, or one of its own.
+fn Server.begin_turn(mut s: Server, l: u64, turn_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    if s.live[l].ending || s.turns.any({ t => t.turn_id == turn_id }) { return }
+    let (session, thread_id) = (s.live[l].session.clone(), s.live[l].thread_id.clone())
+    s.turns.push(RunningTurn { session, thread_id: thread_id.clone(), turn_id: turn_id.clone(), streaming: false })
+    if s.thread_session(thread_id) is .Some(old) {
+        let next = old.clone()
+        next.status = .Running
+        next.active_turn_id = .Some(turn_id.clone())
+        next.last_error = .None
+        s.set_session(next)
+    }
+    if s.sessions.find_index({ row => row.thread_id == thread_id }) is .Some(at) {
+        let row = s.sessions[at].clone()
+        row.status = "running"
+        row.payload.active_turn_id = .Some(turn_id.clone())
+        s.keep_session(row)
     }
 }
 
@@ -104,6 +146,7 @@ fn Server.recorded(mut s: Server, turn_id: str) needs { Sqlite, std.sys.Clock, s
 fn Server.session_over(mut s: Server, session: str, problem: Option<str>) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let .Some(l) = s.live.find_index({ l => l.session == session }) else { return }
     let gone = s.live.remove(l) catch { _ => return }
+    s.launches.retain { x => x.session != session }
     let reason = if problem is .Some(known) { known.clone() } else { OVER_WITHOUT_REASON.clone() }
     for i in 0..s.turns.len() {
         if s.turns[i].session != session || s.turns[i].over { continue }
