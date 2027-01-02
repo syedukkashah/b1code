@@ -211,12 +211,12 @@ test "prompts that waited when the server stopped are reported once" {
         r.event(turn, .Completed)
         r.report(.Ended { turn_id: turn })
         // The second turn runs now, and two prompts wait.
-        assert r.server.engine.db.unstarted("t1")? == ["m3", "m4"]
+        assert r.server.engine.db.load_provider_sessions()?[0].payload.unsent == ["m3", "m4"]
         r.server.engine.db.close()
         for _ in 0..2 {
             let again = Rig { server: Server.open(r.server.config)? }
             assert again.kinds().filter({ kind => kind == "provider.turn.start.failed" }).len() == 2
-            assert again.server.engine.db.unstarted("t1")?.is_empty()
+            assert again.server.engine.db.load_provider_sessions()?[0].payload.unsent.is_empty()
             assert again.thread().session is .Some(session) && session.status == .Interrupted
             again.server.engine.db.close()
         }

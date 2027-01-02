@@ -55,15 +55,27 @@ fn Server.react(mut s: Server, event: contract.Event) needs { Sqlite, std.sys.Cl
 /// Start the thread's oldest waiting turn, unless something of the thread is still at work.
 fn Server.start_waiting(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     while s.running_index(thread_id).is_none() && !s.reverting.contains(thread_id) {
-        let .Some(i) = s.waiting.find_index({ x => x.thread_id == thread_id }) else { return }
+        let .Some(i) = s.waiting.find_index({ x => x.thread_id == thread_id }) else { break }
         let start = s.waiting.remove(i) catch { _ => return }
         try { s.start_turn(start)? } catch { TurnRefused { detail } => s.start_failed(thread_id, detail) }
     }
+    s.keep_unsent(thread_id)
 }
 
-/// `Db.unstarted` knows from this entry that the thread's oldest waiting prompt is done with.
 fn Server.start_failed(mut s: Server, thread_id: str, detail: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
     s.note(thread_id, .None, "error", "provider.turn.start.failed", "Provider turn start failed", std.json.encode(Detail { detail: detail.clone() }))
+}
+
+/// Keep in the database which prompts no turn has begun for, so that a server that starts after a crash can
+/// tell the user.
+fn Server.keep_unsent(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock } {
+    let unsent: Vec<str> = []
+    for w in s.waiting { if w.thread_id == thread_id { unsent.push(w.message_id.clone()) } }
+    let .Some(i) = s.sessions.find_index({ row => row.thread_id == thread_id }) else { return }
+    if s.sessions[i].payload.unsent == unsent { return }
+    let row = s.sessions[i].clone()
+    row.payload.unsent = unsent
+    s.keep_session(row)
 }
 
 /// The provider a model belongs to, as far as its name tells.

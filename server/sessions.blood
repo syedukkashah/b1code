@@ -12,6 +12,8 @@ pub struct SessionPayload {
     @std.Json(raw, omit_empty) pub provider_options: str = "",
     /// The server that runs its turns; see owner.blood.
     @std.Json(omit_empty) pub server: str = "",
+    /// The messages of prompts that no turn has begun for.
+    @std.Json(omit_empty) pub unsent: Vec<str> = [],
     @std.Json(omit_empty) pub last_runtime_event: Option<str> = .None,
     @std.Json(omit_empty) pub last_runtime_event_at: Option<str> = .None,
 }

@@ -75,29 +75,6 @@ pub fn Db.events_after(mut db: Db, sequence: u64, limit: u64) -> Vec<contract.Ev
     events
 }
 
-/// The prompts of a thread that were asked for, but neither started nor refused, oldest first. Replays what
-/// `Server.react` and `Server.start_waiting` do with the events.
-fn Db.unstarted(mut db: Db, thread_id: str) -> Vec<str> needs { Sqlite } fails { DbError } {
-    let s = db.statement("SELECT event_type, payload_json FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ? AND (event_type IN ('thread.turn-start-requested', 'thread.session-set', 'thread.session-stop-requested') OR (event_type = 'thread.activity-appended' AND payload_json LIKE '%provider.turn.start.failed%')) ORDER BY sequence ASC")?
-    s.text(1, thread_id)
-    let waiting: Vec<str> = []
-    let turn: Option<str> = .None
-    while db.next(s)? {
-        let payload = contract.decode_payload(s.get(0), s.get(1)) catch { _ => continue }
-        match payload {
-            .Some(.ThreadTurnStartRequested(x)) => waiting.push(x.message_id.clone())
-            .Some(.ThreadSessionStopRequested(_)) => waiting.clear()
-            .Some(.ThreadActivityAppended(_)) => { let _ = waiting.remove(0) catch { _ => "" } }
-            .Some(.ThreadSessionSet(x)) => {
-                if x.session.active_turn_id.is_some() && x.session.active_turn_id != turn { let _ = waiting.remove(0) catch { _ => "" } }
-                turn = x.session.active_turn_id.clone()
-            }
-            _ => ()
-        }
-    }
-    waiting
-}
-
 pub fn Db.last_sequence(mut db: Db) -> u64 needs { Sqlite } fails { DbError } {
     let s = db.statement("SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events")?
     let last = if db.next(s)? { s.get_int(0) } else { 0 }
