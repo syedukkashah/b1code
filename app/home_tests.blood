@@ -1,0 +1,187 @@
+namespace app
+
+/// The server's side, and the app connected to it.
+struct HomeRig { server: FeedRig, app: AppState }
+
+/// An app in `dir` whose server has the project `p1` in `/one` with the thread `t1`.
+fn home_rig(dir: str) -> HomeRig needs { std.sys.Clock, std.sys.Fs } {
+    let r = HomeRig { server: feed_rig(), app: home_app(backend.AdapterRegistry.all_fallback(), "/one", dir, "c") }
+    r.app.apply_home(.Online)
+    r.reload()
+    r
+}
+
+/// Have the app take in a snapshot.
+fn HomeRig.reload(mut r: HomeRig) needs { std.sys.Clock, std.sys.Fs } {
+    r.server.feed = HomeFeed { images: "" }
+    let asked = r.server.feed.receive("{\"type\":\"push\",\"channel\":\"server.welcome\",\"data\":{}}") ?? ""
+    let request: std.json.Value = std.json.Value.parse(asked) catch { _ => .Null }
+    let id: u64 = std.json.decode(payload_text(request, "id")) catch { _ => 0u64 }
+    let _ = r.server.feed.receive(r.server.snapshot(id))
+    r.take()
+}
+
+fn HomeRig.take(mut r: HomeRig) needs { std.sys.Clock, std.sys.Fs } {
+    r.server.feed.flush()
+    for news in move std.mem.replace(mut r.server.feed.news, []) { r.app.apply_home(news) }
+}
+
+/// Carry out what the app sent, tell it so, and pass the events on. Returns the commands' types.
+fn HomeRig.serve(mut r: HomeRig) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    let types: Vec<str> = []
+    for job in move std.mem.replace(mut r.app.home.jobs, []) {
+        let .Command { id, text } = job else { continue }
+        let command: std.json.Value = std.json.Value.parse(text) catch { _ => .Null }
+        types.push(payload_text(command, "type"))
+        r.server.push(text)
+        r.app.apply_home(.Done { command: id, problem: .None })
+    }
+    r.take()
+    types
+}
+
+fn HomeRig.run(mut r: HomeRig, command: str) needs { std.sys.Clock, std.sys.Fs } {
+    r.server.push(command)
+    r.take()
+}
+
+test "the app opens the current folder once its server answers, and not before" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = home_app(backend.AdapterRegistry.all_fallback(), "/two", dir.path(), "c")
+        app.composer = "too early"
+        app.submit_composer()
+        assert app.composer == "too early" && app.home.jobs.is_empty()
+        assert (app.status ?? "").contains("not ready")
+        let r = home_rig(dir.path())
+        assert r.app.selected_project == Option.Some("p1".clone()) && r.app.selected_thread == Option.Some("t1".clone())
+        assert r.app.home.jobs.is_empty()
+    }
+}
+
+test "a prompt goes to the server with its modes, and shows at once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = home_rig(dir.path())
+        r.app.composer = "explain this"
+        r.app.submit_composer()
+        assert r.app.composer.is_empty() && r.app.is_streaming()
+        assert r.app.active_thread() is .Some(t) && t.messages.len() == 1
+        let types = r.serve()
+        assert types[types.len() - 2..] == ["thread.runtime-mode.set", "thread.turn.start"]
+        assert r.app.home.sent.is_empty()
+        // The same message, not a second one.
+        r.run(feed_session("running", "\"turn1\""))
+        assert r.app.active_thread() is .Some(t) && t.messages.len() == 1
+        // During the turn another prompt is sent, not queued.
+        r.app.composer = "and this"
+        r.app.submit_composer()
+        assert r.app.work.queued.is_empty() && r.serve().contains("thread.turn.start")
+        assert r.app.active_thread() is .Some(t) && t.messages.len() == 2
+        r.run(feed_session("ready", "null"))
+        assert !r.app.is_streaming()
+    }
+}
+
+test "a refused prompt comes back to the composer and the server's state is asked for" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = home_rig(dir.path())
+        r.app.composer = "explain this"
+        r.app.submit_composer()
+        let start = ""
+        for sent in r.app.home.sent { if sent.draft.is_some() { start = sent.id.clone() } }
+        r.app.home.jobs = []
+        r.app.composer = "typed since"
+        r.app.apply_home(.Done { command: start, problem: .Some("no such model") })
+        assert r.app.composer == "explain this\n\ntyped since"
+        assert (r.app.status ?? "").contains("no such model")
+        assert r.app.home.jobs.any { j => j is .Refresh }
+        r.app.home.sent = []
+        r.reload()
+        assert !r.app.is_streaming()
+    }
+}
+
+test "a request shows once, its answer goes to the server, and a settled one goes away" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = home_rig(dir.path())
+        r.run(feed_session("running", "\"turn1\""))
+        let asks = feed_activity("a1", "approval.requested", "{\"requestId\":\"r1\",\"requestKind\":\"command\",\"detail\":\"rm x\"}")
+        r.run(asks)
+        assert r.app.approval is .Some(a) && a.id == "r1" && a.thread_id == "t1"
+        // Another change of the thread does not bring it a second time.
+        r.run(feed_activity("a2", "tool.completed", "{}"))
+        assert r.app.work.approvals.is_empty()
+        r.app.approval_answer = .Some(ApprovalAnswer { turn_id: "turn1", id: "r1", decision: .Accept })
+        r.app.approval = .None
+        r.app.answer_home()
+        assert r.app.home.jobs.len() == 1
+        assert r.app.home.jobs[0] is .Command { text, .. } && text.contains("thread.approval.respond") && text.contains("\"r1\"") && text.contains("\"accept\"")
+        r.run(feed_activity("a3", "approval.resolved", "{\"requestId\":\"r1\"}"))
+        assert r.app.approval.is_none() && r.app.home.asked.is_empty() && r.app.home.answered.is_empty()
+        // One that somebody else answered.
+        r.run(asks.replace("r1", "r2").replace("\"a1\"", "\"a4\""))
+        assert r.app.approval.is_some()
+        r.run(feed_activity("a5", "approval.resolved", "{\"requestId\":\"r2\"}"))
+        assert r.app.approval.is_none()
+    }
+}
+
+test "archived projects stay archived over a restart, and those of the old log are taken over" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = home_rig(dir.path())
+        r.app.dispatch(.ProjectArchive { project_id: "p1" })
+        assert r.app.home.jobs.is_empty()
+        r.app.save_notes()
+        // A change of the project on the server keeps it so.
+        r.run("{\"type\":\"project.meta.update\",\"projectId\":\"p1\",\"title\":\"Renamed\"}")
+        assert r.app.engine.model().projects[0].archived && r.app.engine.model().projects[0].title == "Renamed"
+        let again = home_app(backend.AdapterRegistry.all_fallback(), "/elsewhere", dir.path(), "c")
+        assert again.home.notes.archivedProjects == ["p1"]
+
+        let old = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move old)
+        let engine = orchestration.Engine.new()
+        let _ = engine.dispatch(.ProjectCreate { project_id: "p7", title: "Old", workspace_root: "/old" }, 1)?
+        let _ = engine.dispatch(.ProjectArchive { project_id: "p7" }, 2)?
+        let log = ""
+        for event in engine.events() { log.push("${orchestration.encode_event(event)}\n") }
+        std.sys.Fs.write(std.path.join(old.path(), LOG_FILE), std.bytes.of_str(log))?
+        assert read_notes(old.path()).archivedProjects == ["p7"]
+    }
+}
+
+test "what happens while another server is shown is asked for afterwards" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = home_rig(dir.path())
+        r.app.connect_server(a_server())
+        r.run("{\"type\":\"project.meta.update\",\"projectId\":\"p1\",\"title\":\"Renamed\"}")
+        assert r.app.engine.model().projects.is_empty()
+        r.app.disconnect_server()
+        assert r.app.home.jobs.any { j => j is .Refresh }
+        r.app.home.jobs = []
+        r.reload()
+        assert r.app.engine.model().projects[0].title == "Renamed"
+    }
+}
+
+test "a thread's diffs are those of its old turns and then of the server's checkpoints" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = home_rig(dir.path())
+        r.app.diff.checkpoints = [RemoteCheckpoint { thread_id: "t1", turn_id: "u1", count: 1 }, RemoteCheckpoint { thread_id: "t2", turn_id: "x", count: 1 }]
+        let turns = r.app.diff_turns()
+        assert turns == [DiffTurn { turn_id: "u1", from: server.checkpoint_ref("t1", 0), to: server.checkpoint_ref("t1", 1) }]
+    }
+}

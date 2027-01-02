@@ -57,7 +57,10 @@ pub fn run_interactive() -> u8 needs {
 } {
     let settings = load_settings(input.resolve_tui_paths_from_process().home_dir)
     let registry = registry_from_env(settings.store.saved)
-    let app = if env_or("B1CODE_MOCK", "") == "1" { demo_app(registry.clone()) } else { saved_app(registry.clone()) }
+    let demo = env_or("B1CODE_MOCK", "") == "1"
+    let home_dir = input.resolve_tui_paths_from_process().home_dir
+    let here = std.path.resolve(".") catch { _ => "." }
+    let app = if demo { demo_app(registry.clone()) } else { home_app(registry.clone(), here, home_dir, unique_id()) }
     app.attach_settings(settings)
     app.attach_servers(input.resolve_tui_paths_from_process().home_dir, unique_id())
     app.attach_unread(input.resolve_tui_paths_from_process().home_dir)
@@ -96,7 +99,7 @@ pub fn run_interactive() -> u8 needs {
     let changed = std.sync.Channel.new<backend.AdapterRegistry>(0)
     defer std.sync.Channel.release(move changed)
 
-    let snapshots = snapshot_setup(projects, input.resolve_tui_paths_from_process().home_dir, app.store.is_some())
+    let snapshots = snapshot_setup(projects, input.resolve_tui_paths_from_process().home_dir, app.is_kept())
     app.attach_diff_prefs(input.resolve_tui_paths_from_process().home_dir)
     let diff_jobs = std.sync.Channel.new<DiffJob>(0)
     defer std.sync.Channel.release(move diff_jobs)
@@ -141,13 +144,31 @@ pub fn run_interactive() -> u8 needs {
     defer std.sync.Channel.release(move editor_reports)
 
     let diagnostics = DiagnosticsSetup {
-        data_dir: if app.store.is_some() { Option<str>.Some(input.resolve_tui_paths_from_process().home_dir) } else { .None },
+        data_dir: if app.is_kept() { Option<str>.Some(input.resolve_tui_paths_from_process().home_dir) } else { .None },
         system_root: images.system_root.clone(),
     }
     let diagnostics_jobs = std.sync.Channel.new<DiagnosticsJob>(0)
     defer std.sync.Channel.release(move diagnostics_jobs)
     let diagnostics_reports = std.sync.Channel.new<DiagnosticsReport>(0)
     defer std.sync.Channel.release(move diagnostics_reports)
+
+    let home_jobs = std.sync.Channel.unbounded<HomeJob>()
+    defer home_jobs.close_drain(|move _j: HomeJob| ())
+    let home_news = std.sync.Channel.unbounded<HomeNews>()
+    defer home_news.close_drain(|move _n: HomeNews| ())
+    let home_wakers = std.sync.Channel.new<std.sys.Waker>(1)
+    defer home_wakers.close_drain(|move w: std.sys.Waker| { w.release() })
+    let home_attach: Option<HomeAttach> = .None
+    if !demo {
+        match attached_server(std.sys.Env.vars()) {
+            .Ok(found) => home_attach = found
+            .Err(reason) => { std.sys.Stdio.eprintln("b1code: $reason"); return 1 }
+        }
+    }
+    let home = HomeSetup {
+        program: own_path(), home_dir: home_dir.clone(), cwd: here.clone(), env: std.sys.Env.vars(),
+        images: std.path.join(std.path.join(home_dir, "userdata"), "attachments"), attach: home_attach,
+    }
 
     let waker = wake.waker()
     let status = scope {
@@ -167,10 +188,14 @@ pub fn run_interactive() -> u8 needs {
         let updater = fork { provide { http.ClientFetch(http.ClientFetchConfig.default()), NpmRegistry } { run_provider_updates(path_list, update_jobs, update_reports) } }
         let opener = fork { run_editor_jobs(path_list, editor_jobs, editor_reports) }
         let inspector = fork { run_diagnostics(diagnostics, diagnostics_jobs, diagnostics_reports) }
+        let homer = fork { if demo { home_wakers.close() } else { run_home(home, home_jobs, home_wakers) { move list => tell_home(home_news, waker, events, list) } } }
+        let home_waker: Option<std.sys.Waker> = try { .Some(home_wakers.recv()?) } catch { _ => .None }
         let status = tui.run(
             mut rt, mut app, config, wake, events,
             { mut app, mut v =>
                 app.pump_terminals()
+                app.drain_home(home_news)
+                app.send_home_requests(home_jobs, home_waker)
                 if app.drain_projects(found) { app.save() }
                 app.drain_images(loaded)
                 app.drain_remote(remote_reports)
@@ -212,6 +237,7 @@ pub fn run_interactive() -> u8 needs {
                 app.send_remote_requests(remote_jobs)
                 app.save_unread()
                 app.save_drafts(app.should_quit)
+                app.send_home_requests(home_jobs, home_waker)
                 app.send_copies(copy_jobs)
                 action
             },
@@ -220,6 +246,10 @@ pub fn run_interactive() -> u8 needs {
         app.save()
         // A worker waiting for an answer gets a no.
         desk_close(desk)
+        let _ = home_jobs.try_send(.Quit)
+        if home_waker is .Some(w) { w.wake() }
+        homer.join()
+        if move home_waker is .Some(w) { w.release() }
         std.sync.Channel.close(changed)
         std.sync.Channel.close(turns)
         std.sync.Channel.close(events)
@@ -273,6 +303,12 @@ pub fn run_interactive() -> u8 needs {
     1
 }
 
+fn own_path() -> str needs { OwnProcess } {
+    let room = [0u8; 32768]
+    let n = OwnProcess.path(mut room[..])
+    std.text.from_utf8_lossy(room[0..n])
+}
+
 /// An id no other run has, for ids that servers get.
 fn unique_id() -> str needs { std.sys.Clock, std.sys.Random } {
     let id = std.Uuid.v4() catch { _ => return "${now_ms()}" }
@@ -289,6 +325,7 @@ fn AppState.send_recheck(mut app: AppState, changed: std.sync.Channel<backend.Ad
 /// Pass on what the last event asked of the turns: stops first, then answers, then a new turn.
 fn AppState.send_turn_requests(mut app: AppState, turns: std.sync.Channel<PendingTurn>, desk: view std.sync.Mutex<DeskState>) needs { std.sys.Clock } {
     for turn_id in std.mem.replace(mut app.work.stops, []) { desk_stop(desk, turn_id) }
+    if !app.remote.is_on() { app.answer_home() }
     // An answer without a turn id is for a server's request. Local turns go on while one is shown.
     let local = if app.approval_answer is .Some(answer) { !answer.turn_id.is_empty() } else { false }
     if local && app.take_approval_answer() is .Some(answer) { desk_answer(desk, answer) }
