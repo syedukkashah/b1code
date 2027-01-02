@@ -87,7 +87,7 @@ pub fn Server.open(config: Config) -> Server needs { Sqlite, std.sys.Clock, std.
     let sessions = engine.db.load_provider_sessions()?
     let s = Server { config: config.clone(), engine, environment, registry, env: git_env(vars), vars, sessions }
     s.import_old_log()?
-    s.recover()
+    s.recover()?
     if config.bootstrap { s.bootstrap() }
     let _ = s.engine.commit()?
     s
@@ -99,11 +99,21 @@ fn read_settings(config: Config) -> backend.CliSettings needs { std.sys.Fs } {
     backend.decode_settings(std.text.from_utf8_lossy(bytes.view_of())).settings
 }
 
-/// Turns end with the server that runs them. The sessions stay, so the next turn continues them.
-fn Server.recover(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+/// Turns end with the server that runs them. The sessions stay, so the next turn continues them. Prompts that
+/// waited for a turn to end are not sent now, maybe days later, but the user is told.
+fn Server.recover(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random } fails { DbError } {
     let cut: Vec<contract.Session> = []
-    for thread in s.engine.projection.model.threads {
-        if thread.session is .Some(session) && (session.status == .Running || session.status == .Starting) { cut.push(session.clone()) }
+    let waited: Vec<str> = []
+    let model = s.engine.projection.model
+    for i in 0..model.threads.len() {
+        let thread = model.threads[i]
+        if thread.deleted_at.is_some() { continue }
+        let busy = thread.session is .Some(session) && (session.status == .Running || session.status == .Starting)
+        if busy && thread.session is .Some(session) { cut.push(session.clone()) }
+        if busy || s.engine.projection.turns[i].pending.is_some() { waited.push(thread.id.clone()) }
+    }
+    for thread_id in waited {
+        for _ in s.engine.db.unstarted(thread_id)? { s.start_failed(thread_id, "The server stopped before it could send a prompt that waited for the running turn. Send it again.") }
     }
     for session in cut {
         if session.active_turn_id.is_some() {

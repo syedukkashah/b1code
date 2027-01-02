@@ -56,10 +56,13 @@ fn Server.start_waiting(mut s: Server, thread_id: str) needs { Sqlite, std.sys.C
     while s.running_index(thread_id).is_none() && !s.reverting.contains(thread_id) {
         let .Some(i) = s.waiting.find_index({ x => x.thread_id == thread_id }) else { return }
         let start = s.waiting.remove(i) catch { _ => return }
-        try { s.start_turn(start)? } catch { TurnRefused { detail } => {
-            s.note(thread_id, .None, "error", "provider.turn.start.failed", "Provider turn start failed", std.json.encode(Detail { detail: detail.clone() }))
-        } }
+        try { s.start_turn(start)? } catch { TurnRefused { detail } => s.start_failed(thread_id, detail) }
     }
+}
+
+/// `Db.unstarted` knows from this entry that the thread's oldest waiting prompt is done with.
+fn Server.start_failed(mut s: Server, thread_id: str, detail: str) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    s.note(thread_id, .None, "error", "provider.turn.start.failed", "Provider turn start failed", std.json.encode(Detail { detail: detail.clone() }))
 }
 
 /// The provider a model belongs to, as far as its name tells.

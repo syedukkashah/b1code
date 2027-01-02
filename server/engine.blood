@@ -14,6 +14,8 @@ pub struct Engine {
     priv last_at: str = "",
     /// Why the open batch was dropped. Nothing more runs until `commit` has reported it.
     priv failure: Option<str> = .None,
+    /// Set while `projection` has events of a dropped batch, because the stored ones could not be read.
+    priv stale: bool = false,
 }
 
 /// A committed event and its JSON, the same text for every client.
@@ -71,6 +73,7 @@ pub fn Engine.dispatch(mut e: Engine, command: contract.Command) -> u64 needs { 
 
 fn Engine.begin(mut e: Engine) needs { Sqlite } fails { DbError } {
     if e.open { return }
+    if e.stale { e.reload()? }
     e.db.exec("BEGIN IMMEDIATE")?
     e.open = true
     e.catch_up()?
@@ -162,6 +165,11 @@ pub fn Engine.commit(mut e: Engine) -> Vec<StoredEvent> needs { Sqlite, std.sys.
     std.mem.replace(mut e.stored, [])
 }
 
+fn Engine.reload(mut e: Engine) needs { Sqlite } fails { DbError } {
+    e.projection = e.db.load_projection()?
+    e.stale = false
+}
+
 /// Drop the batch and go back to what is stored.
 fn Engine.abandon(mut e: Engine, reason: str) needs { Sqlite, std.sys.Clock } {
     if e.open { e.db.exec("ROLLBACK") catch { _ => () } }
@@ -169,5 +177,6 @@ fn Engine.abandon(mut e: Engine, reason: str) needs { Sqlite, std.sys.Clock } {
     e.failure = .Some(reason.clone())
     e.dirty.clear()
     e.stored.clear()
-    e.projection = e.db.load_projection() catch { _ => return }
+    e.stale = true
+    e.reload() catch { _ => () }
 }

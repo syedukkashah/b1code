@@ -172,6 +172,29 @@ test "what a turn reports while the database is locked is stored later" {
     }
 }
 
+test "prompts that waited when the server stopped are reported once" {
+    provide { std.sys.Host, Sqlite } {
+        let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let r = open_rig(folder.path())?
+        assert r.turn("m1", "") == ""
+        let .Some((turn, _, _)) = r.started() else { assert false; return }
+        for id in ["m2", "m3", "m4"] { assert r.turn(id, "") == "" }
+        r.event(turn, .Completed)
+        r.report(.Ended { turn_id: turn })
+        // The second turn runs now, and two prompts wait.
+        assert r.server.engine.db.unstarted("t1")? == ["m3", "m4"]
+        r.server.engine.db.close()
+        for _ in 0..2 {
+            let again = Rig { server: Server.open(r.server.config)? }
+            assert again.kinds().filter({ kind => kind == "provider.turn.start.failed" }).len() == 2
+            assert again.server.engine.db.unstarted("t1")?.is_empty()
+            assert again.thread().session is .Some(session) && session.status == .Interrupted
+            again.server.engine.db.close()
+        }
+    }
+}
+
 test "a turn that cannot start says why" {
     provide { std.sys.Host, Sqlite } {
         let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?
