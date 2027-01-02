@@ -18,6 +18,8 @@ pub struct Config {
     pub bootstrap: bool = false,
     /// Turns are answered by the offline demo.
     pub mock: bool = false,
+    /// Names this server to others on the same home; see owner.blood.
+    pub server_id: str = "",
 }
 
 pub fn Config.state_dir(c: Config) -> str { std.path.join(c.home, "userdata") }
@@ -30,6 +32,7 @@ pub fn Config.make_folders(c: Config) needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.make_dir_all(c.attachments())?
     std.sys.Fs.make_dir_all(c.logs())?
     std.sys.Fs.make_dir_all(c.file("tmp"))?
+    std.sys.Fs.make_dir_all(c.file("servers"))?
 }
 
 @derive(Eq, Show, std.Json)

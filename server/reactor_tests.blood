@@ -195,6 +195,45 @@ test "prompts that waited when the server stopped are reported once" {
     }
 }
 
+test "a second server leaves the turns of a running one alone" {
+    provide { std.sys.Host, Sqlite } {
+        let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let r = open_rig(folder.path())?
+        r.server.config.server_id = "first"
+        let config = r.server.config.clone()
+        config.server_id = "second"
+        let other = Rig { server: Server.open(config)? }
+        let interrupt = "{\"type\":\"thread.turn.interrupt\",\"threadId\":\"t1\",\"createdAt\":\"$AT\"}"
+        {
+            let lock = hold_owner(r.server.config)?
+            defer std.sys.Fs.Lock.release(move lock)
+            assert r.turn("m1", "") == ""
+            let .Some((turn, _, _)) = r.started() else { assert false; return }
+            assert r.turn("m2", "") == ""
+            // Neither starting nor a command takes the turn away.
+            let third = Rig { server: Server.open(config)? }
+            assert third.thread().session is .Some(session) && session.status == .Running
+            third.server.engine.db.close()
+            assert other.turn("m3", "") == ""
+            assert other.started().is_none()
+            assert other.send(interrupt) == ""
+            assert other.kinds() == ["provider.turn.start.failed", "provider.turn.interrupt.failed"]
+            assert other.thread().session is .Some(busy) && busy.status == .Running
+            r.event(turn, .SessionReady { session_id: .Some("codex-1") })
+            r.event(turn, .Completed)
+            r.report(.Ended { turn_id: turn })
+            r.server.engine.db.close()
+        }
+        // The first server ended with its second turn running, so the other may take the thread.
+        assert other.send(interrupt) == ""
+        assert other.thread().session is .Some(cut) && cut.status == .Interrupted
+        assert other.turn("m4", "") == ""
+        assert other.started() is .Some(next) && next.1 == .Some("codex-1")
+        other.server.engine.db.close()
+    }
+}
+
 test "a turn that cannot start says why" {
     provide { std.sys.Host, Sqlite } {
         let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?

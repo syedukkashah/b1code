@@ -10,6 +10,8 @@ pub struct SessionPayload {
     pub last_error: Option<str> = .None,
     @std.Json(raw, omit_empty) pub model_options: str = "",
     @std.Json(raw, omit_empty) pub provider_options: str = "",
+    /// The server that runs its turns; see owner.blood.
+    @std.Json(omit_empty) pub server: str = "",
     @std.Json(omit_empty) pub last_runtime_event: Option<str> = .None,
     @std.Json(omit_empty) pub last_runtime_event_at: Option<str> = .None,
 }

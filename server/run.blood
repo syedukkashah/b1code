@@ -22,7 +22,7 @@ pub fn run_server(args: [str]) -> u8 needs { Sqlite, std.sys.Clock, std.sys.Rand
     let port: u16 = std.json.decode(argument(args, "--port") ?? "0") catch { _ => return refuse("--port is not a port") }
     let config = Config {
         home, token, port, cwd: std.path.resolve(".") catch { _ => return refuse("no current folder") },
-        bootstrap: args.any { a => a == "--auto-bootstrap-project-from-cwd" },
+        bootstrap: args.any { a => a == "--auto-bootstrap-project-from-cwd" }, server_id: new_id(),
     }
     try { serve(config)? } catch {
         DbError { message } => return refuse(message)
@@ -37,6 +37,13 @@ fn refuse(reason: str) -> u8 needs { std.sys.Stdio } {
 }
 
 fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, std.sys.Process, backend.AgentProcess, backend.FallbackProvider, FileCopy } fails { DbError, std.sys.IoError } {
+    // Held before the sessions are read, so that of two servers starting together one sees the other.
+    config.make_folders()?
+    let owner = hold_owner(config)?
+    defer {
+        std.sys.Fs.Lock.release(move owner)
+        forget_owner(config, config.server_id)
+    }
     let server = Server.open(config)?
     let (listener, port) = listen_loopback(config.port)?
     let raw = std.os.into_raw(move listener)

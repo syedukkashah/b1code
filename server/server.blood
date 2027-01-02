@@ -101,13 +101,14 @@ fn read_settings(config: Config) -> backend.CliSettings needs { std.sys.Fs } {
 
 /// Turns end with the server that runs them. The sessions stay, so the next turn continues them. Prompts that
 /// waited for a turn to end are not sent now, maybe days later, but the user is told.
-fn Server.recover(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random } fails { DbError } {
+fn Server.recover(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { DbError } {
     let cut: Vec<contract.Session> = []
     let waited: Vec<str> = []
     let model = s.engine.projection.model
     for i in 0..model.threads.len() {
         let thread = model.threads[i]
         if thread.deleted_at.is_some() { continue }
+        if s.runs_elsewhere(thread.id) { continue }
         let busy = thread.session is .Some(session) && (session.status == .Running || session.status == .Starting)
         if busy && thread.session is .Some(session) { cut.push(session.clone()) }
         if busy || s.engine.projection.turns[i].pending.is_some() { waited.push(thread.id.clone()) }
@@ -115,15 +116,18 @@ fn Server.recover(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random }
     for thread_id in waited {
         for _ in s.engine.db.unstarted(thread_id)? { s.start_failed(thread_id, "The server stopped before it could send a prompt that waited for the running turn. Send it again.") }
     }
-    for session in cut {
-        if session.active_turn_id.is_some() {
-            s.command("turn-cut-off", .ThreadTurnInterrupt { thread_id: session.thread_id.clone(), turn_id: session.active_turn_id.clone(), created_at: now_iso() })
-        }
-        let next = session.clone()
-        next.status = .Interrupted
-        next.active_turn_id = .None
-        s.set_session(next)
+    for session in cut { s.cut_off(session) }
+}
+
+/// Show that the turn of a session ended with its server.
+fn Server.cut_off(mut s: Server, session: contract.Session) needs { Sqlite, std.sys.Clock, std.sys.Random } {
+    if session.active_turn_id.is_some() {
+        s.command("turn-cut-off", .ThreadTurnInterrupt { thread_id: session.thread_id.clone(), turn_id: session.active_turn_id.clone(), created_at: now_iso() })
     }
+    let next = session.clone()
+    next.status = .Interrupted
+    next.active_turn_id = .None
+    s.set_session(next)
 }
 
 /// The batch is lost: go back to what was before it. Clients hear that their commands failed, but what
@@ -284,13 +288,18 @@ pub fn Server.settle(mut s: Server) -> Vec<Outbound> needs { Sqlite, std.sys.Clo
     let out: Vec<Outbound> = []
     let failure: Option<str> = .None
     s.send_streamed()
+    let others = false
     // A reaction can store more events, which have their turn here too.
     while s.reacted < s.engine.pending().len() {
         let next = s.engine.pending()[s.reacted].clone()
         s.reacted += 1
-        if next.ours { s.react(next.event) }
+        if !next.ours { others = true; continue }
+        // Another server's turn may have changed what its thread continues from.
+        if std.mem.replace(mut others, false) { s.sessions = s.engine.db.load_provider_sessions() catch { _ => s.sessions.clone() } }
+        s.react(next.event)
     }
     s.reacted = 0
+    if others { s.sessions = s.engine.db.load_provider_sessions() catch { _ => s.sessions.clone() } }
     let events = s.engine.commit() catch { e => { failure = .Some("The database failed: ${e.message}"); [] } }
     if failure is .Some(reason) { s.take_back(reason) } else { s.failures = 0 }
     s.reports.clear()

@@ -1,0 +1,37 @@
+// Which server runs a thread's turn. Every b1code window has a server of its own, and they share the
+// database: a server holds a lock for as long as it runs, and its sessions name it. t1code has no such
+// thing; there a new server cuts off the turns of the others.
+namespace server
+
+fn owner_path(config: Config, id: str) -> str { std.path.join(config.file("servers"), id) }
+
+/// Show others that this server runs, until the lock is released.
+fn hold_owner(config: Config) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock_path(owner_path(config, config.server_id))?
+}
+
+/// Whether another server with this id is still running.
+fn is_owner_alive(config: Config, id: str) -> bool needs { std.sys.Fs } {
+    if id.is_empty() || id == config.server_id || id.contains("/") || id.contains("\\") { return false }
+    // Trying the lock would make its file.
+    if !(std.sys.Fs.exists(std.path.join(config.file("servers"), ".$id.lock")) ?? false) { return false }
+    let held = std.sys.Fs.try_lock_path(owner_path(config, id)) catch { _ => return false }
+    match move held {
+        .Some(lock) => std.sys.Fs.Lock.release(move lock)
+        .None => return true
+    }
+    forget_owner(config, id)
+    false
+}
+
+/// Remove the file of a server that ended. Ids are never used again.
+fn forget_owner(config: Config, id: str) needs { std.sys.Fs } { remove_file(std.path.join(config.file("servers"), ".$id.lock")) }
+
+/// Whether the thread's turn runs in another server.
+fn Server.runs_elsewhere(s: Server, thread_id: str) -> bool needs { std.sys.Fs } {
+    if s.running_index(thread_id).is_some() { return false }
+    let .Some(session) = s.thread_session(thread_id) else { return false }
+    if session.status != .Running && session.status != .Starting { return false }
+    let .Some(i) = s.sessions.find_index({ row => row.thread_id == thread_id }) else { return false }
+    is_owner_alive(s.config, s.sessions[i].payload.server)
+}
