@@ -42,3 +42,9 @@ test "a missing CLI is a failure, not a hang" {
         assert std.sys.Fs.list(temp.path())?.is_empty()
     }
 }
+
+test "a thread title is one short line without quotes" {
+    assert thread_title(" \"Fix the login page\"\nmore") == "Fix the login page"
+    assert thread_title("``") == "New thread"
+    assert thread_title("123456789 123456789 123456789 123456789 123456789 123") == "123456789 123456789 123456789 123456789 123456789..."
+}

@@ -389,6 +389,14 @@ pub fn AdapterRegistry.configured(settings: CliSettings, env: Vec<(str, str)>) -
     r
 }
 
+/// Like `configured`, without looking for the CLIs: every enabled one counts as there. Finding out
+/// takes seconds, and a turn whose CLI is missing says so itself.
+pub fn AdapterRegistry.unchecked(settings: CliSettings, env: Vec<(str, str)>) -> AdapterRegistry {
+    let r = AdapterRegistry { adapters: [], uses_clis: true, settings: settings.clone(), env: env.clone() }
+    for instance in settings.instances() { r.set_available(instance.id, instance.config.enabled && !instance.removed) }
+    r
+}
+
 /// Whether the instance is enabled and its CLI runs.
 fn AdapterRegistry.detect(r: AdapterRegistry, instance: str) -> bool needs { AgentProcess } {
     r.settings.get(instance).enabled && AgentProcess.detect(r.setup(instance, "").binary)

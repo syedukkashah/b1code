@@ -32,6 +32,9 @@ pub struct PullRequestText { pub title: str, pub body: str }
 @derive(std.Json)
 struct BranchText { branch: str }
 
+@derive(std.Json)
+struct TitleText { title: str }
+
 /// `text` cut to `max` bytes, between characters, and marked as cut.
 pub fn limit_section(text: str, max: u64) -> str {
     if text.len() <= max { return text.clone() }
@@ -162,6 +165,49 @@ pub fn generate_branch_name(g: TextGeneration, message: str) -> str needs {
     let text: BranchText = std.json.decode(answer) catch { _ => fail invalid_answer() }
     branch_fragment(text.branch)
 }
+
+/// A title for the thread that starts with `message`.
+pub fn generate_thread_title(g: TextGeneration, message: str) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} fails { TextGenerationError } {
+    let prompt = std.text.join([
+        "You write concise chat thread titles.",
+        "Return a JSON object with key: title.",
+        "Rules:",
+        "- Summarize the user's first request only.",
+        "- Keep it short and specific (2-8 words).",
+        "- Do not wrap the title in quotes.",
+        "- Prefer plain language over clever wording.",
+        "- If images are attached, use them as primary context for visual/UI issues.",
+        "",
+        "User message:",
+        limit_section(message, 8_000),
+    ], "\n")
+    let answer = ask_codex(g, prompt, ["title"])?
+    let text: TitleText = std.json.decode(answer) catch { _ => fail invalid_answer() }
+    thread_title(text.title)
+}
+
+/// The first line without quotes around it, at most 50 characters.
+fn thread_title(raw: str) -> str {
+    let line = first_line(raw)
+    let from: u64 = 0
+    let to = line.len()
+    while from < to && is_quote(line.byte(from)) { from += 1 }
+    while to > from && is_quote(line.byte(to - 1)) { to -= 1 }
+    let title = line[from..to].trim()
+    if title.is_empty() { return "New thread" }
+    let out = ""
+    let count: u64 = 0
+    for c in title.chars() {
+        count += 1
+        if count > 50 { return "${out.trim()}..." }
+        out.push_char(c)
+    }
+    out
+}
+
+fn is_quote(b: u8) -> bool { b == 0x22 || b == 0x27 || b == 0x60 }
 
 fn invalid_answer() -> TextGenerationError {
     TextGenerationError { message: "Codex returned invalid structured output." }
