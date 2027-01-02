@@ -33,13 +33,23 @@ fn mirror_session(s: contract.Session, kind: provider.ProviderKind, instance: st
     }
 }
 
+/// How a turn ended that nothing has closed: one without an answer stays open in the server's model.
+fn ended_state(t: contract.Thread) -> orchestration.TurnState {
+    let .Some(session) = t.session else { return .Running }
+    match session.status {
+        .Error => .Error
+        .Interrupted | .Stopped => .Interrupted
+        _ => .Completed
+    }
+}
+
 /// The latest turn. The session tells whether work goes on, also before the turn exists.
 fn mirror_turn(t: contract.Thread) -> Option<orchestration.LatestTurn> {
     let busy = if t.session is .Some(session) { session.status == .Starting || session.status == .Running } else { false }
     if t.latest_turn is .Some(turn) {
         return .Some(orchestration.LatestTurn {
             turn_id: turn.turn_id.clone(),
-            state: if busy { .Running } else { match turn.state { .Running => .Running, .Interrupted => .Interrupted, .Error => .Error, .Completed => .Completed } },
+            state: if busy { .Running } else { match turn.state { .Running => ended_state(t), .Interrupted => .Interrupted, .Error => .Error, .Completed => .Completed } },
             assistant_message_id: turn.assistant_message_id.clone(),
             requested_at: iso_ms(turn.requested_at),
             completed_at: if !busy && turn.completed_at is .Some(at) { .Some(iso_ms(at)) } else { .None },

@@ -162,6 +162,8 @@ fn Server.take_event(mut s: Server, i: u64, event: backend.ProviderEvent) needs 
             _ => s.note(thread_id, turn, "info", "task.progress", summary, "{}")
         }
         .Tool(item) => {
+            // A row about a request, which has an activity of its own here.
+            if !item.request_kind.is_empty() { return }
             s.note(thread_id, turn, "tool", "tool.completed", item.title, tool_payload(item))
         }
         .ApprovalRequested { id, summary, kind } => {

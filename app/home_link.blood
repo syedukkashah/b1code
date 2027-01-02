@@ -8,6 +8,8 @@ namespace app
 const HOME_WAKE: u64 = 1
 const HOME_SOCKET: u64 = 2
 const HOME_READY_NS: u64 = 10_000_000_000
+/// How long the server may take to end before it is killed.
+const HOME_STOP_NS: u64 = 1_500_000_000
 const HOME_RESTART_NS: u64 = 750_000_000
 /// Starts in a row that may fail before the worker gives up.
 const HOME_TRIES: u64 = 5
@@ -54,10 +56,11 @@ fn attached_server(vars: Vec<(str, str)>) -> Result<Option<HomeAttach>, str> {
     .Ok(.Some(HomeAttach { port, token }))
 }
 
-/// How to start the server. It gets none of the variables that are meant for the app.
+/// How to start the server. The app adds the current folder itself, with the model of its settings.
+/// The server gets none of the variables that are meant for the app.
 fn server_command(setup: HomeSetup, port: u16, token: str) -> std.sys.Command {
     let command = std.sys.command(setup.program)
-    command.args = ["serve", "--auto-bootstrap-project-from-cwd", "--host", "127.0.0.1", "--port", "$port", "--home-dir", setup.home_dir.clone()]
+    command.args = ["serve", "--host", "127.0.0.1", "--port", "$port", server.STOP_WITH_STDIN.clone(), "--home-dir", setup.home_dir.clone()]
     command.cwd = setup.cwd.clone()
     let env: Vec<str> = []
     for v in setup.env {
@@ -81,28 +84,26 @@ fn random_hex(count: u64) -> Option<str> needs { std.sys.Random } {
     .Some(text)
 }
 
-/// Where news goes, and how the UI learns of it.
-struct HomeOut { news: std.sync.Channel<HomeNews>, waker: terminal.Waker, events: std.sync.Channel<backend.ProviderEvent> }
-
-fn HomeOut.tell(o: HomeOut, move list: Vec<HomeNews>) needs { terminal.TermWakeSys } {
+/// Pass news on and have the UI look at it.
+fn tell_home(news: std.sync.Channel<HomeNews>, waker: terminal.Waker, events: std.sync.Channel<backend.ProviderEvent>, move list: Vec<HomeNews>) needs { terminal.TermWakeSys } {
     if list.is_empty() { return }
-    for news in move list { let _ = o.news.try_send(news) }
-    let _ = o.events.try_send(terminal_news())
-    let _ = o.waker.wake()
+    for item in move list { let _ = news.try_send(item) }
+    let _ = events.try_send(terminal_news())
+    let _ = waker.wake()
 }
 
 /// Keep a server running and stay connected until `.Quit`.
-fn run_home(setup: HomeSetup, jobs: std.sync.Channel<HomeJob>, wakers: std.sync.Channel<std.sys.Waker>, out: HomeOut) needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, terminal.TermWakeSys, std.tasks.Tasks,
+fn run_home(setup: HomeSetup, jobs: std.sync.Channel<HomeJob>, wakers: std.sync.Channel<std.sys.Waker>, tell: |move Vec<HomeNews>| -> ()) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks,
 } {
     let poller = std.sys.Poll.open() catch { _ => {
         wakers.close()
-        return out.tell([.Failed { reason: "the system gave no poller" }])
+        return tell([.Failed { reason: "the system gave no poller" }])
     } }
     defer { std.sys.Poll.close(mut poller) catch { _ => () } }
     let waker = poller.waker(std.sys.Token { raw: HOME_WAKE }) catch { _ => {
         wakers.close()
-        return out.tell([.Failed { reason: "the system gave no poller" }])
+        return tell([.Failed { reason: "the system gave no poller" }])
     } }
     match wakers.try_send(move waker) {
         .Ok(_) => ()
@@ -110,15 +111,15 @@ fn run_home(setup: HomeSetup, jobs: std.sync.Channel<HomeJob>, wakers: std.sync.
     }
     if setup.attach is .Some(server) {
         loop {
-            if talk_home(server.port, server.token, setup.images, mut poller, jobs, out) is .Quit { return }
-            out.tell([.Waiting { reason: "the connection to the server was lost" }])
-            if rest_home(mut poller, jobs, out) is .Quit { return }
+            if talk_home(server.port, server.token, setup.images, mut poller, jobs, tell) is .Quit { return }
+            tell([.Waiting { reason: "the connection to the server was lost" }])
+            if rest_home(mut poller, jobs, tell) is .Quit { return }
         }
     }
     let port: u16 = 0
     let failures: u64 = 0
     loop {
-        let run = serve_once(setup, mut port, mut poller, jobs, out)
+        let run = serve_once(setup, mut port, mut poller, jobs, tell)
         match run {
             .Quit => return
             // A server that ran may also have ended for good, but then starting it again will tell.
@@ -130,22 +131,20 @@ fn run_home(setup: HomeSetup, jobs: std.sync.Channel<HomeJob>, wakers: std.sync.
             }
         }
         let reason = if run is .Failed(said) { said.clone() } else { "the server stopped" }
-        if failures >= HOME_TRIES { return out.tell([.Failed { reason }]) }
-        out.tell([.Waiting { reason }])
-        if rest_home(mut poller, jobs, out) is .Quit { return }
+        if failures >= HOME_TRIES { return tell([.Failed { reason }]) }
+        tell([.Waiting { reason }])
+        if rest_home(mut poller, jobs, tell) is .Quit { return }
     }
 }
 
 enum ServerRun { Quit, Ended, Failed(str) }
 
 /// Start the server and talk to it until it ends. `port` is the one to use, 0 for any, and becomes the one it had.
-fn serve_once(setup: HomeSetup, mut port: u16, mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, out: HomeOut) -> ServerRun needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, terminal.TermWakeSys,
+fn serve_once(setup: HomeSetup, mut port: u16, mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, tell: |move Vec<HomeNews>| -> ()) -> ServerRun needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process,
 } {
     let token = random_hex(16) ?? return .Failed("the system gave no random numbers")
-    let options = std.sys.SpawnOptions.piped()
-    options.stdin = .Null
-    let child = std.sys.spawn_io(server_command(setup, port, token), options) catch { e => return .Failed("it cannot be started: ${e.kind.message()}") }
+    let child = std.sys.spawn_io(server_command(setup, port, token), std.sys.SpawnOptions.piped()) catch { e => return .Failed("it cannot be started: ${e.kind.message()}") }
     let said = ""
     let found = read_port(mut child, mut said)
     if found == 0 {
@@ -155,7 +154,10 @@ fn serve_once(setup: HomeSetup, mut port: u16, mut poller: std.sys.Poller, jobs:
     port = found
     let tries: u64 = 0
     loop {
-        if talk_home(port, token, setup.images, mut poller, jobs, out) is .Quit {
+        if talk_home(port, token, setup.images, mut poller, jobs, tell) is .Quit {
+            // This tells it to stop its providers and to end.
+            child.close_stdin()
+            let _ = child.wait_within(HOME_STOP_NS) catch { _ => .None }
             std.sys.IoChild.abort(move child)
             return .Quit
         }
@@ -190,13 +192,13 @@ fn read_port(mut child: std.sys.IoChild, mut said: str) -> u16 needs { std.sys.C
 }
 
 /// Wait before the next start, without leaving requests unanswered.
-fn rest_home(mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, out: HomeOut) -> HomeEnd needs { std.sys.Poll, std.sys.Clock, terminal.TermWakeSys } {
+fn rest_home(mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, tell: |move Vec<HomeNews>| -> ()) -> HomeEnd needs { std.sys.Poll, std.sys.Clock } {
     let until = std.sys.Clock.now() + HOME_RESTART_NS
     let events: Vec<std.sys.PollEvent> = []
     loop {
         while jobs.try_recv() is .Ok(job) {
             if job is .Quit { return .Quit }
-            out.tell(refuse_job(job))
+            tell(refuse_job(job))
         }
         let now = std.sys.Clock.now()
         if now >= until { return .Lost }
@@ -224,8 +226,8 @@ struct HomeSocket {
 }
 
 /// Connect and exchange messages until the connection ends.
-fn talk_home(port: u16, token: str, images: str, mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, out: HomeOut) -> HomeEnd needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, terminal.TermWakeSys,
+fn talk_home(port: u16, token: str, images: str, mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, tell: |move Vec<HomeNews>| -> ()) -> HomeEnd needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
 } {
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch { _ => return .Lost }
     let feed = HomeFeed { images: images.clone() }
@@ -236,7 +238,7 @@ fn talk_home(port: u16, token: str, images: str, mut poller: std.sys.Poller, job
         let socket = HomeSocket { fd: fd.borrow().raw_fd() }
         let key = std.enc.base64_str(std.sys.Random.bytes(16)?.view_of(), .Standard)
         socket.tx.push_str("GET /?token=$token HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")
-        end = exchange_home(mut socket, key, mut feed, mut poller, jobs, out)?
+        end = exchange_home(mut socket, key, mut feed, mut poller, jobs, tell)?
         std.sys.Poll.deregister(mut poller, socket.fd)?
     } catch { _ => () }
     std.sys.Net.close_quiet(move fd)
@@ -246,12 +248,12 @@ fn talk_home(port: u16, token: str, images: str, mut poller: std.sys.Poller, job
             .Command(id) => feed.news.push(.Done { command: id.clone(), problem: .Some("the connection ended before the server confirmed it") })
         }
     }
-    out.tell(std.mem.take(mut feed.news))
+    tell(std.mem.take(mut feed.news))
     end
 }
 
-fn exchange_home(mut socket: HomeSocket, key: str, mut feed: HomeFeed, mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, out: HomeOut) -> HomeEnd needs {
-    std.sys.Net, std.sys.Poll, std.sys.Random, terminal.TermWakeSys,
+fn exchange_home(mut socket: HomeSocket, key: str, mut feed: HomeFeed, mut poller: std.sys.Poller, jobs: std.sync.Channel<HomeJob>, tell: |move Vec<HomeNews>| -> ()) -> HomeEnd needs {
+    std.sys.Net, std.sys.Poll, std.sys.Random,
 } fails { std.sys.IoError, std.os.Errno } {
     let events: Vec<std.sys.PollEvent> = []
     loop {
@@ -293,7 +295,7 @@ fn exchange_home(mut socket: HomeSocket, key: str, mut feed: HomeFeed, mut polle
             }
         }
         feed.flush()
-        out.tell(std.mem.replace(mut feed.news, []))
+        tell(std.mem.replace(mut feed.news, []))
     }
 }
 

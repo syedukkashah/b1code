@@ -23,6 +23,7 @@ pub fn run_server(args: [str]) -> u8 needs { Sqlite, std.sys.Clock, std.sys.Rand
     let config = Config {
         home, token, port, cwd: std.path.resolve(".") catch { _ => return refuse("no current folder") },
         bootstrap: args.any { a => a == "--auto-bootstrap-project-from-cwd" }, server_id: new_id(),
+        attended: args.any { a => a == STOP_WITH_STDIN },
     }
     try { serve(config)? } catch {
         DbError { message } => return refuse(message)
@@ -63,7 +64,8 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
     scope {
         let workers = fork { run_jobs(jobs, desk, inbound) }
         let sockets = fork { serve_sockets(raw, wakers, config.token, attachments, inbound, outbound) }
-        let waker = wakers.recv() catch { _ => { jobs.close(); workers.join(); sockets.join(); return } }
+        let parent = fork { if config.attended { wait_for_parent(inbound) } }
+        let waker = wakers.recv() catch { _ => { jobs.close(); workers.join(); sockets.join(); parent.join(); return } }
         let running = true
         while running {
             let taken: u64 = 0
@@ -85,13 +87,27 @@ fn serve(config: Config) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.
             let _ = outbound.send(out)
             waker.wake()
         }
+        let _ = outbound.send([.Stop])
+        waker.wake()
         desk.with { mut d => { d.close() } }
         jobs.close()
         workers.join()
         sockets.join()
+        parent.join()
         waker.release()
     }
     server.engine.db.close()
+}
+
+/// Returns when stdin ends, and has the server stop.
+fn wait_for_parent(inbound: std.sync.Channel<Inbound>) needs { std.sys.Stdio } {
+    let ignored = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Stdio.read_in(mut ignored) catch { _ => 0u64 }
+        if got == 0 { break }
+        ignored.clear()
+    }
+    let _ = inbound.try_send(.Closed)
 }
 
 /// Stands in where no offline demo is wanted: the turn says that its provider cannot be used.

@@ -202,10 +202,12 @@ fn diff_snapshots(setup: SnapshotSetup, root: str, from: str, to: str, ignore_sp
     ]
     if ignore_space { args.push("--ignore-all-space") }
     for arg in [from.clone(), to.clone(), "--", "."] { args.push(arg.clone()) }
-    let output = run_git(setup, root, store_env(store), quiet_git(store, args), GIT_DIFF_NS, PATCH_BYTES)?
+    // The server's checkpoints are in the repository itself.
+    let env = if from.starts_with("refs/") && to.starts_with("refs/") { [] } else { store_env(store) }
+    let output = run_git(setup, root, env, quiet_git(store, args), GIT_DIFF_NS, PATCH_BYTES)?
     if !git_succeeded(output) {
         let error = git_failure(output)
-        if error.message.contains("bad object") || error.message.contains("unable to read") {
+        if error.message.contains("bad object") || error.message.contains("unable to read") || error.message.contains("ambiguous argument") || error.message.contains("bad revision") {
             fail SnapshotError { message: "The snapshots of this turn are gone" }
         }
         fail error
