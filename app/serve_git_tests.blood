@@ -1,0 +1,78 @@
+namespace app
+
+/// A request about the repository `folder`, with git's place and nothing else on PATH's behalf.
+fn git_ask(home: str, tag: str, folder: str, more: str) -> server.MachineAsk needs { std.sys.Env } {
+    let ask = machine_ask(home, "git.$tag", ",\"cwd\":${std.json.encode(folder)}$more")
+    for entry in std.sys.Env.vars() { ask.vars.push((entry.0.clone(), entry.1.clone())) }
+    ask
+}
+
+fn git_asked(home: str, tag: str, folder: str, more: str, state: std.sync.Shared<std.sync.Mutex<ServeState>>) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
+} {
+    let all = told(git_ask(home, tag, folder, more), state)
+    all[all.len() - 1].clone()
+}
+
+test "clients read and change a repository on the server's computer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.path.join(temp.path(), "home")
+        std.sys.Fs.make_dir_all(home)?
+        let at = linked_repositories(temp.path())?
+        let state = std.sync.Shared.new_mutex(ServeState {})
+        defer std.sync.Shared.release_mutex(move state)
+
+        put_text(at.mine, "file.txt", "one\ntwo\n")?
+        put_text(at.mine, "new name.txt", "x\n")?
+        let status = git_asked(home, "status", at.mine, "", state)
+        assert status.contains("\"branch\":\"main\",\"hasWorkingTreeChanges\":true,\"workingTree\":{\"files\":[{\"path\":\"file.txt\",\"insertions\":1,\"deletions\":0},{\"path\":\"new name.txt\",\"insertions\":0,\"deletions\":0}],\"insertions\":1,\"deletions\":0}")
+        assert status.contains("\"hasUpstream\":true,\"aheadCount\":0,\"behindCount\":0,\"pr\":null")
+        assert git_asked(home, "status", home, "", state) == "! not a git repository"
+        assert git_asked(home, "pull", at.mine, "", state) == "{\"status\":\"skipped_up_to_date\",\"branch\":\"main\",\"upstreamBranch\":\"origin/main\"}"
+
+        assert git_asked(home, "createBranch", at.mine, ",\"branch\":\"side\"", state) == "null"
+        let branches = git_asked(home, "listBranches", at.mine, "", state)
+        assert branches.contains("{\"name\":\"main\",\"current\":true,\"isDefault\":true,\"worktreePath\":") && branches.contains("\"name\":\"side\",\"current\":false")
+        assert branches.ends_with("\"isRepo\":true,\"hasOriginRemote\":true}")
+        assert git_asked(home, "checkout", at.mine, ",\"branch\":\"--force\"", state).starts_with("! ")
+
+        let made = git_asked(home, "createWorktree", at.mine, ",\"branch\":\"main\",\"newBranch\":\"b1code/x\",\"path\":null", state)
+        let path = payload_text(parsed(made).get("worktree")?, "path")
+        assert path.contains("worktrees") && git_asked(home, "status", path, "", state).contains("\"branch\":\"b1code/x\"")
+        put_text(path, "unsaved.txt", "1\n")?
+        let gone = ",\"path\":${std.json.encode(path)}"
+        assert git_asked(home, "removeWorktree", at.mine, gone, state).starts_with("! ") && is_directory(path)
+        assert git_asked(home, "removeWorktree", at.mine, "$gone,\"force\":true", state) == "null" && !is_directory(path)
+        assert git_asked(home, "init", home, "", state) == "null" && git_asked(home, "listBranches", home, "", state).contains("\"isRepo\":true")
+    }
+}
+
+test "the client that runs a git action hears what it is at" {
+    provide { std.sys.Host, std.tasks.PoolTasks, OneCli, NoNpm } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = std.path.join(temp.path(), "home")
+        std.sys.Fs.make_dir_all(home)?
+        let at = linked_repositories(temp.path())?
+        let state = std.sync.Shared.new_mutex(ServeState {})
+        defer std.sync.Shared.release_mutex(move state)
+        put_text(at.mine, "file.txt", "two\n")?
+        let run = ",\"actionId\":\"a1\",\"action\":\"commit_push\",\"commitMessage\":\"Say two\""
+        let out = told(git_ask(home, "runStackedAction", at.mine, run), state)
+        assert out[0].starts_with("git.actionProgress {\"actionId\":\"a1\"") && out[0].contains("\"kind\":\"action_started\",\"phases\":[\"commit\",\"push\"]")
+        assert out.any({ o => o.contains("\"phase\":\"commit\"") }) && out[out.len() - 3].contains("\"phase\":\"push\"") && out[out.len() - 2].contains("\"kind\":\"action_finished\"")
+        let result = out[out.len() - 1]
+        assert result.contains("\"commit\":{\"status\":\"created\",\"commitSha\":\"${tip(at.bare, "refs/heads/main")?}\",\"subject\":\"Say two\"}")
+        assert result.contains("\"push\":{\"status\":\"pushed\",\"branch\":\"main\",\"upstreamBranch\":\"origin/main\"}") && result.contains("\"pr\":{\"status\":\"skipped_not_requested\"}")
+
+        commit_file(at.theirs, "other.txt", "o\n")?
+        put_text(at.mine, "file.txt", "three\n")?
+        let failed = told(git_ask(home, "runStackedAction", at.mine, run.replace("commit_push", "sing")), state)
+        assert failed == ["! Unknown git action: sing"]
+        git(at.mine, ["remote", "set-url", "origin", std.path.join(temp.path(), "nowhere.git")])?
+        let lost = told(git_ask(home, "runStackedAction", at.mine, run), state)
+        assert lost[lost.len() - 2].contains("\"kind\":\"action_failed\",\"phase\":\"push\"") && lost[lost.len() - 1].starts_with("! ")
+    }
+}

@@ -10,7 +10,7 @@ pub enum GitAction { Commit, CommitPush, CommitPushPr }
 enum PrState { Open, Closed, Merged }
 
 @derive(Eq, Show)
-struct PullRequest { number: u64, title: str, url: str, state: PrState, base: str = "", updated_at: str = "" }
+struct PullRequest { number: u64, title: str, url: str, state: PrState, base: str = "", head: str = "", updated_at: str = "" }
 
 /// The branch and what differs from its upstream.
 @derive(Eq, Show)
@@ -127,7 +127,7 @@ fn parse_pull_requests(text: str) -> Option<Vec<PullRequest>> {
             "CLOSED" => PrState.Closed
             _ => continue
         }
-        found.push(PullRequest { number, title, url, state, base: json_text(entry, "baseRefName"), updated_at: json_text(entry, "updatedAt") })
+        found.push(PullRequest { number, title, url, state, base: json_text(entry, "baseRefName"), head: json_text(entry, "headRefName"), updated_at: json_text(entry, "updatedAt") })
     }
     .Some(found)
 }

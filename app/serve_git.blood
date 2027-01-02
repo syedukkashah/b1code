@@ -1,0 +1,266 @@
+// The `git.*` requests of clients, with the names of t1code's `packages/contracts/src/git.ts`. What they do
+// is what the app's own git menu and branch list do. Two things differ from t1code: nothing discards
+// commits or changes unless the client asks for it by `force`, and a pull request is fetched without
+// overwriting a local branch of its name.
+namespace app
+
+/// How long a fetched upstream counts as current for the status.
+const UPSTREAM_FRESH_MS: u64 = 15_000
+const PROGRESS_CHANNEL: str = "git.actionProgress"
+
+fn served_snapshots(ask: server.MachineAsk) -> SnapshotSetup {
+    let env: Vec<str> = []
+    for entry in ask.vars { if !entry.0.is_empty() && !entry.0.starts_with("=") { env.push("${entry.0}=${entry.1}") } }
+    snapshot_setup(ProjectSetup { base: ask.config.cwd.clone(), home: user_folder(ask.vars), env: unattended(env) }, ask.config.home, false)
+}
+
+fn nullable(text: Option<str>) -> str { if text is .Some(t) { std.json.encode(t) } else { "null" } }
+
+fn pr_state(state: PrState) -> str { match state { .Open => "open", .Closed => "closed", .Merged => "merged" } }
+
+fn served_pull_request(pr: PullRequest, head: str) -> str {
+    let from = if pr.head.is_empty() { head.clone() } else { pr.head.clone() }
+    "{\"number\":${pr.number},\"title\":${std.json.encode(pr.title)},\"url\":${std.json.encode(pr.url)},\"baseBranch\":${std.json.encode(pr.base)},\"headBranch\":${std.json.encode(from)},\"state\":\"${pr_state(pr.state)}\"}"
+}
+
+/// The changed files with the lines added and removed, staged or not. New files count as 0.
+fn working_tree(setup: SnapshotSetup, folder: str) -> str needs { std.sys.Process } fails { SnapshotError } {
+    let files: std.Map<str, (u64, u64)> = std.Map.new()
+    for entry in git_said(setup, folder, ["status", "--porcelain=1", "--no-renames", "-z"], GIT_STATUS_NS)?.split("\0") {
+        if entry.len() > 3 { files.insert(entry[3..].clone(), (0, 0)) }
+    }
+    let (added, removed): (u64, u64) = (0, 0)
+    if !files.is_empty() {
+        for staged in [false, true] {
+            let args: Vec<str> = ["diff", "--no-ext-diff", "--no-renames", "--numstat", "-z"]
+            if staged { args.push("--cached") }
+            for entry in git_said(setup, folder, args, GIT_STATUS_NS)?.split("\0") {
+                let parts = entry.split("\t")
+                if parts.len() != 3 { continue }
+                // Git writes "-" for binary files.
+                let (plus, minus): (u64, u64) = (std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)
+                let old = files.get(parts[2]) ?? (0, 0)
+                files.insert(parts[2].clone(), (old.0 + plus, old.1 + minus))
+                added += plus
+                removed += minus
+            }
+        }
+    }
+    let list: Vec<str> = []
+    let paths = files.keys()
+    paths.sort()
+    for path in paths {
+        let n = files.get(path) ?? (0, 0)
+        list.push("{\"path\":${std.json.encode(path)},\"insertions\":${n.0},\"deletions\":${n.1}}")
+    }
+    "{\"files\":[${std.text.join(list, ",")}],\"insertions\":$added,\"deletions\":$removed}"
+}
+
+fn status_answer(setup: SnapshotSetup, folder: str, fetch: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { SnapshotError } {
+    let state = read_git_state(setup, folder, fetch)
+    let .Some(status) = state.status else { fail SnapshotError { message: if state.is_repo { state.error.clone() } else { NOT_A_REPOSITORY.clone() } } }
+    let pr = if status.pr is .Some(pr) { served_pull_request(pr, status.branch.clone() ?? "") } else { "null" }
+    "{\"branch\":${nullable(status.branch)},\"hasWorkingTreeChanges\":${status.changed},\"workingTree\":${working_tree(setup, folder)?},\"hasUpstream\":${status.upstream.is_some()},\"aheadCount\":${status.ahead},\"behindCount\":${status.behind},\"pr\":$pr}"
+}
+
+fn branches_answer(setup: SnapshotSetup, folder: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let list = list_branches(setup, folder)
+    let branches = list.branches.map { b =>
+        let remote = if b.remote { ",\"isRemote\":true,\"remoteName\":${std.json.encode(b.name.split("/")[0])}" } else { "" }
+        "{\"name\":${std.json.encode(b.name)}$remote,\"current\":${b.current},\"isDefault\":${b.is_default},\"worktreePath\":${nullable(b.worktree)}}"
+    }
+    "{\"branches\":[${std.text.join(branches, ",")}],\"isRepo\":${list.is_repo},\"hasOriginRemote\":${list.is_repo && has_remote(setup, folder, "origin")}}"
+}
+
+/// Make a worktree with `branch`, or with `new_branch` starting from it. An empty `path` takes the usual place.
+fn add_worktree(setup: SnapshotSetup, folder: str, branch: str, new_branch: str, path: str) -> str needs { std.sys.Process } fails { SnapshotError } {
+    let name = if new_branch.is_empty() { branch.clone() } else { new_branch.clone() }
+    let place = if path.is_empty() { worktree_folder(setup, folder, name) } else { absolute_path(path, folder, setup.home) }
+    let args: Vec<str> = ["worktree", "add"]
+    // The new branch must not follow its base, or a push could go there.
+    if !new_branch.is_empty() { for arg in ["--no-track", "-b", new_branch.clone()] { args.push(arg.clone()) } }
+    for arg in ["--", place.clone(), branch.clone()] { args.push(arg.clone()) }
+    let _ = git_said(setup, folder, args, CHECKOUT_NS)?
+    place
+}
+
+/// Of a pull request named by number, URL or branch. Also whether its branch is in another repository.
+fn resolve_pull_request(setup: SnapshotSetup, folder: str, reference: str) -> (PullRequest, bool) needs { std.sys.Process, std.sys.Fs } fails { SnapshotError } {
+    let name = reference.trim().clone()
+    if name.starts_with("#") { name = name[1..].clone() }
+    if name.is_empty() || name.starts_with("-") { fail SnapshotError { message: "Name a pull request by its number or URL." } }
+    let text = host_said(setup, folder, "gh", ["pr", "view", name, "--json", "$PR_FIELDS,isCrossRepository"])?
+    let found = parse_pull_requests("[$text]") ?? []
+    if found.is_empty() { fail SnapshotError { message: "GitHub CLI returned invalid pull request JSON." } }
+    (found[0].clone(), flag(parsed(text), "isCrossRepository"))
+}
+
+fn prepare_pull_request(setup: SnapshotSetup, folder: str, reference: str, local: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { SnapshotError } {
+    let (pr, foreign) = resolve_pull_request(setup, folder, reference)?
+    let served = served_pull_request(pr, pr.head)
+    if local {
+        let _ = host_said(setup, folder, "gh", ["pr", "checkout", "${pr.number}"])?
+        return "{\"pullRequest\":$served,\"branch\":${std.json.encode(head_branch(setup, folder) ?? pr.head.clone())},\"worktreePath\":null}"
+    }
+    let branch = if foreign { "b1code/pr-${pr.number}/${backend.branch_fragment(pr.head)}" } else { pr.head.clone() }
+    for known in list_branches(setup, folder).branches {
+        if known.remote || known.name != branch { continue }
+        if known.current { fail SnapshotError { message: "This PR branch is already checked out in the main repo. Use Local, or switch the main repo off that branch before creating a worktree thread." } }
+        if known.worktree is .Some(path) { return "{\"pullRequest\":$served,\"branch\":${std.json.encode(branch)},\"worktreePath\":${std.json.encode(path)}}" }
+    }
+    let remote = primary_remote(setup, folder)
+    if remote.is_empty() { fail SnapshotError { message: "This repository has no remote." } }
+    // Without "+", git refuses to drop commits that are only here.
+    let from = if foreign { "refs/pull/${pr.number}/head" } else { "refs/heads/${pr.head}" }
+    let _ = git_said(setup, folder, ["fetch", "--quiet", "--no-tags", "--", remote.clone(), "$from:refs/heads/$branch"], GIT_NETWORK_NS)?
+    if !foreign { let _ = git_said(setup, folder, ["branch", "--set-upstream-to", "$remote/${pr.head}", branch.clone()], GIT_STATUS_NS) catch { _ => "" } }
+    let path = add_worktree(setup, folder, branch, "", "")?
+    "{\"pullRequest\":$served,\"branch\":${std.json.encode(branch)},\"worktreePath\":${std.json.encode(path)}}"
+}
+
+// --- Actions ---
+
+fn action_named(name: str) -> Option<GitAction> {
+    match name { "commit" => .Some(.Commit), "commit_push" => .Some(.CommitPush), "commit_push_pr" => .Some(.CommitPushPr), _ => .None }
+}
+
+fn served_result(r: ActionResult, action: str) -> str {
+    let branch = if r.new_branch.is_empty() { "{\"status\":\"skipped_not_requested\"}" } else { "{\"status\":\"created\",\"name\":${std.json.encode(r.new_branch)}}" }
+    let commit = if r.commit.is_empty() { "{\"status\":\"skipped_no_changes\"}" } else { "{\"status\":\"created\",\"commitSha\":\"${r.commit}\",\"subject\":${std.json.encode(r.subject)}}" }
+    let push = "{\"status\":\"skipped_not_requested\"}"
+    if r.action != .Commit {
+        let upstream = if r.push.upstream.is_empty() { "" } else { ",\"upstreamBranch\":${std.json.encode(r.push.upstream)}" }
+        push = "{\"status\":\"${if r.push.pushed { "pushed" } else { "skipped_up_to_date" }}\",\"branch\":${std.json.encode(r.push.branch)}$upstream${if r.push.set_upstream { ",\"setUpstream\":true" } else { "" }}}"
+    }
+    let pr = "{\"status\":\"skipped_not_requested\"}"
+    if r.pr is .Some(made) {
+        let known = if made.pr is .Some(p) { ",\"url\":${std.json.encode(p.url)},\"number\":${p.number}" } else { "" }
+        pr = "{\"status\":\"${if made.created { "created" } else { "opened_existing" }}\"$known,\"baseBranch\":${std.json.encode(made.base)},\"headBranch\":${std.json.encode(made.head)},\"title\":${std.json.encode(made.title)}}"
+    }
+    "{\"action\":\"$action\",\"branch\":$branch,\"commit\":$commit,\"push\":$push,\"pr\":$pr}"
+}
+
+fn progress(tell: std.sync.Channel<server.Inbound>, client: u64, base: str, more: str) { let _ = tell.try_send(.Push { client: .Some(client), channel: PROGRESS_CHANNEL, data: "$base,$more}" }) }
+
+/// Run an action and tell the client that asked what it is at.
+fn run_served_action(ask: server.MachineAsk, files: ServedFiles, setup: SnapshotSetup, folder: str, body: std.json.Value, tell: std.sync.Channel<server.Inbound>) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+} fails { SnapshotError } {
+    let name = payload_text(body, "action")
+    let .Some(action) = action_named(name) else { fail SnapshotError { message: "Unknown git action: $name" } }
+    let want = ActionRequest { action, message: payload_text(body, "commitMessage"), feature_branch: flag(body, "featureBranch") }
+    if body.get_view("filePaths") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(path) { want.files.push(path.as_str() ?? "") } } }
+    let settings = load_settings(files.home).store.saved
+    let model = payload_text(body, "textGenerationModel")
+    if model.is_empty() { model = if settings.get("codex").extra.text_model.is_empty() { backend.TEXT_GENERATION_MODEL } else { settings.get("codex").extra.text_model } }
+    let text = ask_registry(ask, settings).setup("codex", "")
+    let base = "{\"actionId\":${std.json.encode(payload_text(body, "actionId"))},\"cwd\":${std.json.encode(payload_text(body, "cwd"))},\"action\":\"$name\""
+
+    let phases: Vec<str> = []
+    if want.feature_branch { phases.push("\"branch\"") }
+    phases.push("\"commit\"")
+    if action != .Commit { phases.push("\"push\"") }
+    if action == .CommitPushPr { phases.push("\"pr\"") }
+    progress(tell, ask.client, base, "\"kind\":\"action_started\",\"phases\":[${std.text.join(phases, ",")}]")
+    let reports = std.sync.Channel.unbounded<GitReport>()
+    defer reports.close_drain(|move _r: GitReport| ())
+    let at = std.sync.Mutex.new("")
+    defer { let _ = std.sync.Mutex.into_inner(move at) }
+    let done: Result<ActionResult, str> = scope {
+        let telling = fork {
+            loop {
+                let report = reports.recv() catch { _ => break }
+                if report is .Step { step, label } {
+                    at.with { mut s => { s = step.clone() } }
+                    progress(tell, ask.client, base, "\"kind\":\"phase_started\",\"phase\":\"$step\",\"label\":${std.json.encode(label)}")
+                }
+                if report is .Progress(line) { progress(tell, ask.client, base, "\"kind\":\"hook_output\",\"hookName\":null,\"stream\":\"stdout\",\"text\":${std.json.encode(line)}") }
+            }
+        }
+        let done: Result<ActionResult, str> = try { .Ok(run_git_action(setup, folder, want, text, model, reports)?) } catch { SnapshotError { message } => .Err(message.clone()) }
+        reports.close()
+        telling.join()
+        done
+    }
+    match done {
+        .Ok(result) => {
+            let served = served_result(result, name)
+            progress(tell, ask.client, base, "\"kind\":\"action_finished\",\"result\":$served")
+            served
+        }
+        .Err(message) => {
+            let step = at.with { mut s => s.clone() }
+            progress(tell, ask.client, base, "\"kind\":\"action_failed\",\"phase\":${if step.is_empty() { "null" } else { "\"$step\"" }},\"message\":${std.json.encode(message)}")
+            fail SnapshotError { message: message.clone() }
+        }
+    }
+}
+
+// --- All of them ---
+
+fn ServeState.claim_fetch(mut s: ServeState, folder: str, now: u64) -> bool {
+    s.fetched.retain { f => now < f.1 + UPSTREAM_FRESH_MS }
+    if s.fetched.any({ f => f.0 == folder }) { return false }
+    s.fetched.push((folder.clone(), now))
+    true
+}
+
+fn git_answer(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) -> str needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+} fails { server.RequestError } {
+    let body = request_value(ask)?
+    let setup = served_snapshots(ask)
+    let folder = absolute_path(payload_text(body, "cwd"), setup.base, setup.home)
+    let branch = payload_text(body, "branch")
+    // Git would read such a name as an option.
+    if branch.starts_with("-") || payload_text(body, "newBranch").starts_with("-") { fail server.RequestError { message: "\"$branch\" is no branch name" } }
+    try {
+        match ask.tag {
+            "git.status" => {
+                let now = now_ms()
+                let fetch = std.sync.Shared.with_mutex(state) { mut s => s.claim_fetch(folder, now) }
+                status_answer(setup, folder, fetch)?
+            }
+            "git.listBranches" => branches_answer(setup, folder)
+            "git.pull" => {
+                let pulled = pull_branch(setup, folder)? != "Already up to date"
+                let status = local_status(setup, folder)?
+                "{\"status\":\"${if pulled { "pulled" } else { "skipped_up_to_date" }}\",\"branch\":${nullable(status.branch)},\"upstreamBranch\":${nullable(status.upstream)}}"
+            }
+            "git.runStackedAction" => run_served_action(ask, files, setup, folder, body, tell)?
+            "git.createWorktree" => {
+                let name = payload_text(body, "newBranch")
+                let path = add_worktree(setup, folder, branch, name, payload_text(body, "path"))?
+                "{\"worktree\":{\"path\":${std.json.encode(path)},\"branch\":${std.json.encode(if name.is_empty() { branch } else { name })}}}"
+            }
+            "git.removeWorktree" => {
+                let path = absolute_path(payload_text(body, "path"), folder, setup.home)
+                if flag(body, "force") {
+                    let _ = git_said(setup, folder, ["worktree", "remove", "--force", "--", path], CHECKOUT_NS)?
+                } else { remove_worktree(setup, Removal { root: folder.clone(), path })? }
+                "null"
+            }
+            "git.createBranch" => {
+                let _ = git_said(setup, folder, ["branch", "--", branch], GIT_STATUS_NS)?
+                "null"
+            }
+            "git.checkout" => {
+                let _ = checkout_branch(setup, folder, branch)?
+                "null"
+            }
+            "git.init" => {
+                let _ = git_said(setup, folder, ["init"], GIT_STATUS_NS)?
+                "null"
+            }
+            "git.resolvePullRequest" => {
+                let pr = resolve_pull_request(setup, folder, payload_text(body, "reference"))?.0
+                "{\"pullRequest\":${served_pull_request(pr, pr.head)}}"
+            }
+            "git.preparePullRequestThread" => prepare_pull_request(setup, folder, payload_text(body, "reference"), payload_text(body, "mode") == "local")?
+            other => fail server.RequestError { message: server.unknown_method(other) }
+        }
+    } catch {
+        SnapshotError { message } => fail server.RequestError { message: message.clone() }
+        _ => ?
+    }
+}

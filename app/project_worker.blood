@@ -15,11 +15,15 @@ struct ProjectSetup { base: str, home: str, env: Vec<str> }
 fn project_setup(env: Vec<str>) -> ProjectSetup needs { std.sys.Env, std.sys.Fs } {
     let base = std.path.resolve(".") catch { _ => "." }
     let home = if std.os.target() == .Windows { env_or("USERPROFILE", base) } else { env_or("HOME", base) }
-    let env = env.clone()
-    // Nobody can answer a question: fail with git's message instead of waiting.
-    env.push("GIT_TERMINAL_PROMPT=0")
-    env.push("SSH_ASKPASS_REQUIRE=force")
-    ProjectSetup { base, home, env }
+    ProjectSetup { base, home, env: unattended(env) }
+}
+
+/// Nobody can answer a question: fail with git's message instead of waiting.
+fn unattended(env: Vec<str>) -> Vec<str> {
+    let out = env.clone()
+    out.push("GIT_TERMINAL_PROMPT=0")
+    out.push("SSH_ASKPASS_REQUIRE=force")
+    out
 }
 
 // --- Lookups ---

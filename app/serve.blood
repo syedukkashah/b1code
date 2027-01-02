@@ -8,6 +8,8 @@ pub struct ServeState {
     /// Somebody asks the CLIs that were due.
     checking: bool = false,
     latest: LatestVersions = LatestVersions {},
+    /// When the upstream of a folder was fetched last.
+    fetched: Vec<(str, u64)> = [],
 }
 
 pub layer ServeMachine(state: std.sync.Shared<std.sync.Mutex<ServeState>>): server.Machine needs {
@@ -37,6 +39,7 @@ fn serve(ask: server.MachineAsk, state: std.sync.Shared<std.sync.Mutex<ServeStat
 fn served(ask: server.MachineAsk, files: ServedFiles, state: std.sync.Shared<std.sync.Mutex<ServeState>>, tell: std.sync.Channel<server.Inbound>) -> str needs {
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, backend.AgentProcess, PackageVersions,
 } fails { server.RequestError } {
+    if ask.tag.starts_with("git.") { return git_answer(ask, files, state, tell)? }
     match ask.tag {
         "server.getConfig" => config_answer(ask, files, state)
         "server.refreshProviders" => refresh_providers(ask, files, state, tell, payload_text(request_value(ask)?, "instanceId"))

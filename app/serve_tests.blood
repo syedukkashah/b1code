@@ -83,7 +83,7 @@ test "settings that cannot be used change nothing" {
             assert asked(home, "server.updateSettings", bad, state).starts_with("! Invalid settings: ")
             assert asked(home, "server.getSettings", "", state) == before
         }
-        assert asked(home, "git.unheard", "", state) == "! Unknown method: git.unheard"
+        assert asked(home, "server.unheard", "", state) == "! Unknown method: server.unheard"
     }
 }
 
