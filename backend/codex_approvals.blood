@@ -11,11 +11,13 @@ const CODEX_THREAD_REQUEST: u64 = 2
 /// Asks whether the Windows sandbox is set up. Its answer only ever adds a warning.
 const CODEX_SANDBOX_REQUEST: u64 = 4
 const CODEX_SANDBOX_WARNING: str = "Codex sandbox needs setup: accept the Windows admin prompt"
-const CODEX_TURN_REQUEST: u64 = 3
+const CODEX_STOP_REQUEST: u64 = 3
+/// The later requests count from here.
+const CODEX_FIRST_REQUEST: u64 = 10
 const CODEX_POLICY: str = r#""approvalPolicy":"untrusted","approvalsReviewer":"user""#
 const CODEX_FULL_POLICY: str = r#""approvalPolicy":"never""#
 
-/// Per-turn streaming state for the single agent message item.
+/// Streaming state for the current agent message item.
 struct CodexState { current_item: str, last_text: str }
 
 pub fn codex_server_command(request: TurnRequest) -> std.sys.Command {
@@ -27,6 +29,12 @@ pub fn codex_server_command(request: TurnRequest) -> std.sys.Command {
 
 /// The handshake, then the thread to start or resume. The turn follows once the thread is up.
 fn codex_opening(request: TurnRequest) -> str {
+    let hello = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"b1code","version":"0"},"capabilities":{"experimentalApi":true,"requestAttestation":false}}}"#
+    let ready = if request.runtime_mode == .FullAccess { "" } else { "{\"id\":$CODEX_SANDBOX_REQUEST,\"method\":\"windowsSandbox/readiness\"}\n" }
+    "$hello\n{\"method\":\"initialized\"}\n$ready${codex_open_thread(request)}"
+}
+
+fn codex_open_thread(request: TurnRequest) -> str {
     let access = if request.runtime_mode == .FullAccess { "\"sandbox\":\"danger-full-access\",$CODEX_FULL_POLICY" } else { "\"sandbox\":\"workspace-write\",$CODEX_POLICY" }
     let settings = "\"model\":${json_str(request.model)},\"cwd\":${json_str(request.cwd)},$access${codex_thread_options(request)}"
     let open = if request.resume_id() is .Some(thread_id) {
@@ -34,13 +42,11 @@ fn codex_opening(request: TurnRequest) -> str {
     } else {
         "\"method\":\"thread/start\",\"params\":{$settings}"
     }
-    let hello = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"b1code","version":"0"},"capabilities":{"experimentalApi":true,"requestAttestation":false}}}"#
-    let ready = if request.runtime_mode == .FullAccess { "" } else { "{\"id\":$CODEX_SANDBOX_REQUEST,\"method\":\"windowsSandbox/readiness\"}\n" }
-    "$hello\n{\"method\":\"initialized\"}\n$ready{\"id\":$CODEX_THREAD_REQUEST,$open}\n"
+    "{\"id\":$CODEX_THREAD_REQUEST,$open}\n"
 }
 
 /// `effort` is the thread's own reasoning effort, for a request that chooses none.
-fn codex_turn_start(request: TurnRequest, thread_id: str, effort: Option<str>) -> str {
+fn codex_turn_start(request: TurnRequest, thread_id: str, effort: Option<str>, id: u64 = CODEX_FIRST_REQUEST) -> str {
     let input = codex_input(request)
     let access = if request.runtime_mode == .FullAccess {
         "\"sandboxPolicy\":{\"type\":\"dangerFullAccess\"},$CODEX_FULL_POLICY"
@@ -48,7 +54,7 @@ fn codex_turn_start(request: TurnRequest, thread_id: str, effort: Option<str>) -
         let sandbox = r#""sandboxPolicy":{"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true}"#
         "$sandbox,$CODEX_POLICY"
     }
-    "{\"id\":$CODEX_TURN_REQUEST,\"method\":\"turn/start\",\"params\":{\"threadId\":${json_str(thread_id)},\"input\":$input,$access${codex_turn_options(request)},${codex_mode(request, effort)}}}\n"
+    "{\"id\":$id,\"method\":\"turn/start\",\"params\":{\"threadId\":${json_str(thread_id)},\"input\":$input,$access${codex_turn_options(request)},${codex_mode(request, effort)}}}\n"
 }
 
 /// The `collaborationMode` member. Sent with every turn, since a thread stays in the mode of its
@@ -67,30 +73,176 @@ fn codex_mode(request: TurnRequest, effort: Option<str>) -> str {
 /// The files of one announced file change; its approval request names only the item.
 struct CodexFileChange { item_id: str, files: str }
 
-/// Per-turn state of an app-server conversation.
-struct CodexServerState { thread_id: str, text: CodexState, changes: Vec<CodexFileChange> }
+/// A turn of ours that Codex was asked to start. `codex_id` is empty until Codex tells it.
+struct CodexTurn { request_id: u64, codex_id: str, turn_id: str }
 
-/// Run one Codex turn, asking through `Approvals` before each action.
-fn run_codex_approvals(
-    request: TurnRequest,
-    emit: |ProviderEvent| -> (),
-) -> Option<StreamResult> needs { AgentProcess, Approvals } {
-    let state = CodexServerState { thread_id: "", text: CodexState { current_item: "", last_text: "" }, changes: [] }
-    run_conversation(configured_server(codex_server_command(request), request), codex_opening(request)) { value =>
-        let method = str_field(value, "method") ?? ""
-        if method.is_empty() {
-            codex_response(value, request, mut state, emit)
-        } else if value.get_view("id") is .Some(id) {
-            Step.Write("{\"id\":${id.encode()},${codex_answer(method, id.encode(), value, state, emit)}}\n")
+struct CodexServerState {
+    name: str,
+    /// Empty until the thread is up.
+    thread_id: str = "",
+    /// The thread's own reasoning effort.
+    effort: Option<str> = .None,
+    text: CodexState = CodexState { current_item: "", last_text: "" },
+    changes: Vec<CodexFileChange> = [],
+    /// Turns ordered before the thread was up.
+    waiting: Vec<(str, TurnRequest)> = [],
+    /// Turns that were sent and did not begin yet, and the one that runs.
+    sent: Vec<CodexTurn> = [],
+    running: Option<CodexTurn> = .None,
+    /// Codex's id of the last turn that ended; whatever it still says about that is late.
+    last_over: str = "",
+    /// Quiet looks since Codex had a turn to begin and did not.
+    unbegun: u64 = 0,
+    next_request: u64 = CODEX_FIRST_REQUEST,
+    rollback: Option<u64> = .None,
+    stop: StopWatch = StopWatch {},
+    /// Why the session cannot go on.
+    problem: Option<str> = .None,
+}
+
+/// A prompt sent into a running turn may become part of that turn. Codex does not tell; the turn counts as
+/// joined when it has not begun so many quiet looks after the running one ended: one second.
+const CODEX_JOIN_LOOKS: u64 = 40
+
+/// Run a Codex session, asking through `Approvals` before each action.
+fn hold_codex(first: TurnRequest, name: str, mut out: Outbox, emit: |ProviderEvent| -> ()) -> Option<str> needs { AgentProcess, Approvals, SessionDesk } {
+    let state = CodexServerState { name: name.clone() }
+    let ended = hold_cli(configured_server(codex_server_command(first), first), codex_opening(first)) { said =>
+        let step: Step = .Continue
+        if said is .Some(value) {
+            state.stop.heard = true
+            let method = str_field(value, "method") ?? ""
+            if method.is_empty() {
+                step = codex_response(value, first, mut state, mut out)
+            } else if value.get_view("id") is .Some(id) {
+                let turn_id = state.turn_now(mut out) ?? ""
+                out.deliver(emit)
+                let answer = codex_answer(method, id.encode(), value, state) { event => emit(of_turn(turn_id, event.clone())) }
+                return .Write("{\"id\":${id.encode()},$answer}\n")
+            } else {
+                codex_notification(method, value, mut state, mut out)
+            }
         } else {
-            codex_notification(method, value, mut state, emit)
+            step = codex_order(mut state, mut out)
+        }
+        out.deliver(emit)
+        step
+    }
+    if state.problem is .Some(reason) { .Some(reason.clone()) } else { ended }
+}
+
+/// Do what the owner wants next.
+fn codex_order(mut state: CodexServerState, mut out: Outbox) -> Step needs { SessionDesk } {
+    if state.stop.over() {
+        state.end_turn(.Interrupted, mut out)
+        return state.fail("Codex did not stop its turn")
+    }
+    state.settle_joined(mut out)
+    let up = !state.thread_id.is_empty()
+    let order = next_order(.Codex { available: true }, up && state.running.is_none() && state.sent.is_empty() && state.rollback.is_none(), mut out)
+    match move order {
+        .Nothing => .Continue
+        .End => .Finish
+        .Turn { turn_id, request } => {
+            if up { return .Write(state.start(turn_id, request)) }
+            state.waiting.push((turn_id, request))
+            .Continue
+        }
+        .Interrupt => {
+            for entry in state.waiting { out.push(of_turn(entry.0, .Interrupted)) }
+            state.waiting.clear()
+            if state.running.is_none() && state.sent.is_empty() { return .Continue }
+            state.stop = StopWatch { asked: true }
+            state.interrupt()
+        }
+        .Rollback { turns } => {
+            let id = state.next_id()
+            state.rollback = .Some(id)
+            .Write("{\"id\":$id,\"method\":\"thread/rollback\",\"params\":{\"threadId\":${json_str(state.thread_id)},\"numTurns\":$turns}}\n")
         }
     }
 }
 
-fn codex_fail(message: str, emit: |ProviderEvent| -> ()) -> Step {
-    emit(.Failed(message.clone()))
+fn CodexServerState.next_id(mut state: CodexServerState) -> u64 {
+    state.next_request += 1
+    state.next_request - 1
+}
+
+fn CodexServerState.fail(mut state: CodexServerState, reason: str) -> Step {
+    state.problem = .Some(reason.clone())
     .Finish
+}
+
+/// The line that starts a turn.
+fn CodexServerState.start(mut state: CodexServerState, turn_id: str, request: TurnRequest) -> str {
+    let id = state.next_id()
+    state.sent.push(CodexTurn { request_id: id, codex_id: "", turn_id: turn_id.clone() })
+    codex_turn_start(request, state.thread_id, state.effort, id)
+}
+
+/// The line that stops the running turn, as soon as Codex has told its id.
+fn CodexServerState.interrupt(state: CodexServerState) -> Step {
+    let .Some(turn) = state.running else { return .Continue }
+    if turn.codex_id.is_empty() { return .Continue }
+    .Write("{\"id\":$CODEX_STOP_REQUEST,\"method\":\"turn/interrupt\",\"params\":{\"threadId\":${json_str(state.thread_id)},\"turnId\":${json_str(turn.codex_id)}}}\n")
+}
+
+/// The turn at `index` of `sent` runs now.
+fn CodexServerState.begin(mut state: CodexServerState, index: u64, mut out: Outbox) {
+    let turn = state.sent.remove(index) catch { _ => return }
+    out.push(of_turn(turn.turn_id, .TurnBegan))
+    state.unbegun = 0
+    state.running = .Some(turn)
+}
+
+/// The id of the turn that events belong to: the one that runs, or the next to begin.
+fn CodexServerState.turn_now(mut state: CodexServerState, mut out: Outbox) -> Option<str> {
+    if state.running.is_none() && !state.sent.is_empty() { state.begin(0, mut out) }
+    if state.running is .Some(turn) { .Some(turn.turn_id.clone()) } else { .None }
+}
+
+/// Codex's id of the turn that runs, when it was not known.
+fn CodexServerState.learn(mut state: CodexServerState, codex_id: str) {
+    let .Some(turn) = state.running.take() else { return }
+    if turn.codex_id.is_empty() { turn.codex_id = codex_id.clone() }
+    state.running = .Some(turn)
+}
+
+fn CodexServerState.end_turn(mut state: CodexServerState, move event: ProviderEvent, mut out: Outbox) {
+    let .Some(turn) = state.running.take() else { return }
+    out.push(of_turn(turn.turn_id, event))
+    state.last_over = turn.codex_id.clone()
+    state.stop = StopWatch {}
+    state.unbegun = 0
+}
+
+/// Codex says that the turn `codex_id` runs.
+fn CodexServerState.began(mut state: CodexServerState, codex_id: str, mut out: Outbox) {
+    if codex_id == state.last_over && !codex_id.is_empty() { return }
+    if state.running is .Some(turn) { if turn.codex_id == codex_id { return } }
+    let known = state.sent.find_index({ t => t.codex_id == codex_id })
+    if known.is_none() { known = state.sent.find_index({ t => t.codex_id.is_empty() }) }
+    if state.running is .Some(turn) {
+        if turn.codex_id.is_empty() { return state.learn(codex_id) }
+        // Codex runs one turn at a time.
+        state.end_turn(.Completed, mut out)
+    }
+    let index = known ?? {
+        // A turn that Codex started by itself.
+        state.sent.push(CodexTurn { request_id: 0, codex_id: "", turn_id: "${state.name}-$codex_id" })
+        state.sent.len() - 1
+    }
+    state.sent[index].codex_id = codex_id.clone()
+    state.begin(index, mut out)
+}
+
+/// Prompts that never became a turn of their own went into the one that ran.
+fn CodexServerState.settle_joined(mut state: CodexServerState, mut out: Outbox) {
+    if state.running.is_some() || state.sent.is_empty() || state.sent.any({ t => t.codex_id.is_empty() }) { return }
+    state.unbegun += 1
+    if state.unbegun < CODEX_JOIN_LOOKS { return }
+    for turn in state.sent { out.push(of_turn(turn.turn_id, .TurnJoined)) }
+    state.sent.clear()
 }
 
 /// The answer to one of our own requests.
@@ -98,82 +250,180 @@ fn codex_response(
     value: std.json.Value,
     request: TurnRequest,
     mut state: CodexServerState,
-    emit: |ProviderEvent| -> (),
+    mut out: Outbox,
 ) -> Step {
-    let id: Option<u64> = if value.get_view("id") is .Some(found) { found.as_u64() } else { .None }
-    if id == .Some(CODEX_SANDBOX_REQUEST) {
+    let id: u64 = if value.get_view("id") is .Some(found) { found.as_u64() ?? 0 } else { 0 }
+    let refused: Option<str> = if value.get_view("error") is .Some(error) { .Some(str_field(error, "message") ?? "Codex refused the request") } else { .None }
+    if id == CODEX_SANDBOX_REQUEST {
         // Codex then raises an admin prompt at the first allowed command, and reports the command
         // as blocked when nobody accepts it. Versions without the request answer with an error.
         let status: Option<str> = if value.get_view("result") is .Some(ready) { str_field(ready, "status") } else { .None }
-        if status == .Some("updateRequired") { emit(.Activity { tone: "error", summary: CODEX_SANDBOX_WARNING.clone() }) }
+        if status == .Some("updateRequired") { out.push(.Activity { tone: "error", summary: CODEX_SANDBOX_WARNING.clone() }) }
         return .Continue
     }
-    if value.get_view("error") is .Some(error) {
-        return codex_fail(str_field(error, "message") ?? "Codex refused the request", emit)
+    // A turn that ended meanwhile cannot be stopped; `StopWatch` covers the rest.
+    if id == CODEX_STOP_REQUEST { return .Continue }
+    if state.rollback == .Some(id) {
+        state.rollback = .None
+        out.push(.RolledBack { problem: refused })
+        return .Continue
     }
-    if id != .Some(CODEX_THREAD_REQUEST) { return .Continue }
-    let .Some(result) = value.get_view("result") else { return codex_fail("Codex returned no thread", emit) }
+    if id >= CODEX_FIRST_REQUEST { return codex_turn_response(id, refused, value, mut state, mut out) }
+    if refused is .Some(message) {
+        // The thread is gone, so the next best is a new one, as in t1code.
+        let gone = has_any(message.lower(), ["not found", "missing thread", "no such thread", "unknown thread", "does not exist"])
+        if id != CODEX_THREAD_REQUEST || request.resume_id().is_none() || !gone { return state.fail(message) }
+        let fresh = request.clone()
+        fresh.resume = .None
+        return .Write(codex_open_thread(fresh))
+    }
+    if id != CODEX_THREAD_REQUEST { return .Continue }
+    let .Some(result) = value.get_view("result") else { return state.fail("Codex returned no thread") }
     let thread_id: Option<str> = if result.get_view("thread") is .Some(thread) { str_field(thread, "id") } else { .None }
-    let .Some(started) = thread_id else { return codex_fail("Codex returned no thread", emit) }
+    let .Some(started) = thread_id else { return state.fail("Codex returned no thread") }
     state.thread_id = started.clone()
-    emit(.SessionReady { session_id: .Some(started.clone()) })
+    state.effort = str_field(result, "reasoningEffort")
+    out.push(.SessionReady { session_id: .Some(started) })
     // Managed settings can override what was asked for.
     let asks = str_field(result, "approvalPolicy") == .Some("untrusted") && str_field(result, "approvalsReviewer") == .Some("user")
-    if request.runtime_mode != .FullAccess && !asks {
-        return codex_fail("Codex did not accept approval-required mode", emit)
-    }
-    .Write(codex_turn_start(request, started, str_field(result, "reasoningEffort")))
+    if request.runtime_mode != .FullAccess && !asks { return state.fail("Codex did not accept approval-required mode") }
+    let lines = ""
+    let waiting: Vec<(str, TurnRequest)> = []
+    std.mem.swap(mut waiting, mut state.waiting)
+    for entry in waiting { lines.push(state.start(entry.0, entry.1)) }
+    if lines.is_empty() { .Continue } else { .Write(lines) }
 }
 
-fn codex_notification(
-    method: str,
-    value: std.json.Value,
-    mut state: CodexServerState,
-    emit: |ProviderEvent| -> (),
-) -> Step {
-    let .Some(params) = value.get_view("params") else { return .Continue }
+/// The answer to `turn/start`.
+fn codex_turn_response(id: u64, refused: Option<str>, value: std.json.Value, mut state: CodexServerState, mut out: Outbox) -> Step {
+    let codex_id = ""
+    if value.get_view("result") is .Some(result) {
+        if result.get_view("turn") is .Some(turn) { codex_id = str_field(turn, "id") ?? "" }
+    }
+    if state.running is .Some(turn) {
+        if turn.request_id == id {
+            if refused is .Some(message) {
+                state.end_turn(.Failed(message.clone()), mut out)
+                return .Continue
+            }
+            state.learn(codex_id)
+            return if state.stop.asked { state.interrupt() } else { .Continue }
+        }
+    }
+    let .Some(index) = state.sent.find_index({ t => t.request_id == id }) else { return .Continue }
+    if refused is .Some(message) {
+        let turn = state.sent.remove(index) catch { _ => return .Continue }
+        out.push(of_turn(turn.turn_id, .Failed(message.clone())))
+        return .Continue
+    }
+    if state.running is .Some(turn) {
+        if turn.codex_id == codex_id {
+            out.push(of_turn(state.sent[index].turn_id, .TurnJoined))
+            let _ = try state.sent.remove(index)
+        } else {
+            state.sent[index].codex_id = codex_id
+        }
+        return .Continue
+    }
+    state.sent[index].codex_id = codex_id
+    state.begin(index, mut out)
+    if state.stop.asked { state.interrupt() } else { .Continue }
+}
+
+fn codex_notification(method: str, value: std.json.Value, mut state: CodexServerState, mut out: Outbox) {
+    let .Some(params) = value.get_view("params") else { return }
     // Sub-agents run in threads of their own. Their file changes need approval too, but their
     // text and their turn's end are not ours.
     let ours = str_field(params, "threadId") == .Some(state.thread_id.clone())
-    let out: Vec<ProviderEvent> = []
-    let step: Step = .Continue
+    let news: Vec<ProviderEvent> = []
     match method {
         "item/started" | "item/completed" => {
             if params.get_view("item") is .Some(item) {
-                codex_server_item(item, method == "item/completed", ours, mut out, mut state)
+                codex_server_item(item, method == "item/completed", ours, mut news, mut state)
             }
         }
         "item/agentMessage/delta" => {
             if ours {
-                let item_id = str_field(params, "itemId") ?? ""
-                if item_id != state.text.current_item { state.text = CodexState { current_item: item_id, last_text: "" } }
+                state.text_item(str_field(params, "itemId") ?? "", mut news)
                 let delta = str_field(params, "delta") ?? ""
                 state.text.last_text.push(delta)
-                if !delta.is_empty() { out.push(.AssistantDelta(delta)) }
+                if !delta.is_empty() { news.push(.AssistantDelta(delta)) }
             }
         }
         "turn/plan/updated" => {
             if ours {
-                out.push(.PlanUpdated { explanation: str_field(params, "explanation") ?? "", steps: read_plan_steps(params) })
+                news.push(.PlanUpdated { explanation: str_field(params, "explanation") ?? "", steps: read_plan_steps(params) })
             }
         }
+        // Codex tells this after a resume too, with no turn.
+        "thread/tokenUsage/updated" => if ours && codex_usage(params) is .Some(usage) { out.push(.Usage(usage)) }
+        "turn/started" => if ours { state.began(codex_turn_id(params), mut out) }
         "turn/completed" => {
             if ours {
-                out.push(codex_turn_end(params))
-                step = .Finish
+                let codex_id = codex_turn_id(params)
+                if state.sent.any({ t => t.codex_id == codex_id && !codex_id.is_empty() }) { state.began(codex_id, mut out) }
+                if state.is_late(codex_id) { return }
+                let _ = state.turn_now(mut out)
+                state.end_turn(codex_turn_end(params), mut out)
             }
         }
         "error" => {
             let retrying: bool = if params.get_view("willRetry") is .Some(flag) { flag.as_bool() ?? false } else { false }
-            if ours && !retrying {
-                out.push(.Failed(codex_error(params) ?? "Codex turn failed"))
-                step = .Finish
+            if ours && !retrying && !state.is_late(str_field(params, "turnId") ?? "") {
+                let _ = state.turn_now(mut out)
+                state.end_turn(.Failed(codex_error(params) ?? "Codex turn failed"), mut out)
             }
         }
         _ => ()
     }
-    for event in out { emit(event) }
-    step
+    if news.is_empty() { return }
+    let .Some(turn_id) = state.turn_now(mut out) else { return }
+    for event in news { out.push(of_turn(turn_id, event.clone())) }
+}
+
+/// Whether news about the turn `codex_id` is about one that is over.
+fn CodexServerState.is_late(state: CodexServerState, codex_id: str) -> bool {
+    if codex_id.is_empty() { return false }
+    if codex_id == state.last_over { return true }
+    let .Some(turn) = state.running else { return false }
+    !turn.codex_id.is_empty() && turn.codex_id != codex_id
+}
+
+fn codex_turn_id(params: std.json.Value) -> str {
+    if params.get_view("turn") is .Some(turn) { str_field(turn, "id") ?? "" } else { "" }
+}
+
+/// The text that follows belongs to the message `item_id`.
+fn CodexServerState.text_item(mut state: CodexServerState, item_id: str, mut out: Vec<ProviderEvent>) {
+    if item_id == state.text.current_item { return }
+    state.text = CodexState { current_item: item_id.clone(), last_text: "" }
+    out.push(.MessageStarted(item_id.clone()))
+}
+
+/// After t1code's `normalizeCodexTokenUsage`.
+fn codex_usage(params: std.json.Value) -> Option<TokenUsage> {
+    let usage = params.get_view("tokenUsage")?
+    let last = usage.get_view("last")?
+    let used = last.get_view("totalTokens")?.as_u64()?
+    if used == 0 { return .None }
+    let counts: Vec<(str, u64)> = [("usedTokens", used)]
+    if usage.get_view("total") is .Some(total) {
+        let processed = count_field(total, "totalTokens") ?? 0
+        if processed > used { counts.push(("totalProcessedTokens", processed)) }
+    }
+    if count_field(usage, "modelContextWindow") is .Some(max) { counts.push(("maxTokens", max)) }
+    let parts: Vec<(str, str)> = [
+        ("inputTokens", "lastInputTokens"), ("cachedInputTokens", "lastCachedInputTokens"),
+        ("outputTokens", "lastOutputTokens"), ("reasoningOutputTokens", "lastReasoningOutputTokens"),
+    ]
+    for part in parts { if count_field(last, part.0) is .Some(n) { counts.push((part.0.clone(), n)) } }
+    counts.push(("lastUsedTokens", used))
+    for part in parts { if count_field(last, part.0) is .Some(n) { counts.push((part.1.clone(), n)) } }
+    .Some(TokenUsage { counts, compacts: true })
+}
+
+fn count_field(value: std.json.Value, key: str) -> Option<u64> {
+    if value.get_view(key) is .Some(found) { found.as_u64() } else { .None }
 }
 
 /// `error.message` of `value`.
@@ -185,7 +435,7 @@ fn codex_turn_end(params: std.json.Value) -> ProviderEvent {
     let .Some(turn) = params.get_view("turn") else { return .Failed("Codex turn failed") }
     match str_field(turn, "status") ?? "" {
         "completed" => .Completed
-        "interrupted" => .Failed("Codex turn was interrupted")
+        "interrupted" => .Interrupted
         _ => .Failed(codex_error(turn) ?? "Codex turn failed")
     }
 }
@@ -202,14 +452,18 @@ fn codex_server_item(
     if item_type == "fileChange" && !completed {
         state.changes.push(CodexFileChange { item_id: item_id.clone(), files: codex_files(item) ?? "" })
     }
-    if !completed { return }
+    if !completed {
+        if codex_work_item(item) is .Some(row) { out.push(.ToolStarted(row)) }
+        return
+    }
     // A denied action is in the work log already.
     if str_field(item, "status") == .Some("declined") { return }
     match item_type {
         "agentMessage" => {
             if !ours { return }
-            if item_id != state.text.current_item { state.text = CodexState { current_item: item_id, last_text: "" } }
+            state.text_item(item_id, mut out)
             push_new_text(str_field(item, "text") ?? "", mut state.text.last_text, mut out)
+            out.push(.MessageEnded)
         }
         "plan" => {
             let plan = (str_field(item, "text") ?? "").trim()

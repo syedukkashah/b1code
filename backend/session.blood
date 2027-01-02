@@ -1,0 +1,187 @@
+// Keeps a provider CLI running for all turns of a thread, as t1code's `codexAppServerManager.ts` and
+// `ClaudeAdapter.ts` do. The next turn then starts without a new process, a prompt can reach a turn that
+// runs, and a stop ends the turn instead of the process. The driver is in `codex_approvals.blood`.
+//
+// What the owner wants comes through `SessionDesk`; what the CLI reports goes out as `ProviderEvent`,
+// wrapped in `.OfTurn` where it belongs to a turn.
+namespace backend
+
+pub enum SessionOrder {
+    /// There is no order.
+    Nothing,
+    /// Start a turn, whose events then carry `turn_id`.
+    Turn { turn_id: str, request: TurnRequest },
+    /// Stop the turn that runs.
+    Interrupt,
+    /// Have the agent forget its last turns. Answered with `.RolledBack`.
+    Rollback { turns: u64 },
+    /// Close the session.
+    End,
+}
+
+/// Where a session gets its orders.
+pub service SessionDesk {
+    /// The next order. `wait` tells that the CLI has nothing to do, so the call may take up to a second.
+    fn next(wait: bool) -> SessionOrder
+}
+
+/// Whether the CLI of this adapter stays for the thread's next turns. The others run once for each.
+pub fn ProviderAdapter.keeps_session(a: ProviderAdapter) -> bool { a is .Codex { .. } }
+
+/// Whether a session that `old` started can run `new`. What a CLI only takes at its start needs a new one.
+pub fn ProviderAdapter.fits(a: ProviderAdapter, old: TurnRequest, new: TurnRequest) -> bool {
+    if old.cwd != new.cwd || old.runtime_mode != new.runtime_mode { return false }
+    let .Some(before) = old.setup else { return new.setup.is_none() }
+    let .Some(after) = new.setup else { return false }
+    if before.binary != after.binary || before.env != after.env || before.args != after.args { return false }
+    // `turn/start` takes the other options of Codex.
+    if a is .Codex { .. } { before.option("verbosity") == after.option("verbosity") } else { before.options == after.options }
+}
+
+/// Run the session until `SessionDesk` ends it or the CLI does; `.Some` is why the CLI did. `first` is the
+/// turn to come, for its settings; it still has to be ordered. `name` is part of the ids made here, and
+/// differs between sessions.
+pub fn ProviderAdapter.hold(
+    a: ProviderAdapter,
+    first: TurnRequest,
+    name: str,
+    emit: |ProviderEvent| -> (),
+) -> Option<str> needs { AgentProcess, Approvals, SessionDesk } {
+    let out = Outbox { ready: first.resume_id().is_none() }
+    let ended: Option<str> = match a {
+        .Codex { .. } => hold_codex(first, name, mut out, emit)
+        _ => .Some("${a.kind().display_name()} runs once for each turn")
+    }
+    let .Some(reason) = ended else { return .None }
+    if out.ready { return .Some(reason) }
+    emit(.SessionReady { session_id: .Some("") })
+    .Some(resume_failure(reason))
+}
+
+/// What a driver has to tell. The drivers fill it and `hold_cli`'s callers empty it in one place: the compiler
+/// copies a callback into every place that calls it.
+struct Outbox {
+    events: Vec<ProviderEvent> = [],
+    /// Whether the session is up, or was not to be continued.
+    ready: bool,
+}
+
+fn Outbox.push(mut out: Outbox, move event: ProviderEvent) {
+    if event is .SessionReady { .. } { out.ready = true }
+    if !out.ready {
+        if event is .OfTurn { turn_id, event: inner } {
+            if inner.view() is .Failed(reason) {
+                // An agent that cannot continue its session would fail every later turn too.
+                out.ready = true
+                out.events.push(.SessionReady { session_id: .Some("") })
+                out.events.push(of_turn(turn_id, .Failed(resume_failure(reason))))
+                return
+            }
+        }
+    }
+    out.events.push(event)
+}
+
+fn Outbox.deliver(mut out: Outbox, emit: |ProviderEvent| -> ()) {
+    for event in out.events { emit(event) }
+    out.events.clear()
+}
+
+fn of_turn(turn_id: str, move event: ProviderEvent) -> ProviderEvent { .OfTurn { turn_id: turn_id.clone(), event: std.Box.new(event) } }
+
+/// The next order. A turn that the adapter cannot run fails here.
+fn next_order(a: ProviderAdapter, wait: bool, mut out: Outbox) -> SessionOrder needs { SessionDesk } {
+    let order = SessionDesk.next(wait)
+    if order is .Turn { turn_id, request } {
+        if image_refusal(a, request) is .Some(reason) {
+            out.push(of_turn(turn_id, .Failed(reason)))
+            return .Nothing
+        }
+    }
+    order
+}
+
+/// Run `command`, and give `handle` each JSON line, and `.None` when it is time to look for orders. After
+/// `.Finish` the answer is `.None`, otherwise the reason why the CLI ended.
+fn hold_cli(command: std.sys.Command, input: str, handle: |Option<std.json.Value>| -> Step) -> Option<str> needs { AgentProcess } {
+    let finished = false
+    let result = AgentProcess.hold(command, input) { said =>
+        if finished { return .Finish }
+        let step: Step = .Continue
+        if said is .Some(line) {
+            // Lines that are not JSON are skipped.
+            if (try std.json.Value.parse(line.trim())) is .Ok(value) { step = handle(.Some(value)) }
+        } else {
+            step = handle(.None)
+        }
+        if step == .Finish { finished = true }
+        step
+    }
+    if finished { return .None }
+    match result {
+        .StartFailed { reason } => .Some("failed to start provider: $reason")
+        .Exited { success, stderr } => .Some(if success { "the provider stopped before the turn ended" } else { failure_reason(stderr) })
+    }
+}
+
+/// How long a CLI has for stopping a turn. A quiet look (`HOLD_LOOK_NS`) uses `QUIET_LOOK` of it, which makes
+/// 10 seconds; one after output uses 1, since those come in quick succession.
+const STOP_PATIENCE: u64 = 8_000
+const QUIET_LOOK: u64 = 20
+
+/// Watches a CLI that was told to stop its turn.
+struct StopWatch { asked: bool = false, spent: u64 = 0, heard: bool = false }
+
+/// Whether the patience is used up. Called once for each look.
+fn StopWatch.over(mut w: StopWatch) -> bool {
+    if w.asked { w.spent += if w.heard { 1 } else { QUIET_LOOK } }
+    w.heard = false
+    w.spent > STOP_PATIENCE
+}
+
+// --- One turn in a session of its own ---
+
+struct SingleTurn { given: bool = false, over: bool = false }
+
+layer SingleTurnDesk(turn: view std.sync.Mutex<SingleTurn>, request: TurnRequest): SessionDesk {
+    fn next(wait: bool) -> SessionOrder {
+        turn.with { mut t =>
+            if t.over { return .End }
+            if t.given { return .Nothing }
+            t.given = true
+            .Turn { turn_id: "turn", request: request.clone() }
+        }
+    }
+}
+
+/// Whether only an owner of sessions takes this event.
+fn ProviderEvent.is_detail(event: ProviderEvent) -> bool {
+    event is .TurnBegan | .TurnJoined | .MessageStarted(_) | .MessageEnded | .ToolStarted(_) | .ToolUpdated(_) | .Usage(_)
+}
+
+/// Run one turn. Only its own events go to `emit`, as the adapters without a session have them.
+fn run_single(a: ProviderAdapter, request: TurnRequest, emit: |ProviderEvent| -> ()) needs { AgentProcess, Approvals } {
+    let turn = std.sync.Mutex.new(SingleTurn {})
+    provide { SingleTurnDesk(turn, request.clone()) } { run_in_desk(a, request, turn, emit) }
+    let _ = std.sync.Mutex.into_inner(move turn)
+}
+
+fn run_in_desk(a: ProviderAdapter, request: TurnRequest, turn: view std.sync.Mutex<SingleTurn>, emit: |ProviderEvent| -> ()) needs {
+    AgentProcess, Approvals, SessionDesk,
+} {
+    let over = false
+    let ended = a.hold(request, "run") { event =>
+        let shown: Option<ProviderEvent> = .None
+        if event is .OfTurn { event: inner, .. } {
+            let inside = inner.view()
+            if inside is .Completed | .Failed(_) | .Interrupted {
+                over = true
+                turn.with { mut t => { t.over = true } }
+            }
+            if inside is .Interrupted { shown = .Some(.Failed("${a.kind().display_name()} turn was interrupted")) }
+            else if !inside.is_detail() { shown = .Some(inside.to_owned()) }
+        } else if !(event is .Usage(_)) { shown = .Some(event.clone()) }
+        if shown is .Some(known) { emit(known) }
+    }
+    if ended is .Some(reason) && !over { emit(.Failed(reason)) }
+}

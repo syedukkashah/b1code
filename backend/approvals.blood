@@ -53,11 +53,10 @@ fn converse_with(
     emit: |ProviderEvent| -> (),
 ) -> Option<StreamResult> needs { AgentProcess, Approvals } {
     match a {
-        .Codex { .. } => run_codex_approvals(request, emit)
         .Claude { .. } => run_claude_approvals(request, emit)
         .Cursor { .. } => run_cursor(request, emit)
         // `opencode run` has no way to ask, and would act without it.
-        .OpenCode { .. } | .Fallback { .. } => {
+        _ => {
             emit(.Failed("${a.kind().display_name()} cannot ask for approval here; switch to full-access"))
             Option.None
         }
