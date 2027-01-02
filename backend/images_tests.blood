@@ -27,8 +27,8 @@ test "claude gets images over stdin in both runtime modes" {
         let done: Vec<str> = [r#"{"type":"result","subtype":"success","is_error":false}"#]
         let ran = run_asked(.Claude { available: true }, with_image(mode, "a.png"), done, false, true)
         assert ran.events == [ProviderEvent.Completed]
-        assert ran.sent.len() == 1
-        assert ran.sent[0].contains("\"content\":[$CLAUDE_IMAGE,{\"type\":\"text\",\"text\":\"say \\\"hi\\\"\"}]")
+        assert ran.sent.len() == 2
+        assert ran.sent[1].contains("\"content\":[$CLAUDE_IMAGE,{\"type\":\"text\",\"text\":\"say \\\"hi\\\"\"}]")
     }
     let args = claude_command(with_image(.FullAccess, "a.png")).args
     assert std.text.join(args[0..5].to_vec(), " ") == "-p --input-format stream-json --output-format stream-json"

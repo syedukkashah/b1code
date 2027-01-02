@@ -1,6 +1,7 @@
 // Keeps a provider CLI running for all turns of a thread, as t1code's `codexAppServerManager.ts` and
 // `ClaudeAdapter.ts` do. The next turn then starts without a new process, a prompt can reach a turn that
-// runs, and a stop ends the turn instead of the process. The driver is in `codex_approvals.blood`.
+// runs, and a stop ends the turn instead of the process. The drivers are in `codex_approvals.blood` and
+// `claude_approvals.blood`.
 //
 // What the owner wants comes through `SessionDesk`; what the CLI reports goes out as `ProviderEvent`,
 // wrapped in `.OfTurn` where it belongs to a turn.
@@ -26,7 +27,7 @@ pub service SessionDesk {
 }
 
 /// Whether the CLI of this adapter stays for the thread's next turns. The others run once for each.
-pub fn ProviderAdapter.keeps_session(a: ProviderAdapter) -> bool { a is .Codex { .. } }
+pub fn ProviderAdapter.keeps_session(a: ProviderAdapter) -> bool { a is .Codex { .. } | .Claude { .. } }
 
 /// Whether a session that `old` started can run `new`. What a CLI only takes at its start needs a new one.
 pub fn ProviderAdapter.fits(a: ProviderAdapter, old: TurnRequest, new: TurnRequest) -> bool {
@@ -50,6 +51,7 @@ pub fn ProviderAdapter.hold(
     let out = Outbox { ready: first.resume_id().is_none() }
     let ended: Option<str> = match a {
         .Codex { .. } => hold_codex(first, name, mut out, emit)
+        .Claude { .. } => hold_claude(first, name, mut out, emit)
         _ => .Some("${a.kind().display_name()} runs once for each turn")
     }
     let .Some(reason) = ended else { return .None }

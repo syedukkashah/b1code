@@ -53,7 +53,6 @@ fn converse_with(
     emit: |ProviderEvent| -> (),
 ) -> Option<StreamResult> needs { AgentProcess, Approvals } {
     match a {
-        .Claude { .. } => run_claude_approvals(request, emit)
         .Cursor { .. } => run_cursor(request, emit)
         // `opencode run` has no way to ask, and would act without it.
         _ => {

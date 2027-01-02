@@ -10,12 +10,15 @@ namespace backend
 /// Sandboxed commands would skip a whole-tool ask rule, so that is turned off as well.
 const CLAUDE_ASK_SETTINGS: str = r#"{"permissions":{"ask":["Bash","PowerShell","Monitor","Edit","Write","NotebookEdit"]},"sandbox":{"autoAllowBashIfSandboxed":false}}"#
 
-/// The command line for one Claude turn. The prompt goes in over stdin. With full access the CLI
+fn claude_mode(request: TurnRequest) -> str {
+    if request.interaction_mode == .Plan { "plan" } else if request.runtime_mode == .FullAccess { "bypassPermissions" } else { "default" }
+}
+
+/// The command line for a Claude session. Prompts go in over stdin. With full access the CLI
 /// still asks for what no mode allows by itself, such as the answers to a question.
 pub fn claude_command(request: TurnRequest) -> std.sys.Command {
     let command = std.sys.command(CLAUDE_BIN)
     let full = request.runtime_mode == .FullAccess
-    let mode = if request.interaction_mode == .Plan { "plan" } else if full { "bypassPermissions" } else { "default" }
     command.args = [
         "-p",
         "--input-format",
@@ -27,7 +30,7 @@ pub fn claude_command(request: TurnRequest) -> std.sys.Command {
         "--model",
         request.model.clone(),
         "--permission-mode",
-        mode,
+        claude_mode(request),
         "--permission-prompt-tool",
         "stdio",
     ]
@@ -46,40 +49,150 @@ pub fn claude_command(request: TurnRequest) -> std.sys.Command {
     command
 }
 
-/// The handshake and the prompt. The CLI handles its input lines in order.
-fn claude_opening(request: TurnRequest) -> str {
-    let hello = r#"{"type":"control_request","request_id":"b1code-init","request":{"subtype":"initialize","hooks":null}}"#
-    "$hello\n${claude_user_message(request)}"
+/// The CLI handles its input lines in order, so a prompt may follow at once.
+const CLAUDE_HELLO_ID: str = "b1code-init"
+
+struct ClaudeSession {
+    name: str,
+    state: ClaudeState,
+    /// The turn that runs.
+    turn: Option<str> = .None,
+    /// What the CLI was last told.
+    model: str,
+    mode: str,
+    requests: u64 = 0,
+    /// How many turns Claude started by itself.
+    own_turns: u64 = 0,
+    stop: StopWatch = StopWatch {},
+    /// Why the session cannot go on.
+    problem: Option<str> = .None,
 }
 
-/// Run one Claude turn, asking through `Approvals` before each action.
-fn run_claude_approvals(
-    request: TurnRequest,
-    emit: |ProviderEvent| -> (),
-) -> Option<StreamResult> needs { AgentProcess, Approvals } {
-    let state = ClaudeState.new()
-    let events: Vec<ProviderEvent> = []
-    run_conversation(configured(claude_command(request), request, .ClaudeAgent), claude_opening(request)) { value =>
-        match str_field(value, "type") ?? "" {
-            "control_request" => Step.Write(claude_answer(value, mut state, emit))
-            "control_response" => {
-                // Only the handshake is a request of ours.
-                let error: Option<str> = if value.get_view("response") is .Some(r) { str_field(r, "error") } else { .None }
-                if error is .Some(message) {
-                    emit(.Failed(message))
-                    Step.Finish
-                } else {
-                    Step.Continue
+/// Run a Claude session, asking through `Approvals` before each action.
+fn hold_claude(first: TurnRequest, name: str, mut out: Outbox, emit: |ProviderEvent| -> ()) -> Option<str> needs { AgentProcess, Approvals, SessionDesk } {
+    let session = ClaudeSession { name: name.clone(), state: ClaudeState { name: name.clone() }, model: first.model.clone(), mode: claude_mode(first) }
+    let hello = claude_control(CLAUDE_HELLO_ID, r#""subtype":"initialize","hooks":null"#)
+    let ended = hold_cli(configured(claude_command(first), first, .ClaudeAgent), hello) { said =>
+        let step: Step = .Continue
+        if said is .Some(value) {
+            session.stop.heard = true
+            match str_field(value, "type") ?? "" {
+                "control_request" => {
+                    let turn_id = session.turn ?? ""
+                    return .Write(claude_answer(value, mut session.state) { event => emit(of_turn(turn_id, event.clone())) })
                 }
+                "control_response" => { step = claude_control_response(value, mut session, mut out) }
+                kind => session.take_line(kind, value, mut out)
             }
-            _ => {
-                let terminal = claude_handle_event(value, mut events, mut state)
-                for event in events { emit(event) }
-                events.clear()
-                if terminal { Step.Finish } else { Step.Continue }
+        } else {
+            step = claude_order(mut session, mut out)
+        }
+        out.deliver(emit)
+        step
+    }
+    if session.problem is .Some(reason) { .Some(reason.clone()) } else { ended }
+}
+
+/// A line of the stream.
+fn ClaudeSession.take_line(mut session: ClaudeSession, kind: str, value: std.json.Value, mut out: Outbox) {
+    // Text that belongs to no turn is told again in a complete message, which starts one.
+    if kind == "stream_event" && session.turn.is_none() { return }
+    if kind == "assistant" && session.turn.is_none() {
+        session.own_turns += 1
+        session.begin("${session.name}-own-${session.own_turns}", mut out)
+    }
+    let events: Vec<ProviderEvent> = []
+    let over = claude_handle_event(value, mut events, mut session.state)
+    for event in events {
+        if event is .SessionReady { .. } | .Usage(_) { out.push(event.clone()) }
+        else if session.turn is .Some(turn_id) { out.push(of_turn(turn_id, event.clone())) }
+    }
+    if over { session.close() }
+}
+
+fn claude_control(id: str, members: str) -> str {
+    "{\"type\":\"control_request\",\"request_id\":\"$id\",\"request\":{$members}}\n"
+}
+
+fn ClaudeSession.control(mut session: ClaudeSession, members: str) -> str {
+    session.requests += 1
+    claude_control("b1code-${session.requests}", members)
+}
+
+fn ClaudeSession.begin(mut session: ClaudeSession, turn_id: str, mut out: Outbox) {
+    session.state.new_turn()
+    session.turn = .Some(turn_id.clone())
+    out.push(of_turn(turn_id, .TurnBegan))
+}
+
+/// No turn runs any more.
+fn ClaudeSession.close(mut session: ClaudeSession) {
+    session.turn = .None
+    session.stop = StopWatch {}
+}
+
+/// End the turn that runs with `event`.
+fn ClaudeSession.end_turn(mut session: ClaudeSession, move event: ProviderEvent, mut out: Outbox) {
+    let .Some(turn_id) = session.turn.take() else { return }
+    let events: Vec<ProviderEvent> = []
+    session.state.end_items(mut events)
+    events.push(event)
+    for each in events { out.push(of_turn(turn_id, each.clone())) }
+    session.close()
+}
+
+/// Do what the owner wants next.
+fn claude_order(mut session: ClaudeSession, mut out: Outbox) -> Step needs { SessionDesk } {
+    if session.stop.over() {
+        session.end_turn(.Interrupted, mut out)
+        session.problem = .Some("Claude did not stop its turn")
+        return .Finish
+    }
+    match next_order(.Claude { available: true }, session.turn.is_none(), mut out) {
+        .Nothing => .Continue
+        .End => .Finish
+        .Turn { turn_id, request } => {
+            // As in t1code: the CLI may take the prompt into what it does now or answer it afterwards, and
+            // does not tell. So the turn that ran ends here, and what follows belongs to the new one.
+            session.end_turn(.Completed, mut out)
+            let lines = ""
+            if request.model != session.model {
+                session.model = request.model.clone()
+                lines.push(session.control("\"subtype\":\"set_model\",\"model\":${json_str(request.model)}"))
             }
+            let mode = claude_mode(request)
+            if mode != session.mode {
+                lines.push(session.control("\"subtype\":\"set_permission_mode\",\"mode\":\"$mode\""))
+                session.mode = mode
+            }
+            session.begin(turn_id, mut out)
+            lines.push(claude_user_message(request))
+            .Write(lines)
+        }
+        .Interrupt => {
+            if session.turn.is_none() { return .Continue }
+            session.stop = StopWatch { asked: true }
+            .Write(session.control(r#""subtype":"interrupt""#))
+        }
+        // The CLI has no way to forget turns. t1code cuts only its own list of them, too.
+        .Rollback { .. } => {
+            out.push(.RolledBack { problem: .None })
+            .Continue
         }
     }
+}
+
+/// The answer to one of our own requests.
+fn claude_control_response(value: std.json.Value, mut session: ClaudeSession, mut out: Outbox) -> Step {
+    let .Some(response) = value.get_view("response") else { return .Continue }
+    let .Some(message) = str_field(response, "error") else { return .Continue }
+    if (str_field(response, "request_id") ?? CLAUDE_HELLO_ID) == CLAUDE_HELLO_ID {
+        session.problem = .Some(message)
+        return .Finish
+    }
+    let event: ProviderEvent = .Activity { tone: "error", summary: one_line(message, 200) }
+    if session.turn is .Some(turn_id) { out.push(of_turn(turn_id, event)) }
+    .Continue
 }
 
 /// The reply line to a control request. Anything but a tool the user allowed is refused.

@@ -91,9 +91,9 @@ const CLAUDE_DONE: str = r#"{"type":"result","subtype":"success","is_error":fals
 test "claude asks with the whole command and echoes the input when allowed" {
     let ran = claude_turn([CLAUDE_BASH.clone(), CLAUDE_DONE.clone()], true)
     assert asked(ran.events) == ["Run command (Bash):\nrm -rf \"x\"\nls"]
-    assert ran.sent.len() == 2
+    assert ran.sent.len() == 3
     assert ran.sent[0].contains("\"subtype\":\"initialize\"")
-    let reply = std.json.Value.parse(ran.sent[1])?
+    let reply = std.json.Value.parse(ran.sent[2])?
     let response = reply.get("response")?
     assert str_field(response, "request_id") == .Some("r1")
     let answer = response.get("response")?
@@ -105,8 +105,8 @@ test "claude asks with the whole command and echoes the input when allowed" {
 test "claude gets a deny when the user says no" {
     let ran = claude_turn([CLAUDE_BASH.clone(), CLAUDE_DONE.clone()], false)
     assert asked(ran.events).len() == 1
-    assert ran.sent[1].contains("\"behavior\":\"deny\"")
-    assert !ran.sent[1].contains("allow")
+    assert ran.sent[2].contains("\"behavior\":\"deny\"")
+    assert !ran.sent[2].contains("allow")
 }
 
 test "claude requests that cannot be judged are refused without asking" {
@@ -118,9 +118,9 @@ test "claude requests that cannot be judged are refused without asking" {
         CLAUDE_DONE.clone(),
     ], true)
     assert asked(ran.events).is_empty()
-    assert ran.sent.len() == 5
-    for i in 1..5 { assert !ran.sent[i].contains("\"allow\"") }
-    assert ran.sent[1].contains("\"subtype\":\"error\"")
+    assert ran.sent.len() == 6
+    for i in 2..6 { assert !ran.sent[i].contains("\"allow\"") }
+    assert ran.sent[2].contains("\"subtype\":\"error\"")
 }
 
 test "claude names edited files and shows the raw input of unknown tools" {

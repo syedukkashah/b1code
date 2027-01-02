@@ -11,55 +11,127 @@ pub fn claude_adapter() -> ProviderAdapter needs { AgentProcess } {
     .Claude { available: AgentProcess.detect(CLAUDE_BIN) }
 }
 
-/// Per-turn parser state for the Claude stream. `plan` is the last plan that was reported.
-pub struct ClaudeState { priv streamed_text: bool, priv text_emitted: bool, priv plan: str }
+/// A tool call that runs. `block` is the place of its content block, when that was streamed.
+struct ClaudeTool { block: Option<u64>, id: str, name: str, item: provider.WorkItem, input: str = "" }
 
-pub fn ClaudeState.new() -> ClaudeState { ClaudeState { streamed_text: false, text_emitted: false, plan: "" } }
+/// Parser state for the Claude stream.
+pub struct ClaudeState {
+    /// Part of the message ids.
+    priv name: str = "claude",
+    priv session_id: str = "",
+    /// Whether the turn streamed text that its next complete message repeats, and whether it has any text.
+    priv streamed_text: bool = false,
+    priv text_emitted: bool = false,
+    /// How many messages there were, and whether the last one goes on.
+    priv messages: u64 = 0,
+    priv in_message: bool = false,
+    priv tools: Vec<ClaudeTool> = [],
+    /// The last plan that was reported.
+    priv plan: str = "",
+    /// The size of the model's context, and what was last known to be in it.
+    priv window: Option<u64> = .None,
+    priv usage: Option<TokenUsage> = .None,
+}
+
+pub fn ClaudeState.new() -> ClaudeState { ClaudeState {} }
+
+/// Forget what belongs to one turn.
+fn ClaudeState.new_turn(mut state: ClaudeState) {
+    state.streamed_text = false
+    state.text_emitted = false
+}
+
+/// Add text, as a new message unless one goes on.
+fn ClaudeState.say(mut state: ClaudeState, text: str, mut out: Vec<ProviderEvent>) {
+    if text.is_empty() { return }
+    if !state.in_message {
+        state.messages += 1
+        state.in_message = true
+        out.push(.MessageStarted("${state.name}-${state.messages}"))
+    }
+    state.text_emitted = true
+    out.push(.AssistantDelta(text.clone()))
+}
+
+fn ClaudeState.end_message(mut state: ClaudeState, mut out: Vec<ProviderEvent>) {
+    if state.in_message { out.push(.MessageEnded) }
+    state.in_message = false
+}
+
+/// What is still open at the end of a turn is over too.
+fn ClaudeState.end_items(mut state: ClaudeState, mut out: Vec<ProviderEvent>) {
+    for tool in state.tools { out.push(.Tool(tool.item.clone())) }
+    state.tools.clear()
+    state.end_message(mut out)
+}
 
 /// Handle one Claude NDJSON event. Returns whether it was a terminal event.
 fn claude_handle_event(value: std.json.Value, mut out: Vec<ProviderEvent>, mut state: ClaudeState) -> bool {
     match str_field(value, "type") ?? "" {
         "system" => {
             match str_field(value, "subtype") ?? "" {
-                "init" => out.push(.SessionReady { session_id: str_field(value, "session_id") })
+                // Comes with every turn.
+                "init" => {
+                    let id = str_field(value, "session_id")
+                    if id is .Some(found) && found == state.session_id { return false }
+                    state.session_id = (id ?? "").clone()
+                    out.push(.SessionReady { session_id: id })
+                }
                 // How a sub-agent is doing.
                 "task_progress" => {
+                    state.note_usage(value, mut out)
                     let detail = str_field(value, "summary") ?? str_field(value, "description") ?? ""
                     out.push(.Tool(provider.WorkItem { title: "Reasoning update", detail: one_line(detail, 180) }))
                 }
+                "task_notification" => state.note_usage(value, mut out)
                 _ => ()
             }
             false
         }
         "stream_event" => {
-            if value.get_view("event") is .Some(event) { claude_handle_delta(event, mut out, mut state) }
+            if value.get_view("event") is .Some(event) { claude_handle_stream(event, mut out, mut state) }
             false
         }
         "assistant" => {
-            if value.get_view("message") is .Some(message) {
-                if message.get_view("content") is .Some(content) {
-                    if content.is_array() {
-                        for i in 0..content.len() {
-                            if content.at_view(i) is .Some(block) { claude_handle_block(block, mut out, mut state) }
-                        }
-                    }
+            let sub_agent = str_field(value, "parent_tool_use_id").is_some()
+            for_each_block(value) { block => claude_handle_block(block, sub_agent, mut out, mut state) }
+            false
+        }
+        // The results of tool calls come as the user's message.
+        "user" => {
+            for_each_block(value) { block =>
+                let id = str_field(block, "tool_use_id") ?? ""
+                if state.tools.find_index({ t => t.id == id && !t.id.is_empty() }) is .Some(index) {
+                    if (try state.tools.remove(index)) is .Ok(tool) { out.push(.Tool(tool.item.clone())) }
                 }
             }
             false
         }
         "result" => {
             let is_error: bool = if value.get_view("is_error") is .Some(flag) { flag.as_bool() ?? false } else { false }
-            if is_error {
-                out.push(.Failed(str_field(value, "result") ?? str_field(value, "error") ?? first_error(value) ?? "Claude turn failed"))
+            let text = str_field(value, "result") ?? ""
+            if !is_error && !state.text_emitted { state.say(text, mut out) }
+            state.end_items(mut out)
+            if state.final_usage(value) is .Some(usage) { out.push(.Usage(usage)) }
+            out.push(if claude_was_interrupted(value) {
+                .Interrupted
+            } else if is_error {
+                .Failed(str_field(value, "result") ?? str_field(value, "error") ?? first_error(value) ?? "Claude turn failed")
             } else {
-                let result = str_field(value, "result") ?? ""
-                if !state.text_emitted && result.len() > 0 { out.push(.AssistantDelta(result)) }
-                out.push(.Completed)
-            }
+                .Completed
+            })
             true
         }
         _ => false
     }
+}
+
+/// Call `each` with the content blocks of the message in `value`.
+fn for_each_block(value: std.json.Value, each: |std.json.Value| -> ()) {
+    let .Some(message) = value.get_view("message") else { return }
+    let .Some(content) = message.get_view("content") else { return }
+    if !content.is_array() { return }
+    for i in 0..content.len() { if content.at_view(i) is .Some(block) { each(block) } }
 }
 
 /// A turn that never started, such as a failed `--resume`, reports only an `errors` list.
@@ -69,40 +141,140 @@ fn first_error(value: std.json.Value) -> Option<str> {
     if errors.at_view(0) is .Some(error) { error.as_str() } else { .None }
 }
 
-fn claude_handle_delta(event: std.json.Value, mut out: Vec<ProviderEvent>, mut state: ClaudeState) {
-    if (str_field(event, "type") ?? "") != "content_block_delta" { return }
-    if event.get_view("delta") is .Some(delta) {
-        if (str_field(delta, "type") ?? "") != "text_delta" { return }
-        let text = str_field(delta, "text") ?? ""
-        if text.len() > 0 {
-            out.push(.AssistantDelta(text))
-            state.streamed_text = true
-            state.text_emitted = true
+/// Whether the result of a turn says that somebody stopped it, after t1code's `isInterruptedResult`.
+fn claude_was_interrupted(value: std.json.Value) -> bool {
+    if str_field(value, "subtype") == .Some("success") { return false }
+    let said = (first_error(value) ?? "").lower()
+    said.contains("interrupt") || said.contains("aborted")
+}
+
+fn claude_handle_stream(event: std.json.Value, mut out: Vec<ProviderEvent>, mut state: ClaudeState) {
+    let block = count_field(event, "index")
+    match str_field(event, "type") ?? "" {
+        "content_block_start" => {
+            let .Some(started) = event.get_view("content_block") else { return }
+            if (str_field(started, "type") ?? "").ends_with("tool_use") { state.start_tool(started, block, mut out) }
         }
+        "content_block_delta" => {
+            let .Some(delta) = event.get_view("delta") else { return }
+            match str_field(delta, "type") ?? "" {
+                "text_delta" => {
+                    state.streamed_text = true
+                    state.say(str_field(delta, "text") ?? "", mut out)
+                }
+                "input_json_delta" => if block is .Some(at) { state.add_input(at, str_field(delta, "partial_json") ?? "", mut out) }
+                _ => ()
+            }
+        }
+        "content_block_stop" => {
+            state.end_message(mut out)
+            for tool in mut state.tools { if tool.block == block { tool.block = .None } }
+        }
+        _ => ()
     }
 }
 
-fn claude_handle_block(block: std.json.Value, mut out: Vec<ProviderEvent>, mut state: ClaudeState) {
-    match str_field(block, "type") ?? "" {
-        "text" => {
-            // Skip if we already streamed this text via partial deltas.
-            let text = str_field(block, "text") ?? ""
-            if !state.streamed_text && text.len() > 0 {
-                out.push(.AssistantDelta(text))
-                state.text_emitted = true
-            }
+/// Questions and plans have rows of their own.
+fn is_logged_tool(name: str) -> bool { name != "ExitPlanMode" && name != "AskUserQuestion" }
+
+fn ClaudeState.start_tool(mut state: ClaudeState, started: std.json.Value, block: Option<u64>, mut out: Vec<ProviderEvent>) {
+    let name = str_field(started, "name") ?? "tool"
+    let .Some(input) = started.get_view("input") else { return }
+    if !is_logged_tool(name) { return }
+    let item = claude_work_item(name, input)
+    out.push(.ToolStarted(item.clone()))
+    state.tools.push(ClaudeTool { block, id: str_field(started, "id") ?? "", name, item })
+}
+
+/// The input of a tool call comes in pieces; the row follows once they are a whole object.
+fn ClaudeState.add_input(mut state: ClaudeState, block: u64, piece: str, mut out: Vec<ProviderEvent>) {
+    let .Some(index) = state.tools.find_index({ t => t.block == .Some(block) }) else { return }
+    state.tools[index].input.push(piece)
+    if !piece.ends_with("}") { return }
+    if (try std.json.Value.parse(state.tools[index].input)) is .Ok(input) { state.know_input(index, input, mut out) }
+}
+
+fn ClaudeState.know_input(mut state: ClaudeState, index: u64, input: std.json.Value, mut out: Vec<ProviderEvent>) {
+    let item = claude_work_item(state.tools[index].name, input)
+    if item == state.tools[index].item { return }
+    state.tools[index].item = item.clone()
+    out.push(.ToolUpdated(item))
+}
+
+/// A block of a complete message, which repeats what was streamed.
+fn claude_handle_block(block: std.json.Value, sub_agent: bool, mut out: Vec<ProviderEvent>, mut state: ClaudeState) {
+    let kind = str_field(block, "type") ?? ""
+    if kind == "text" && !sub_agent {
+        if state.streamed_text {
+            state.streamed_text = false
+            return
         }
-        "tool_use" => {
-            let tool = str_field(block, "name") ?? "tool"
-            let .Some(input) = block.get_view("input") else { return }
-            if tool == "ExitPlanMode" {
-                if claude_plan(input, mut state) is .Some(plan) { out.push(.PlanProposed(plan)) }
-            } else if tool != "AskUserQuestion" {
-                // A question has rows of its own.
-                out.push(.Tool(claude_work_item(tool, input)))
-            }
-        }
-        // Thinking is not shown, as in t1code.
-        _ => {}
+        state.end_message(mut out)
+        state.say(str_field(block, "text") ?? "", mut out)
+        state.end_message(mut out)
     }
+    // Thinking is not shown, as in t1code.
+    if kind != "tool_use" { return }
+    let .Some(input) = block.get_view("input") else { return }
+    if str_field(block, "name") == .Some("ExitPlanMode") {
+        if claude_plan(input, mut state) is .Some(plan) { out.push(.PlanProposed(plan)) }
+        return
+    }
+    let id = str_field(block, "id") ?? ""
+    if state.tools.find_index({ t => t.id == id && !id.is_empty() }) is .Some(index) {
+        state.know_input(index, input, mut out)
+    } else {
+        state.start_tool(block, .None, mut out)
+    }
+}
+
+// --- Token usage, after t1code's `normalizeClaudeTokenUsage` and `completeTurn` ---
+
+fn claude_usage(usage: std.json.Value, window: Option<u64>) -> Option<TokenUsage> {
+    let input = (count_field(usage, "input_tokens") ?? 0) + (count_field(usage, "cache_creation_input_tokens") ?? 0) + (count_field(usage, "cache_read_input_tokens") ?? 0)
+    let output = count_field(usage, "output_tokens") ?? 0
+    let total = count_field(usage, "total_tokens") ?? (input + output)
+    if total == 0 { return .None }
+    let used = if window is .Some(max) { if total < max { total } else { max } } else { total }
+    let counts: Vec<(str, u64)> = [("usedTokens", used), ("lastUsedTokens", used)]
+    if total > used { counts.push(("totalProcessedTokens", total)) }
+    if input > 0 { counts.push(("inputTokens", input)) }
+    if output > 0 { counts.push(("outputTokens", output)) }
+    if window is .Some(max) { counts.push(("maxTokens", max)) }
+    if count_field(usage, "tool_uses") is .Some(n) { counts.push(("toolUses", n)) }
+    if count_field(usage, "duration_ms") is .Some(n) { counts.push(("durationMs", n)) }
+    .Some(TokenUsage { counts })
+}
+
+fn ClaudeState.note_usage(mut state: ClaudeState, value: std.json.Value, mut out: Vec<ProviderEvent>) {
+    let .Some(told) = value.get_view("usage") else { return }
+    let .Some(usage) = claude_usage(told, state.window) else { return }
+    state.usage = .Some(usage.clone())
+    out.push(.Usage(usage))
+}
+
+/// The usage to report with the `result` of a turn.
+fn ClaudeState.final_usage(mut state: ClaudeState, result: std.json.Value) -> Option<TokenUsage> {
+    if result.get_view("modelUsage") is .Some(.Object { values, .. }) {
+        let widest: u64 = 0
+        for i in 0..values.len() {
+            let size = count_field(values[i], "contextWindow") ?? 0
+            if size > widest { widest = size }
+        }
+        if widest > 0 { state.window = .Some(widest) }
+    }
+    let whole: Option<TokenUsage> = if result.get_view("usage") is .Some(told) { claude_usage(told, state.window) } else { .None }
+    let .Some(last) = state.usage else { return whole }
+    let counts: Vec<(str, u64)> = []
+    let used = last.get("usedTokens") ?? 0
+    for entry in last.counts { if entry.0 != "maxTokens" && entry.0 != "totalProcessedTokens" { counts.push(entry.clone()) } }
+    let max = state.window ?? last.get("maxTokens") ?? 0
+    if max > 0 { counts.push(("maxTokens", max)) }
+    let total = last.get("totalProcessedTokens")
+    if whole is .Some(all) {
+        let processed = all.get("totalProcessedTokens") ?? all.get("usedTokens") ?? 0
+        if processed > used { total = .Some(processed) }
+    }
+    if total is .Some(n) { counts.push(("totalProcessedTokens", n)) }
+    .Some(TokenUsage { counts })
 }

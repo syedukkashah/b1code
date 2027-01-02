@@ -179,8 +179,8 @@ pub fn ProviderAdapter.run(
     if image_refusal(a, request) is .Some(reason) { return emit(.Failed(reason)) }
     match a {
         // These can ask the user something in either mode, which needs a two-way conversation.
-        .Codex { .. } => run_single(a, request, emit)
-        .Claude { .. } | .Cursor { .. } => run_asking(a, request, emit)
+        .Codex { .. } | .Claude { .. } => run_single(a, request, emit)
+        .Cursor { .. } => run_asking(a, request, emit)
         .OpenCode { .. } => {
             if request.runtime_mode == .ApprovalRequired { return run_asking(a, request, emit) }
             let resumed = request.resume_id().is_some()

@@ -1,7 +1,9 @@
 namespace backend
 
 fn run_claude(lines: Vec<str>) -> Vec<ProviderEvent> {
-    events_of(.Claude(ClaudeState.new()), lines)
+    let events = events_of(.Claude(ClaudeState.new()), lines)
+    events.retain({ e => !e.is_detail() })
+    events
 }
 
 test "parses a claude stream session" {
