@@ -1,0 +1,79 @@
+// The `sourceControl.*` requests of clients: repositories on GitHub and the other hosts. After t1code
+// `apps/server/src/sourceControl/SourceControlRepositoryService.ts`.
+namespace app
+
+const SERVED_CLONE_NS: u64 = 600_000_000_000
+
+fn serve_hosts(ask: server.MachineAsk, tell: std.sync.Channel<server.Inbound>) needs { std.sys.Process, std.sys.Fs, http.Client } {
+    let result: Result<str, str> = try { .Ok(hosts_answer(ask, served_snapshots(ask))?) } catch {
+        server.RequestError { message } => .Err(message.clone())
+        SnapshotError { message } => .Err(message.clone())
+    }
+    ask.reply(tell, result)
+}
+
+/// The repository a request names, and its host.
+fn named_repository(body: std.json.Value, task: str) -> (HostKind, str) fails { SnapshotError } {
+    let .Some(host) = host_kind(payload_text(body, "provider")) else {
+        fail SnapshotError { message: "Repository $task is currently supported for GitHub, GitLab, Azure DevOps, and Bitbucket only." }
+    }
+    let name = payload_text(body, "repository").trim().clone()
+    if !is_repository_path(name) { fail SnapshotError { message: "Enter the repository as owner/name." } }
+    (host, name)
+}
+
+fn served_repository(host: HostKind, r: HostRepository) -> str {
+    let kind = match host { .GitHub => "github", .GitLab => "gitlab", .AzureDevOps => "azure-devops", .Bitbucket => "bitbucket" }
+    "{\"provider\":\"$kind\",\"nameWithOwner\":${std.json.encode(r.name)},\"url\":${std.json.encode(r.url)},\"sshUrl\":${std.json.encode(r.ssh_url)}}"
+}
+
+fn hosts_answer(ask: server.MachineAsk, setup: SnapshotSetup) -> str needs { std.sys.Process, std.sys.Fs, http.Client } fails { server.RequestError, SnapshotError } {
+    let body = request_value(ask)?
+    let folder = absolute_path(payload_text(body, "cwd"), setup.base, setup.home)
+    if payload_text(body, "cwd").is_empty() { folder = setup.base.clone() }
+    match ask.tag {
+        "sourceControl.lookupRepository" => {
+            let (host, name) = named_repository(body, "lookup")?
+            served_repository(host, find_host_repository(setup, folder, host, name)?)
+        }
+        "sourceControl.cloneRepository" => clone_answer(setup, body)?
+        "sourceControl.publishRepository" => {
+            let (host, repository) = named_repository(body, "publish")?
+            let request = PublishRequest { repository, host, public: payload_text(body, "visibility") == "public", https: payload_text(body, "protocol") == "https" }
+            let remote = payload_text(body, "remoteName").trim().clone()
+            if !remote.is_empty() { request.remote = remote }
+            let p = publish_repository(setup, folder, request)?
+            let end = if p.pushed { ",\"upstreamBranch\":${std.json.encode("${p.remote}/${p.branch}")},\"status\":\"pushed\"}" } else { ",\"status\":\"remote_added\"}" }
+            "{\"repository\":${served_repository(host, p.repository)},\"remoteName\":${std.json.encode(p.remote)},\"remoteUrl\":${std.json.encode(p.url)},\"branch\":${std.json.encode(p.branch)}$end"
+        }
+        other => fail server.RequestError { message: server.unknown_method(other) }
+    }
+}
+
+fn clone_answer(setup: SnapshotSetup, body: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, http.Client } fails { SnapshotError } {
+    let typed = payload_text(body, "destinationPath").trim().clone()
+    if typed.is_empty() { fail SnapshotError { message: "Choose a destination path before cloning." } }
+    let folder = absolute_path(typed, setup.base, setup.home)
+    let existed = std.sys.Fs.exists(folder) catch { _ => false }
+    if existed {
+        let items = std.sys.Fs.list(folder) catch { _ => fail SnapshotError { message: "Destination path already exists and is not a directory." } }
+        if !items.is_empty() { fail SnapshotError { message: "Destination path already exists and is not empty." } }
+    }
+    let url = payload_text(body, "remoteUrl").trim().clone()
+    let repository = "null"
+    if !payload_text(body, "provider").is_empty() && !payload_text(body, "repository").is_empty() {
+        let (host, name) = named_repository(body, "lookup")?
+        let found = find_host_repository(setup, setup.base, host, name)?
+        url = if payload_text(body, "protocol") == "https" { found.url.clone() } else { found.ssh_url.clone() }
+        repository = served_repository(host, found)
+    }
+    if url.is_empty() { fail SnapshotError { message: "Enter a repository path or clone URL before cloning." } }
+    let safe = clone_url(url) catch { e => fail SnapshotError { message: e.message.clone() } }
+    if is_path_query(safe) { safe = absolute_path(safe, setup.base, setup.home) }
+    let cloned = try git_said(setup, setup.base, ["clone", "--", safe.clone(), folder.clone()], SERVED_CLONE_NS)
+    if cloned is .Err(SnapshotError { message }) {
+        remove_partial_clone(folder, existed)
+        fail SnapshotError { message: message.clone() }
+    }
+    "{\"cwd\":${std.json.encode(std.path.resolve(folder) catch { _ => folder })},\"remoteUrl\":${std.json.encode(safe)},\"repository\":$repository}"
+}

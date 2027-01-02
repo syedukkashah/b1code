@@ -428,21 +428,30 @@ fn ensure_remote(setup: SnapshotSetup, folder: str, preferred: str, url: str) ->
     name
 }
 
-/// Make the repository on its host, add it as a remote, and push the current branch if it has commits.
+/// A repository that is on its host now. `pushed` is false without commits.
+struct Published { repository: HostRepository, remote: str, url: str, branch: str, pushed: bool }
+
 fn publish(setup: SnapshotSetup, folder: str, request: PublishRequest) -> str needs { std.sys.Process, std.sys.Fs, http.Client } fails { SnapshotError } {
+    let p = publish_repository(setup, folder, request)?
+    let name = plain(p.repository.name)
+    if p.pushed { "Published $name on ${plain(p.branch)}" } else { "Created $name; remote ${p.remote} added" }
+}
+
+/// Make the repository on its host, add it as a remote, and push the current branch if it has commits.
+fn publish_repository(setup: SnapshotSetup, folder: str, request: PublishRequest) -> Published needs { std.sys.Process, std.sys.Fs, http.Client } fails { SnapshotError } {
     let made = create_host_repository(setup, folder, request)?
     let name = plain(made.name)
     let pushed = try {
         let url = if request.https { made.url.clone() } else { made.ssh_url.clone() }
         let safe = clone_url(url) catch { e => fail SnapshotError { message: e.message.clone() } }
         let remote = ensure_remote(setup, folder, request.remote, safe)?
-        if git_value(setup, folder, ["rev-parse", "-q", "--verify", "HEAD"]).is_empty() { return "Created $name; remote $remote added" }
         let branch = head_branch(setup, folder) ?? "main"
-        let _ = git_said(setup, folder, ["push", "-u", "--", remote, "HEAD:refs/heads/$branch"], GIT_NETWORK_NS)?
-        "Published $name on ${plain(branch)}"
+        let has_commits = !git_value(setup, folder, ["rev-parse", "-q", "--verify", "HEAD"]).is_empty()
+        if has_commits { let _ = git_said(setup, folder, ["push", "-u", "--", remote.clone(), "HEAD:refs/heads/$branch"], GIT_NETWORK_NS)? }
+        Published { repository: made.clone(), remote, url: safe, branch, pushed: has_commits }
     }
     match pushed {
-        .Ok(text) => text.clone()
+        .Ok(published) => published.clone()
         // The repository exists by now; a second /publish would fail on that.
         .Err(SnapshotError { message }) => fail SnapshotError { message: "Created $name, but could not push to it: $message" }
     }

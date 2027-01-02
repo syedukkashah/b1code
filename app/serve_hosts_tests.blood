@@ -1,0 +1,36 @@
+namespace app
+
+fn host_told(setup: SnapshotSetup, tag: str, more: str) -> str needs { std.sys.Process, std.sys.Fs, http.Client } {
+    try { hosts_answer(machine_ask("h", "sourceControl.$tag", more), setup)? } catch {
+        server.RequestError { message } => "! $message"
+        SnapshotError { message } => "! $message"
+    }
+}
+
+test "clients clone and publish repositories" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = with_fake_gh(snapshots_in(temp.path(), true), temp.path(), "[]")?
+        let at = linked_repositories(temp.path())?
+        let made = std.path.join(temp.path(), "made.git")
+        git(temp.path(), ["init", "-q", "--bare", made.clone()])?
+        git(at.mine, ["config", "url.$made.insteadOf", "git@github.com:me/made.git"])?
+        let publish = ",\"cwd\":${std.json.encode(at.mine)},\"provider\":\"github\",\"repository\":\"me/made\",\"visibility\":\"private\""
+        let repository = "{\"provider\":\"github\",\"nameWithOwner\":\"me/made\",\"url\":\"https://github.com/me/made\",\"sshUrl\":\"git@github.com:me/made.git\"}"
+        assert host_told(setup, "publishRepository", publish) == "{\"repository\":$repository,\"remoteName\":\"origin-1\",\"remoteUrl\":\"git@github.com:me/made.git\",\"branch\":\"main\",\"upstreamBranch\":\"origin-1/main\",\"status\":\"pushed\"}"
+        assert host_told(setup, "publishRepository", publish.replace("me/made", "--push/x")) == "! Enter the repository as owner/name."
+        assert host_told(setup, "lookupRepository", publish.replace("github", "unknown")).starts_with("! Repository lookup is currently supported for GitHub")
+
+        let target = std.path.join(temp.path(), "copy")
+        let clone = ",\"remoteUrl\":${std.json.encode(made)},\"destinationPath\":${std.json.encode(target)}"
+        let cloned = host_told(setup, "cloneRepository", clone)
+        assert cloned.starts_with("{\"cwd\":\"") && cloned.ends_with("\"repository\":null}") && tip(target, "refs/remotes/origin/main")? == tip(at.mine, "HEAD")?
+        assert host_told(setup, "cloneRepository", clone) == "! Destination path already exists and is not empty."
+        let missing = std.path.join(temp.path(), "other")
+        assert host_told(setup, "cloneRepository", ",\"remoteUrl\":${std.json.encode(std.path.join(temp.path(), "nowhere"))},\"destinationPath\":${std.json.encode(missing)}").starts_with("! ")
+        assert !std.sys.Fs.exists(missing)?
+        assert host_told(setup, "cloneRepository", ",\"remoteUrl\":\"ext::sh -c x\",\"destinationPath\":${std.json.encode(missing)}").contains("Remote helper URLs")
+        assert host_told(setup, "cloneRepository", "") == "! Choose a destination path before cloning."
+    }
+}

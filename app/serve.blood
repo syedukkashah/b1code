@@ -22,7 +22,9 @@ pub layer ServeMachine(state: std.sync.Shared<std.sync.Mutex<ServeState>>): serv
     std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Random, std.tasks.Tasks, backend.AgentProcess, http.HostLookup, tls.Tls, OwnProcess, Pty,
 } {
     fn answer(ask: server.MachineAsk, tell: std.sync.Channel<server.Inbound>) {
-        provide { http.ClientFetch(http.ClientFetchConfig.default()), NpmRegistry } { serve(ask, state, tell) }
+        provide { http.ClientFetch(http.ClientFetchConfig.default()), NpmRegistry } {
+            if ask.tag.starts_with("sourceControl.") { serve_hosts(ask, tell) } else { serve(ask, state, tell) }
+        }
     }
     fn serve_terminals(asks: std.sync.Channel<server.MachineAsk>, tell: std.sync.Channel<server.Inbound>) {
         run_served_shells(asks, tell)
