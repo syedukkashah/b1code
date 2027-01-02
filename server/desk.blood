@@ -1,0 +1,254 @@
+// The work that runs next to the engine: turns, reverts and generated names. Each job has a task
+// of its own, and a stop ends only that turn's provider process. What clients decide reaches a turn
+// through the desk, addressed by turn id; what a job finds out comes back to the engine as `Inbound`.
+namespace server
+
+/// How often a waiting turn looks at the desk. A cancelled wait ends at once.
+const DESK_POLL_NS: i64 = 25_000_000
+
+pub struct TurnJob {
+    pub thread_id: str,
+    pub turn_id: str,
+    pub adapter: backend.ProviderAdapter,
+    pub request: backend.TurnRequest,
+    /// The repository to record, if the project is one.
+    pub git: Option<Git>,
+    /// The thread's checkpoints before this turn.
+    pub turn_count: u64,
+}
+
+pub struct RevertJob {
+    pub thread_id: str,
+    pub turn_count: u64,
+    pub git: Git,
+    pub ref: str,
+    /// The checkpoints of the turns that go.
+    pub stale: Vec<str>,
+}
+
+/// Names a thread and its temporary branch after its first message.
+pub struct NameJob {
+    pub thread_id: str,
+    pub message: str,
+    pub text: backend.TextGeneration,
+    /// The title to replace; empty to leave it.
+    pub title: str,
+    /// The branch to rename; empty to leave it.
+    pub branch: str,
+    pub git: Git,
+}
+
+pub enum Job { Turn(TurnJob), Revert(RevertJob), Name(NameJob) }
+
+pub enum JobReport {
+    Event { turn_id: str, event: backend.ProviderEvent },
+    /// The files of a finished turn, recorded as its checkpoint.
+    Captured { turn_id: str, ref: str, files: Vec<contract.CheckpointFile>, problem: Option<str> },
+    CaptureFailed { turn_id: str, problem: str },
+    /// The turn's process and its checkpoint are done.
+    Ended { turn_id: str },
+    Reverted { thread_id: str, turn_count: u64, problem: Option<str> },
+    Titled { thread_id: str, old: str, title: str },
+    BranchRenamed { thread_id: str, branch: str, path: str },
+}
+
+/// A decision for a running turn.
+pub enum Order {
+    Stop { turn_id: str },
+    Decide { turn_id: str, id: str, decision: provider.Decision },
+    /// `.None` refuses to answer.
+    Answer { turn_id: str, id: str, answers: Option<Vec<provider.Answer>> },
+    Ended { turn_id: str },
+}
+
+pub struct Decided { turn_id: str, id: str, decision: provider.Decision }
+pub struct Answered { turn_id: str, id: str, answers: Option<Vec<provider.Answer>> }
+
+pub struct Desk {
+    priv stopped: Vec<str> = [],
+    priv decided: Vec<Decided> = [],
+    priv answered: Vec<Answered> = [],
+    priv closed: bool = false,
+}
+
+pub fn Desk.take(mut d: Desk, order: Order) {
+    match order {
+        .Stop { turn_id } => d.stopped.push(turn_id.clone())
+        .Decide { turn_id, id, decision } => d.decided.push(Decided { turn_id: turn_id.clone(), id: id.clone(), decision })
+        .Answer { turn_id, id, answers } => d.answered.push(Answered { turn_id: turn_id.clone(), id: id.clone(), answers: answers.clone() })
+        .Ended { turn_id } => {
+            d.stopped.retain { id => id != turn_id }
+            d.decided.retain { x => x.turn_id != turn_id }
+            d.answered.retain { x => x.turn_id != turn_id }
+        }
+    }
+}
+
+pub fn Desk.close(mut d: Desk) { d.closed = true }
+
+fn Desk.is_stopped(d: Desk, turn_id: str) -> bool { d.closed || d.stopped.contains(turn_id) }
+
+fn Desk.decision(mut d: Desk, turn_id: str, id: str) -> Option<provider.Decision> {
+    let .Some(i) = d.decided.find_index({ x => x.turn_id == turn_id && x.id == id }) else { return .None }
+    let found = d.decided.remove(i) catch { _ => return .None }
+    .Some(found.decision)
+}
+
+fn Desk.answers(mut d: Desk, turn_id: str, id: str) -> Option<Option<Vec<provider.Answer>>> {
+    let .Some(i) = d.answered.find_index({ x => x.turn_id == turn_id && x.id == id }) else { return .None }
+    let found = d.answered.remove(i) catch { _ => return .None }
+    .Some(found.answers)
+}
+
+/// Sleep until the next look at the desk. False when the task was cancelled.
+fn desk_pause() -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.Duration { ns: DESK_POLL_NS })?
+        true
+    } catch { _ => false }
+}
+
+/// Waits for a client's answer to a request of the turn. A stopped turn, a cancelled task and
+/// quitting all cancel the request.
+pub layer DeskApprovals(desk: view std.sync.Mutex<Desk>, turn_id: str): backend.Approvals needs { std.tasks.Tasks } {
+    fn wait(id: str) -> provider.Decision {
+        loop {
+            if desk.with({ mut d => d.is_stopped(turn_id) }) { return .Cancel }
+            if desk.with({ mut d => d.decision(turn_id, id) }) is .Some(decision) { return decision }
+            if !desk_pause() { return .Cancel }
+        }
+    }
+
+    fn answers(id: str) -> Option<Vec<provider.Answer>> {
+        loop {
+            if desk.with({ mut d => d.is_stopped(turn_id) }) { return .None }
+            if desk.with({ mut d => d.answers(turn_id, id) }) is .Some(answers) { return answers }
+            if !desk_pause() { return .None }
+        }
+    }
+}
+
+fn wait_for_stop(desk: view std.sync.Mutex<Desk>, turn_id: str) needs { std.tasks.Tasks } {
+    loop {
+        if desk.with({ mut d => d.is_stopped(turn_id) }) || !desk_pause() { return }
+    }
+}
+
+/// Run the turn's provider process, sending on what it reports.
+fn run_adapter(job: TurnJob, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
+    backend.AgentProcess, backend.FallbackProvider, std.tasks.Tasks,
+} {
+    provide { DeskApprovals(desk, job.turn_id.clone()) } {
+        job.adapter.run(job.request) { event => report(reports, .Event { turn_id: job.turn_id.clone(), event: event.clone() }) }
+    }
+}
+
+/// The channel takes any number of reports. It is closed only when the server quits.
+fn report(reports: std.sync.Channel<Inbound>, move what: JobReport) { let _ = reports.try_send(.Job(what)) }
+
+fn run_turn(job: TurnJob, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
+    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.tasks.Tasks,
+} {
+    let before = checkpoint_ref(job.thread_id, job.turn_count)
+    if job.git is .Some(git) {
+        try { if !git.has_checkpoint(before)? { git.capture(before)? } } catch {
+            GitError { message } => report(reports, .CaptureFailed { turn_id: job.turn_id.clone(), problem: message.clone() })
+        }
+    }
+    // The first arm to end cancels the other; cancelling the first aborts the provider's process.
+    race {
+        run_adapter(job, desk, reports),
+        wait_for_stop(desk, job.turn_id),
+    }
+    if job.git is .Some(git) && !desk.with({ mut d => d.closed }) {
+        let after = checkpoint_ref(job.thread_id, job.turn_count + 1)
+        try {
+            git.capture(after)?
+            let problem: Option<str> = .None
+            let files = git.changed_files(before, after) catch { e => { problem = .Some(e.message.clone()); [] } }
+            report(reports, .Captured { turn_id: job.turn_id.clone(), ref: after, files, problem })
+        } catch { GitError { message } => report(reports, .CaptureFailed { turn_id: job.turn_id.clone(), problem: message.clone() }) }
+    }
+    report(reports, .Ended { turn_id: job.turn_id.clone() })
+}
+
+fn run_revert(job: RevertJob, reports: std.sync.Channel<Inbound>) needs { std.sys.Process } {
+    let problem: Option<str> = .None
+    try {
+        if job.git.restore(job.ref, job.turn_count == 0)? { job.git.delete_checkpoints(job.stale)? } else {
+            problem = .Some("Filesystem checkpoint is unavailable for turn ${job.turn_count}.")
+        }
+    } catch { GitError { message } => { problem = .Some(message.clone()) } }
+    report(reports, .Reverted { thread_id: job.thread_id.clone(), turn_count: job.turn_count, problem })
+}
+
+/// Names are a convenience: a failure leaves the old ones.
+fn run_naming(job: NameJob, reports: std.sync.Channel<Inbound>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !job.branch.is_empty() {
+        try {
+            let name = worktree_branch(backend.generate_branch_name(job.text, job.message)?)
+            if name != job.branch {
+                let _ = job.git.ask(["branch", "-m", "--", job.branch.clone(), name.clone()])?
+                report(reports, .BranchRenamed { thread_id: job.thread_id.clone(), branch: name, path: job.git.cwd.clone() })
+            }
+        } catch { _ => () }
+    }
+    if !job.title.is_empty() {
+        let title = backend.generate_thread_title(job.text, job.message) catch { _ => return }
+        if title != job.title { report(reports, .Titled { thread_id: job.thread_id.clone(), old: job.title.clone(), title }) }
+    }
+}
+
+const WORKTREE_BRANCHES: str = "t3code/"
+
+/// A branch made for a new worktree, before the thread has a name: the prefix and 8 hex digits.
+fn is_temporary_branch(branch: str) -> bool {
+    let name = branch.trim().lower()
+    if !name.starts_with(WORKTREE_BRANCHES) || name.len() != WORKTREE_BRANCHES.len() + 8 { return false }
+    for i in WORKTREE_BRANCHES.len()..name.len() {
+        let b = name.byte(i)
+        if !((b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)) { return false }
+    }
+    true
+}
+
+fn worktree_branch(name: str) -> str {
+    let rest = if name.starts_with(WORKTREE_BRANCHES) { name[WORKTREE_BRANCHES.len()..].clone() } else { name.clone() }
+    "$WORKTREE_BRANCHES${if rest.is_empty() { "update" } else { rest }}"
+}
+
+/// Run each job as it arrives, next to those already running. Returns after `jobs` is closed and
+/// every job has ended.
+pub fn run_jobs(jobs: std.sync.Channel<Job>, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
+    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+} {
+    // A task cannot take over a value of this loop, so each picks its job up here.
+    let ready = std.sync.Mutex.new(Waiting {})
+    defer { let _ = std.sync.Mutex.into_inner(move ready) }
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        loop {
+            let job = jobs.recv() catch { _ => break }
+            ready.with { mut w => { w.jobs.push(job) } }
+            running.push(fork { if ready.with({ mut w => w.take() }) is .Some(next) { run_job(next, desk, reports) } })
+        }
+        for task in move running { std.tasks.Task.join_ok(move task) }
+    }
+}
+
+struct Waiting { jobs: Vec<Job> = [] }
+
+fn Waiting.take(mut w: Waiting) -> Option<Job> {
+    let job = w.jobs.pop() catch { _ => return .None }
+    .Some(job)
+}
+
+fn run_job(job: Job, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<Inbound>) needs {
+    backend.AgentProcess, backend.FallbackProvider, FileCopy, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks,
+} {
+    match job {
+        .Turn(turn) => run_turn(turn, desk, reports)
+        .Revert(revert) => run_revert(revert, reports)
+        .Name(name) => run_naming(name, reports)
+    }
+}

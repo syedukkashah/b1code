@@ -100,7 +100,7 @@ fn Server.bootstrap(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random
 pub fn Server.receive(mut s: Server, inbound: Inbound) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } {
     match inbound {
         .Joined { client } => s.joined.push(client)
-        .Left { .. } | .Closed => ()
+        .Left { .. } | .Closed | .Job(_) => ()
         .Message { client, text } => {
             let request: Request = std.json.decode(text) catch { e => {
                 s.replies.push(Reply { client, id: "unknown", result: .Err("Invalid request format: $e") })

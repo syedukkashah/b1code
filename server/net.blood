@@ -17,6 +17,8 @@ pub enum Inbound {
     Joined { client: u64 },
     Left { client: u64 },
     Message { client: u64, text: str },
+    /// What a turn or another job reports.
+    Job(JobReport),
     /// The listener is gone; the server must end.
     Closed,
 }
