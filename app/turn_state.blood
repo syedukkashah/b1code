@@ -169,6 +169,9 @@ fn AppState.apply_turn_event(mut app: AppState, turn_id: str, event: backend.Pro
     match event {
         // Not events of a turn.
         .LoginDetected { .. } | .CliDetected { .. } | .ModelsDetected { .. } | .OfTurn { .. } => ()
+        // Only the server keeps sessions.
+        .TurnBegan | .TurnJoined | .Interrupted | .MessageStarted(_) | .MessageEnded => ()
+        .ToolStarted(_) | .ToolUpdated(_) | .Usage(_) | .RolledBack { .. } => ()
         .Tool(item) => {
             let activity_id = app.engine.mint_id("act")
             app.dispatch(.ThreadActivityAppend {

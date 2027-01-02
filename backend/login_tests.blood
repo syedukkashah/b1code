@@ -52,7 +52,7 @@ layer StatusProcess(account: Account): AgentProcess {
         .Exited { success: true, stderr: "" }
     }
 
-    fn converse(command: std.sys.Command, input: str, on_line: |str| -> Step) -> StreamResult {
+    fn hold(command: std.sys.Command, input: str, on_line: |Option<str>| -> Step) -> StreamResult {
         .StartFailed { reason: "not used by this test" }
     }
 }

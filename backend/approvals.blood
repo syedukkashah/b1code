@@ -72,7 +72,8 @@ fn run_conversation(
     handle: |std.json.Value| -> Step,
 ) -> Option<StreamResult> needs { AgentProcess } {
     let finished = false
-    let result = AgentProcess.converse(command, input) { line =>
+    let result = AgentProcess.hold(command, input) { said =>
+        let .Some(line) = said else { return .Continue }
         let parsed = try std.json.Value.parse(line.trim())
         // Lines that are not JSON are skipped, as in `run_streaming`.
         if finished {

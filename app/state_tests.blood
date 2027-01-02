@@ -10,7 +10,7 @@ layer NoProcess: backend.AgentProcess {
         .StartFailed { reason: "tests start no process" }
     }
 
-    fn converse(command: std.sys.Command, input: str, on_line: |str| -> backend.Step) -> backend.StreamResult {
+    fn hold(command: std.sys.Command, input: str, on_line: |Option<str>| -> backend.Step) -> backend.StreamResult {
         .StartFailed { reason: "not used by this test" }
     }
 }

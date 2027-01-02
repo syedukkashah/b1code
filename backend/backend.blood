@@ -75,8 +75,45 @@ pub enum ProviderEvent {
     LoginDetected { instance: str, status: LoginStatus },
     /// The models the logged-in account offers, its default first.
     ModelsDetected { instance: str, models: Vec<provider.ProviderModel> },
+    /// The turn runs. Only sessions tell (session.blood), as also with the events below.
+    TurnBegan,
+    /// The prompt went into the turn that ran already; there is no turn for it.
+    TurnJoined,
+    /// The turn ended because somebody stopped it.
+    Interrupted,
+    /// The text that follows is a message of its own.
+    MessageStarted(str),
+    /// The message got its last text.
+    MessageEnded,
+    /// A tool call began; `.Tool` is the end of it.
+    ToolStarted(provider.WorkItem),
+    /// More is known about the tool call that runs.
+    ToolUpdated(provider.WorkItem),
+    /// How full the model's context is.
+    Usage(TokenUsage),
+    /// The answer to `SessionOrder.Rollback`; `.Some` is why the agent remembers the turns.
+    RolledBack { problem: Option<str> },
     /// An event of the turn `turn_id`, one of several that may run at once.
     OfTurn { turn_id: str, event: std.Box<ProviderEvent> },
+}
+
+/// Token counts in the order and with the names of t1code's `ThreadTokenUsageSnapshot`.
+@derive(Eq, Show)
+pub struct TokenUsage {
+    pub counts: Vec<(str, u64)>,
+    /// Whether the agent compacts its context by itself; `false` is not told.
+    pub compacts: bool = false,
+}
+
+pub fn TokenUsage.get(u: TokenUsage, name: str) -> Option<u64> {
+    for entry in u.counts { if entry.0 == name { return .Some(entry.1) } }
+    .None
+}
+
+pub fn TokenUsage.to_json(u: TokenUsage) -> str {
+    let members = u.counts.map { entry => "\"${entry.0}\":${entry.1}" }
+    if u.compacts { members.push("\"compactsAutomatically\":true") }
+    "{${std.text.join(members, ",")}}"
 }
 
 /// The user's answer to an `ApprovalRequested` or a `QuestionsAsked` event.
@@ -269,8 +306,10 @@ fn failure_reason(stderr: str) -> str {
 
 fn emit_resume_failed(reason: str, emit: |ProviderEvent| -> ()) {
     emit(.SessionReady { session_id: .Some("") })
-    emit(.Failed("could not continue the session, the next prompt starts a new one: $reason"))
+    emit(.Failed(resume_failure(reason)))
 }
+
+fn resume_failure(reason: str) -> str { "could not continue the session, the next prompt starts a new one: $reason" }
 
 /// The string at `key`, when `value` is an object holding a string there.
 fn str_field(value: std.json.Value, key: str) -> Option<str> {

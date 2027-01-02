@@ -34,8 +34,9 @@ pub service AgentProcess default SystemAgentProcess {
     /// child is stopped in every case; `success` tells whether it was answered or exited cleanly.
     fn query(command: std.sys.Command, input: str, answered: |str| -> bool) -> StreamResult
     /// A two-way conversation, with no time limit: write `input`, then do what `on_line` returns
-    /// for each stdout line. `on_line` may block, for example while the user decides.
-    fn converse(command: std.sys.Command, input: str, on_line: |str| -> Step) -> StreamResult
+    /// for each stdout line, and for `.None`, which comes at least every `HOLD_LOOK_NS`. `on_line` may
+    /// block, for example while the user decides.
+    fn hold(command: std.sys.Command, input: str, on_line: |Option<str>| -> Step) -> StreamResult
 }
 
 /// Real child processes. On Windows only `.exe` and `.com` programs start, which
@@ -61,8 +62,8 @@ pub layer SystemAgentProcess: AgentProcess needs { std.sys.Process } {
         query_child(command, input, answered)
     }
 
-    fn converse(command: std.sys.Command, input: str, on_line: |str| -> Step) -> StreamResult {
-        converse_child(command, input, on_line)
+    fn hold(command: std.sys.Command, input: str, on_line: |Option<str>| -> Step) -> StreamResult {
+        hold_child(command, input, on_line)
     }
 }
 
@@ -148,7 +149,10 @@ fn query_child(command: std.sys.Command, input: str, answered: |str| -> bool) ->
 /// How long a child may take to exit by itself after its conversation.
 const FINISH_GRACE_NS: u64 = 3_000_000_000
 
-fn converse_child(command: std.sys.Command, input: str, on_line: |str| -> Step) -> StreamResult needs { std.sys.Process } {
+/// How often a child that says nothing is left to look for something to do.
+const HOLD_LOOK_NS: u64 = 25_000_000
+
+fn hold_child(command: std.sys.Command, input: str, on_line: |Option<str>| -> Step) -> StreamResult needs { std.sys.Process } {
     let child = try { std.sys.spawn_io(command, std.sys.SpawnOptions.piped())? } catch {
         e => return .StartFailed { reason: io_reason(e) }
     }
@@ -161,17 +165,11 @@ fn converse_child(command: std.sys.Command, input: str, on_line: |str| -> Step) 
     }
     let lines = LineBuffer.new()
     let chunk = std.bytes.Bytes.new()
+    // `.None` looks for something to do; the lines of a chunk come before it.
+    let todo: Vec<Option<str>> = [.None]
     while true {
-        chunk.clear()
-        let got = try { child.read_stdout_some(mut chunk)? } catch {
-            e => {
-                std.sys.IoChild.abort(move child)
-                return .Exited { success: false, stderr: "lost provider output: ${io_reason(e)}" }
-            }
-        }
-        if got == 0 { break }
-        for line in lines.push(chunk.view_of()) {
-            match on_line(line) {
+        for entry in todo {
+            match on_line(entry) {
                 .Continue => ()
                 .Write(text) => {
                     let written = try child.write_all(std.bytes.of_str(text).view_of())
@@ -188,8 +186,23 @@ fn converse_child(command: std.sys.Command, input: str, on_line: |str| -> Step) 
                 }
             }
         }
+        todo.clear()
+        chunk.clear()
+        let got = try { child.read_stdout_within(mut chunk, HOLD_LOOK_NS)? } catch {
+            e => {
+                if e.kind is .TimedOut {
+                    todo.push(.None)
+                    continue
+                }
+                std.sys.IoChild.abort(move child)
+                return .Exited { success: false, stderr: "lost provider output: ${io_reason(e)}" }
+            }
+        }
+        if got == 0 { break }
+        for line in lines.push(chunk.view_of()) { todo.push(.Some(line.clone())) }
+        todo.push(.None)
     }
-    if lines.finish() is .Some(last) { let _ = on_line(last) }
+    if lines.finish() is .Some(last) { let _ = on_line(.Some(last)) }
     try {
         let output = std.sys.IoChild.close(move child)?
         .Exited { success: exited_ok(output.status), stderr: output.stderr.clone() }

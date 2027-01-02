@@ -14,10 +14,15 @@ layer FakeCli(lines: Vec<str>, sent: view std.sync.Channel<str>, exits_ok: bool)
         .StartFailed { reason: "not used by this test" }
     }
 
-    fn converse(command: std.sys.Command, input: str, on_line: |str| -> Step) -> StreamResult {
+    fn hold(command: std.sys.Command, input: str, on_line: |Option<str>| -> Step) -> StreamResult {
         let _ = sent.try_send(input.clone())
+        let todo: Vec<Option<str>> = [.None]
         for line in lines {
-            match on_line(line) {
+            todo.push(.Some(line.clone()))
+            todo.push(.None)
+        }
+        for entry in todo {
+            match on_line(entry) {
                 .Continue => ()
                 .Write(text) => { let _ = sent.try_send(text) }
                 .Finish => return .Exited { success: true, stderr: "" }

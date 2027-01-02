@@ -202,6 +202,8 @@ fn Server.take_event(mut s: Server, i: u64, event: backend.ProviderEvent) needs 
             s.finish(i, .Some(reason.clone()))
         }
         .AssistantDelta(_) | .LoginDetected { .. } | .CliDetected { .. } | .ModelsDetected { .. } | .OfTurn { .. } => ()
+        .TurnBegan | .TurnJoined | .Interrupted | .MessageStarted(_) | .MessageEnded => ()
+        .ToolStarted(_) | .ToolUpdated(_) | .Usage(_) | .RolledBack { .. } => ()
     }
 }
 
