@@ -338,10 +338,18 @@ fn Projection.apply_message(mut p: Projection, index: u64, x: ThreadMessageSent)
 fn belongs(turn_id: Option<str>, kept: Vec<str>) -> bool { if turn_id is .Some(id) { kept.contains(id) } else { true } }
 
 /// Keep `count` turns and what belongs to them.
+///
+/// A snapshot does not say which prompt started a turn, so a client that continued from one can only
+/// guess here: after a revert it must ask for a new snapshot.
 fn Projection.revert(mut p: Projection, index: u64, count: u64) {
     let kept: Vec<Turn> = p.turns[index].turns.filter { t => if t.checkpoint is .Some(c) { c.count <= count } else { false } }
     let ids: Vec<str> = kept.map { t => t.turn_id.clone() }
-    let keep: Vec<bool> = p.model.threads[index].messages.map { m => m.role == .System || (m.turn_id.is_some() && belongs(m.turn_id, ids)) }
+    let own: Vec<str> = []
+    for turn in kept {
+        if turn.pending_message_id is .Some(id) { own.push(id.clone()) }
+        if turn.assistant_message_id is .Some(id) { own.push(id.clone()) }
+    }
+    let keep: Vec<bool> = p.model.threads[index].messages.map { m => m.role == .System || own.contains(m.id) || (m.turn_id.is_some() && belongs(m.turn_id, ids)) }
     keep_oldest(p.model.threads[index].messages, mut keep, .User, ids, count)
     keep_oldest(p.model.threads[index].messages, mut keep, .Assistant, ids, count)
     let messages: Vec<Message> = []

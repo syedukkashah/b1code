@@ -80,6 +80,15 @@ test "a client that continues from a snapshot matches the server" {
     assert server.model.threads[0].messages.len() == 2
 }
 
+test "a revert keeps the prompts that started the kept turns" {
+    let p = seeded()?
+    for json in [start("u1"), session("running", "\"turn1\""), checkpoint("turn1", 1), start("refused"), start("u2"), session("running", "\"turn2\""), checkpoint("turn2", 2),
+        start("u3"), session("running", "\"turn3\""), checkpoint("turn3", 3), "{\"type\":\"thread.revert.complete\",\"threadId\":\"t1\",\"turnCount\":2,\"createdAt\":\"$T2\"}"] {
+        assert run(mut p, json, T1)? == "ok"
+    }
+    assert p.model.threads[0].messages.map({ m => m.id.clone() }) == ["u1", "u2"]
+}
+
 test "commands are refused with t1code's words" {
     let p = seeded()?
     let head = "Orchestration command invariant failed"
