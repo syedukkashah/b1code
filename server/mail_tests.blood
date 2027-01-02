@@ -1,0 +1,45 @@
+namespace server
+
+fn decided(id: str) -> SessionNews { .Decide { id: id.clone(), decision: .Accept } }
+
+test "a session gets its news in order, without answers that came too late" {
+    let mail = Mail {}
+    mail.keep(decided("old"))
+    mail.keep(.Rollback { turns: 2 })
+    mail.keep(.Stop)
+    assert mail.next() is .Some(.Rollback { turns }) && turns == 2
+    assert mail.next() is .Some(.Stop)
+    assert mail.next().is_none()
+}
+
+test "a request waits for its own answer, and a stop or the end cancels it" {
+    let mail = Mail {}
+    mail.keep(.Rollback { turns: 1 })
+    mail.keep(decided("b"))
+    assert mail.answer("a").is_none()
+    mail.keep(decided("a"))
+    assert mail.answer("a") is .Some(.Decide { id, .. }) && id == "a"
+    assert mail.answer("a").is_none()
+    mail.keep(.End)
+    assert mail.answer("a") is .Some(.Stop)
+    // The end stays for the session itself.
+    let _ = mail.next()
+    assert mail.next() is .Some(.End)
+}
+
+test "a closed desk ends the session and refuses what it asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let news = std.sync.Channel.unbounded<SessionNews>()
+        defer news.close_drain(|move _n: SessionNews| ())
+        let mail = std.sync.Mutex.new(Mail {})
+        defer { let _ = std.sync.Mutex.into_inner(move mail) }
+        assert read_news(news, 0).is_none()
+        let _ = news.try_send(decided("a"))
+        news.close()
+        provide { MailApprovals(news, mail, true) } {
+            assert backend.Approvals.wait("a") == .Accept
+            assert backend.Approvals.wait("b") == .Cancel
+            assert backend.Approvals.answers("c").is_none()
+        }
+    }
+}

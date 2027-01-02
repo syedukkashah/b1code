@@ -3,9 +3,6 @@
 // through the desk, addressed by turn id; what a job finds out comes back to the engine as `Inbound`.
 namespace server
 
-/// How often a waiting turn looks at the desk. A cancelled wait ends at once.
-const DESK_POLL_NS: i64 = 25_000_000
-
 pub struct TurnJob {
     pub thread_id: str,
     pub turn_id: str,
@@ -98,14 +95,6 @@ fn Desk.answers(mut d: Desk, turn_id: str, id: str) -> Option<Option<Vec<provide
     let .Some(i) = d.answered.find_index({ x => x.turn_id == turn_id && x.id == id }) else { return .None }
     let found = d.answered.remove(i) catch { _ => return .None }
     .Some(found.answers)
-}
-
-/// Sleep until the next look at the desk. False when the task was cancelled.
-fn desk_pause() -> bool needs { std.tasks.Tasks } {
-    try {
-        std.tasks.sleep(std.time.Duration { ns: DESK_POLL_NS })?
-        true
-    } catch { _ => false }
 }
 
 /// Waits for a client's answer to a request of the turn. A stopped turn, a cancelled task and

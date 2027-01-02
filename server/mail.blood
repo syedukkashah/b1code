@@ -1,0 +1,80 @@
+// What a provider session is told, and how it waits for that. The sender is the desk (desk.blood).
+namespace server
+
+/// How often a task that can be cancelled looks for news. A cancelled wait ends at once.
+const DESK_POLL_NS: i64 = 25_000_000
+/// How long a session without a turn waits for news before it looks at its CLI.
+const IDLE_WAIT_NS: u64 = 1_000_000_000
+
+/// The state of the files before a turn, to record unless it is there.
+pub struct Baseline { pub git: Git, pub ref: str }
+
+/// What a session is told.
+pub enum SessionNews {
+    Turn { turn_id: str, request: backend.TurnRequest, baseline: Option<Baseline> },
+    Stop,
+    Rollback { turns: u64 },
+    Decide { id: str, decision: provider.Decision },
+    /// `.None` refuses to answer.
+    Answer { id: str, answers: Option<Vec<provider.Answer>> },
+    End,
+}
+
+/// Sleep until the next look. False when the task was cancelled.
+fn desk_pause() -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.Duration { ns: DESK_POLL_NS })?
+        true
+    } catch { _ => false }
+}
+
+/// The news of a session, and those that were read while looking for something else.
+struct Mail { kept: Vec<SessionNews> = [] }
+
+fn Mail.keep(mut m: Mail, move news: SessionNews) { m.kept.push(news) }
+
+/// Take the first news that is no answer to a request. The answers before it came too late.
+fn Mail.next(mut m: Mail) -> Option<SessionNews> {
+    while !m.kept.is_empty() {
+        let news = m.kept.remove(0) catch { _ => return .None }
+        if !(news is .Decide { .. } | .Answer { .. }) { return .Some(news) }
+    }
+    .None
+}
+
+/// The answer to the request `id`; a stop and the end of the session, which stay, cancel it.
+fn Mail.answer(mut m: Mail, id: str) -> Option<SessionNews> {
+    for i in 0..m.kept.len() {
+        match m.kept[i] {
+            .Stop | .End => return .Some(.Stop)
+            .Decide { id: asked, .. } | .Answer { id: asked, .. } => if asked == id { return if (try m.kept.remove(i)) is .Ok(found) { .Some(found) } else { .None } }
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// The next news, if it comes in time. Without the desk, the session has to end.
+fn read_news(news: std.sync.Channel<SessionNews>, timeout_ns: u64) -> Option<SessionNews> {
+    let got = news.recv_timeout(timeout_ns)
+    if got is .Err(problem) { return if problem == .Timeout { .None } else { .Some(.End) } }
+    got.ok()
+}
+
+/// Waits for a client's answer to a request of the turn. `reads` tells that nobody else reads `news`.
+layer MailApprovals(news: std.sync.Channel<SessionNews>, mail: view std.sync.Mutex<Mail>, reads: bool): backend.Approvals needs { std.tasks.Tasks } {
+    fn wait(id: str) -> provider.Decision { if wait_for_answer(news, mail, reads, id) is .Decide { decision, .. } { decision } else { .Cancel } }
+    fn answers(id: str) -> Option<Vec<provider.Answer>> { if wait_for_answer(news, mail, reads, id) is .Answer { answers, .. } { answers.clone() } else { .None } }
+}
+
+fn read_mail(news: std.sync.Channel<SessionNews>, mail: view std.sync.Mutex<Mail>) {
+    let more = read_news(news, IDLE_WAIT_NS)
+    if more is .Some(next) { mail.with { mut m => m.keep(next.clone()) } }
+}
+
+fn wait_for_answer(news: std.sync.Channel<SessionNews>, mail: view std.sync.Mutex<Mail>, reads: bool, id: str) -> SessionNews needs { std.tasks.Tasks } {
+    loop {
+        if mail.with({ mut m => m.answer(id) }) is .Some(found) { return found }
+        if reads { read_mail(news, mail) } else if !desk_pause() { return .Stop }
+    }
+}
