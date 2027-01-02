@@ -102,20 +102,37 @@ fn Engine.run(mut e: Engine, command: contract.Command) -> u64 needs { Sqlite, s
         fail DispatchError.Refused { error }
     } }
     let last: u64 = 0
-    for event in events {
-        let payload = event.payload.encode()
-        let stored = event.clone()
-        stored.sequence = e.db.append_event(event, payload)?
-        last = stored.sequence
-        e.projection.apply(stored)
-        e.db.save_approval(stored)?
-        mark_event(mut e.dirty, stored)
-        e.last_at = stored.occurred_at.clone()
-        let json = stored.encode_with(payload)
-        e.stored.push(StoredEvent { event: stored, json })
-    }
+    for event in events { last = e.append(event)? }
     e.db.save_receipt(command, e.last_at, last, .None)?
     last
+}
+
+/// Store an event in the open batch and apply it. Answers its sequence.
+fn Engine.append(mut e: Engine, event: contract.Event) -> u64 needs { Sqlite } fails { DbError } {
+    let payload = event.payload.encode()
+    let stored = event.clone()
+    let sequence = e.db.append_event(event, payload)?
+    stored.sequence = sequence
+    e.projection.apply(stored)
+    e.db.save_approval(stored)?
+    mark_event(mut e.dirty, stored)
+    e.last_at = stored.occurred_at.clone()
+    let json = stored.encode_with(payload)
+    e.stored.push(StoredEvent { event: stored, json })
+    sequence
+}
+
+/// Whether a command was carried out before.
+pub fn Engine.was_done(mut e: Engine, command_id: str) -> bool needs { Sqlite } fails { DbError } {
+    if e.db.receipt(command_id)? is .Some(receipt) { receipt.accepted } else { false }
+}
+
+/// Store events from elsewhere as part of the open batch, with a receipt.
+pub fn Engine.import_events(mut e: Engine, command_id: str, events: Vec<contract.Event>) needs { Sqlite } fails { DbError } {
+    e.begin()?
+    let last = e.projection.model.snapshot_sequence
+    for event in events { last = e.append(event)? }
+    e.db.save_receipt_of(command_id, "project", command_id, if e.last_at.is_empty() { e.projection.model.updated_at } else { e.last_at }, last, .None)?
 }
 
 /// Another server may have the same database open. Take over what it added since our last batch.

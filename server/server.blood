@@ -75,6 +75,7 @@ pub fn Server.open(config: Config) -> Server needs { Sqlite, std.sys.Clock, std.
     let registry = if config.mock { backend.AdapterRegistry.all_fallback() } else { backend.AdapterRegistry.unchecked(read_settings(config), vars) }
     let sessions = engine.db.load_provider_sessions()?
     let s = Server { config: config.clone(), engine, environment, registry, env: git_env(vars), vars, sessions }
+    s.import_old_log()?
     s.recover()
     if config.bootstrap { s.bootstrap() }
     let _ = s.engine.commit()?

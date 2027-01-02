@@ -1,0 +1,135 @@
+// Takes over the projects and threads that b1code kept in `events.jsonl` before it had a server.
+// Done once per database. The file is only read; older versions of b1code can go on using it.
+namespace server
+
+const OLD_LOG: str = "events.jsonl"
+const IMPORT_ID: str = "server:import:events.jsonl"
+
+/// Import the old log, unless there is none or it was done before. Lines that cannot be read are skipped.
+fn Server.import_old_log(mut s: Server) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { DbError } {
+    let path = std.path.join(s.config.home, OLD_LOG)
+    if s.engine.was_done(IMPORT_ID)? || !(std.sys.Fs.exists(path) ?? false) { return }
+    // Not marked as done: the next start tries again.
+    let bytes = std.sys.Fs.read(path) catch { _ => return }
+    let log: Vec<orchestration.Event> = []
+    for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") {
+        if orchestration.decode_event(line, log.len() + 1) is .Some(event) { log.push(event) }
+    }
+    let model = orchestration.Engine.replay(log.view_of())
+    let rows: Vec<SessionRow> = []
+    let events: Vec<contract.Event> = []
+    for project in model.projects { events.push(import_event("project", project.id, project.created_at, import_project(project))) }
+    for thread in model.threads { s.import_thread(thread, mut events, mut rows) }
+    s.engine.import_events(IMPORT_ID, events)?
+    for row in move rows { s.keep_session(row) }
+}
+
+fn import_event(kind: str, id: str, at: u64, move payload: contract.EventPayload) -> contract.Event needs { std.sys.Clock, std.sys.Random } {
+    contract.Event {
+        sequence: 0, event_id: new_id(), aggregate_kind: kind.clone(), aggregate_id: id.clone(), occurred_at: iso(at.to_i64()),
+        command_id: .Some(IMPORT_ID.clone()), causation_event_id: .None, correlation_id: .Some(IMPORT_ID.clone()),
+        metadata: contract.EventMetadata {}, payload,
+    }
+}
+
+fn import_project(p: orchestration.Project) -> contract.EventPayload {
+    .ProjectCreated(contract.ProjectCreated {
+        project_id: p.id.clone(), title: p.title.clone(), workspace_root: p.workspace_root.clone(), default_model: .None,
+        scripts: p.scripts.map { x => contract.ProjectScript {
+            id: x.id.clone(), name: x.name.clone(), command: x.command.clone(), icon: x.icon.clone(), run_on_worktree_create: x.run_on_worktree_create,
+        } },
+        created_at: iso(p.created_at.to_i64()), updated_at: iso(p.updated_at.to_i64()),
+    })
+}
+
+fn import_mode(mode: provider.RuntimeMode) -> contract.RuntimeMode { if mode == .FullAccess { .FullAccess } else { .ApprovalRequired } }
+
+fn Server.import_thread(s: Server, t: orchestration.Thread, mut events: Vec<contract.Event>, mut rows: Vec<SessionRow>) needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let created = iso(t.created_at.to_i64())
+    let updated = iso(t.updated_at.to_i64())
+    events.push(import_event("thread", t.id, t.created_at, .ThreadCreated(contract.ThreadCreated {
+        thread_id: t.id.clone(), project_id: t.project_id.clone(), title: t.title.clone(), model: t.model.clone(), runtime_mode: import_mode(t.runtime_mode),
+        interaction_mode: if t.interaction_mode == .Plan { .Plan } else { .Default }, branch: t.branch.clone(), worktree_path: t.worktree_path.clone(),
+        created_at: created, updated_at: updated.clone(),
+    })))
+    for m in t.messages {
+        let attachments: Vec<contract.Attachment> = []
+        for path in m.images { if s.import_image(t.id, path) is .Some(image) { attachments.push(image) } }
+        events.push(import_event("thread", t.id, m.created_at, .ThreadMessageSent(contract.ThreadMessageSent {
+            thread_id: t.id.clone(), message_id: m.id.clone(), text: m.text.clone(),
+            role: match m.role { .User => .User, .Assistant => .Assistant, .System => .System },
+            attachments: if attachments.is_empty() { .None } else { .Some(attachments) },
+            turn_id: m.turn_id.clone(), streaming: false, created_at: iso(m.created_at.to_i64()), updated_at: iso(m.updated_at.to_i64()),
+        })))
+    }
+    let order: u64 = 0
+    for a in t.activities {
+        order += 1
+        let activity = contract.Activity {
+            id: a.id.clone(), tone: "info", kind: "task.progress", summary: a.summary.clone(), payload: "{}", turn_id: a.turn_id.clone(),
+            sequence: .Some(order), created_at: iso(a.created_at.to_i64()),
+        }
+        match a.tone {
+            "tool" => { activity.tone = "tool"; activity.kind = "tool.completed" }
+            "approval" => { activity.tone = "approval"; activity.kind = "approval.resolved" }
+            "error" => { activity.tone = "error"; activity.kind = "runtime.error"; activity.payload = std.json.encode(MessagePayload { message: a.summary.clone() }) }
+            _ => ()
+        }
+        if a.work is .Some(item) { activity.payload = tool_payload(item) }
+        events.push(import_event("thread", t.id, a.created_at, .ThreadActivityAppended(contract.ThreadActivityAppended { thread_id: t.id.clone(), activity })))
+    }
+    if t.tasks is .Some(tasks) {
+        events.push(import_event("thread", t.id, tasks.updated_at, .ThreadActivityAppended(contract.ThreadActivityAppended {
+            thread_id: t.id.clone(),
+            activity: contract.Activity {
+                id: new_id(), tone: "info", kind: "turn.plan.updated", summary: "Plan updated", payload: plan_payload(tasks.explanation, tasks.steps),
+                turn_id: .Some(tasks.turn_id.clone()), sequence: .Some(order + 1), created_at: iso(tasks.updated_at.to_i64()),
+            },
+        })))
+    }
+    for p in t.plans {
+        let at = iso(p.created_at.to_i64())
+        events.push(import_event("thread", t.id, p.created_at, .ThreadProposedPlanUpserted(contract.ThreadProposedPlanUpserted {
+            thread_id: t.id.clone(),
+            proposed_plan: contract.ProposedPlan {
+                id: p.id.clone(), turn_id: .Some(p.turn_id.clone()), plan_markdown: p.markdown.clone(), implemented_at: if p.implemented { .Some(at.clone()) } else { .None },
+                implementation_thread_id: if p.implemented { .Some(t.id.clone()) } else { .None }, created_at: at.clone(), updated_at: at,
+            },
+        })))
+    }
+    if t.session is .Some(old) {
+        let instance = provider.instance_or_default(old.instance, old.provider)
+        events.push(import_event("thread", t.id, old.updated_at, .ThreadSessionSet(contract.ThreadSessionSet { thread_id: t.id.clone(), session: contract.Session {
+            thread_id: t.id.clone(), status: match old.status { .Error => .Error, .Stopped => .Stopped, .Running | .Starting | .Interrupted => .Interrupted, _ => .Ready },
+            provider_name: .Some(old.provider.id()), provider_instance_id: .Some(instance.clone()), runtime_mode: import_mode(old.runtime_mode),
+            active_turn_id: .None, last_error: old.last_error.clone(), updated_at: iso(old.updated_at.to_i64()),
+        } })))
+        // Another config folder does not know the session.
+        let same_home = if old.home is .Some(home) { home == s.registry.config_folder(instance) } else { true }
+        if old.resume_id is .Some(id) && !id.is_empty() && same_home {
+            let row = SessionRow {
+                thread_id: t.id.clone(), provider: old.provider.id(), instance, runtime_mode: import_mode(old.runtime_mode), status: "stopped", last_seen_at: updated.clone(),
+                payload: SessionPayload { model: .Some(t.model.clone()), cwd: t.worktree_path.clone() },
+            }
+            row.set_resume_id(id)
+            rows.push(row)
+        }
+    }
+    if t.archived {
+        let at = iso((if t.archived_at == 0 { t.updated_at } else { t.archived_at }).to_i64())
+        events.push(import_event("thread", t.id, t.updated_at, .ThreadArchived(contract.ThreadArchived { thread_id: t.id.clone(), archived_at: at, updated_at: updated })))
+    }
+}
+
+/// Copy an image of an old message, if its file is still there.
+fn Server.import_image(s: Server, thread_id: str, path: str) -> Option<contract.Attachment> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let name = std.path.file_name(path) catch { _ => return .None }
+    let lower = name.lower()
+    for (mime, extension) in IMAGE_TYPES {
+        if !lower.ends_with(extension) { continue }
+        let bytes = std.sys.Fs.read(path) catch { _ => return .None }
+        let image = store_image(s.config.attachments(), thread_id, name, mime, bytes) catch { _ => return .None }
+        return .Some(image)
+    }
+    .None
+}

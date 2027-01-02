@@ -69,6 +69,22 @@ fn short_detail(text: str) -> str {
     out
 }
 
+fn tool_payload(item: provider.WorkItem) -> str {
+    let files: Vec<ToolFile> = []
+    for path in item.files { files.push(ToolFile { path: path.clone() }) }
+    let data: Option<ToolData> = if item.command.is_empty() && files.is_empty() { .None } else { .Some(ToolData { command: item.command.clone(), files }) }
+    std.json.encode(ToolPayload { item_type: item.item_type.clone(), detail: short_detail(item.detail), request_kind: item.request_kind.clone(), data })
+}
+
+fn plan_payload(explanation: str, steps: Vec<provider.PlanStep>) -> str {
+    let plan: Vec<UpdatedStep> = []
+    for step in steps {
+        let status = match step.status { .Pending => "pending", .InProgress => "inProgress", .Completed => "completed" }
+        plan.push(UpdatedStep { step: step.text.clone(), status: status.clone() })
+    }
+    std.json.encode(UpdatedPlan { plan, explanation: explanation.clone() })
+}
+
 /// Take in what a job reports.
 fn Server.take_report(mut s: Server, report: JobReport) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     match report {
@@ -144,12 +160,7 @@ fn Server.take_event(mut s: Server, i: u64, event: backend.ProviderEvent) needs 
             _ => s.note(thread_id, turn, "info", "task.progress", summary, "{}")
         }
         .Tool(item) => {
-            let files: Vec<ToolFile> = []
-            for path in item.files { files.push(ToolFile { path: path.clone() }) }
-            let data: Option<ToolData> = if item.command.is_empty() && files.is_empty() { .None } else { .Some(ToolData { command: item.command.clone(), files }) }
-            s.note(thread_id, turn, "tool", "tool.completed", item.title, std.json.encode(ToolPayload {
-                item_type: item.item_type.clone(), detail: short_detail(item.detail), request_kind: item.request_kind.clone(), data,
-            }))
+            s.note(thread_id, turn, "tool", "tool.completed", item.title, tool_payload(item))
         }
         .ApprovalRequested { id, summary, kind } => {
             let request = OpenRequest { id: new_id(), adapter_id: id.clone(), kind: kind.clone(), is_question: false }
@@ -178,12 +189,7 @@ fn Server.take_event(mut s: Server, i: u64, event: backend.ProviderEvent) needs 
         }
         .PlanProposed(markdown) => s.propose_plan(thread_id, turn_id, markdown)
         .PlanUpdated { explanation, steps } => {
-            let plan: Vec<UpdatedStep> = []
-            for step in steps {
-                let status = match step.status { .Pending => "pending", .InProgress => "inProgress", .Completed => "completed" }
-                plan.push(UpdatedStep { step: step.text.clone(), status: status.clone() })
-            }
-            s.note(thread_id, turn, "info", "turn.plan.updated", "Plan updated", std.json.encode(UpdatedPlan { plan, explanation: explanation.clone() }))
+            s.note(thread_id, turn, "info", "turn.plan.updated", "Plan updated", plan_payload(explanation, steps))
         }
         .Completed => s.finish(i, .None)
         .Failed(reason) => {

@@ -93,8 +93,12 @@ fn Db.receipt(mut db: Db, command_id: str) -> Option<Receipt> needs { Sqlite } f
 
 fn Db.save_receipt(mut db: Db, command: contract.Command, at: str, sequence: u64, error: Option<str>) needs { Sqlite } fails { DbError } {
     let (kind, id) = command.action.aggregate()
+    db.save_receipt_of(command.command_id, kind, id, at, sequence, error)?
+}
+
+fn Db.save_receipt_of(mut db: Db, command_id: str, kind: str, id: str, at: str, sequence: u64, error: Option<str>) needs { Sqlite } fails { DbError } {
     let s = db.statement("INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (command_id) DO UPDATE SET aggregate_kind = excluded.aggregate_kind, aggregate_id = excluded.aggregate_id, accepted_at = excluded.accepted_at, result_sequence = excluded.result_sequence, status = excluded.status, error = excluded.error")?
-    s.text(1, command.command_id)
+    s.text(1, command_id)
     s.text(2, kind)
     s.text(3, id)
     s.text(4, at)
