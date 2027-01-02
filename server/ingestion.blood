@@ -99,18 +99,7 @@ fn Server.take_report(mut s: Server, report: JobReport) needs { Sqlite, std.sys.
             s.capture_failed(s.turns[i].thread_id.clone(), turn_id, problem)
             if over { s.recorded(turn_id) }
         }
-        .Reverted { thread_id, turn_count, problem } => {
-            s.reverting.retain { id => id != thread_id }
-            if problem is .Some(detail) { s.revert_failed(thread_id, turn_count, detail) } else {
-                s.command("checkpoint-revert-complete", .ThreadRevertComplete { thread_id: thread_id.clone(), turn_count, created_at: now_iso() })
-                // Without any turn left, the agent should not remember one either.
-                if turn_count == 0 {
-                    s.end_sessions(thread_id)
-                    s.forget_session(thread_id)
-                }
-            }
-            s.start_waiting(thread_id)
-        }
+        .Reverted { thread_id, problem, .. } => s.files_restored(thread_id, problem)
         .Titled { thread_id, old, title } => {
             // The user may have named the thread in the meantime.
             if s.thread(thread_id) is .Some(thread) && thread.title == old {

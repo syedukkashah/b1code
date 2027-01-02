@@ -19,8 +19,6 @@ pub struct RevertJob {
     pub turn_count: u64,
     pub git: Git,
     pub ref: str,
-    /// The checkpoints of the turns that go.
-    pub stale: Vec<str>,
 }
 
 /// Names a thread and its temporary branch after its first message.
@@ -39,6 +37,8 @@ pub enum Job {
     Session(SessionJob),
     Capture(CaptureJob),
     Revert(RevertJob),
+    /// Forget checkpoints.
+    Clean { git: Git, refs: Vec<str> },
     Name(NameJob),
 }
 
@@ -202,7 +202,7 @@ fn run_capture(job: CaptureJob, reports: std.sync.Channel<Inbound>) needs { File
 fn run_revert(job: RevertJob, reports: std.sync.Channel<Inbound>) needs { std.sys.Process } {
     let problem: Option<str> = .None
     try {
-        if job.git.restore(job.ref)? { job.git.delete_checkpoints(job.stale)? } else {
+        if !job.git.restore(job.ref)? {
             problem = .Some("Filesystem checkpoint is unavailable for turn ${job.turn_count}.")
         }
     } catch { GitError { message } => { problem = .Some(message.clone()) } }
@@ -277,6 +277,8 @@ fn run_job(job: Job, desk: view std.sync.Mutex<Desk>, reports: std.sync.Channel<
         .Session(session) => run_session(session, desk, reports)
         .Capture(capture) => run_capture(capture, reports)
         .Revert(revert) => run_revert(revert, reports)
+        // Nothing but space is lost when they stay.
+        .Clean { git, refs } => { let _ = try git.delete_checkpoints(refs) }
         .Name(name) => run_naming(name, reports)
     }
 }

@@ -61,8 +61,7 @@ pub struct Server {
     priv waiting: Vec<contract.ThreadTurnStartRequested> = [],
     priv live: Vec<LiveSession> = [],
     priv handed: Vec<HandedPrompt> = [],
-    /// The threads whose files are being put back.
-    priv reverting: Vec<str> = [],
+    priv reverting: Vec<Reverting> = [],
     /// Stays when a batch is taken back: an entry too many does no harm.
     priv launches: Vec<Launch> = [],
     /// What to start and to tell running turns once the batch is stored.
@@ -85,7 +84,7 @@ struct TurnMemory {
     waiting: Vec<contract.ThreadTurnStartRequested>,
     live: Vec<LiveSession>,
     handed: Vec<HandedPrompt>,
-    reverting: Vec<str>,
+    reverting: Vec<Reverting>,
 }
 
 pub fn Server.open(config: Config) -> Server needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs } fails { DbError } {

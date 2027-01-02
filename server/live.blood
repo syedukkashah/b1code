@@ -22,6 +22,9 @@ struct Launch { session: str, first: backend.TurnRequest }
 /// A prompt that went to a session in which a turn ran. Its own turn begins when the provider says so.
 struct HandedPrompt { session: str, thread_id: str, turn_id: str, message_id: str, streaming: bool }
 
+/// A revert whose files are back; then the agent has to forget the turns too.
+struct Reverting { thread_id: str, turn_count: u64, session: str = "", git: Git, stale: Vec<str> }
+
 /// The session that can take the thread's next prompt.
 fn Server.held_session(s: Server, thread_id: str) -> Option<u64> {
     s.live.find_index { l => l.thread_id == thread_id && !l.ending && l.adapter.keeps_session() }
@@ -29,6 +32,8 @@ fn Server.held_session(s: Server, thread_id: str) -> Option<u64> {
 
 /// The turn that clients see running.
 fn Server.active_index(s: Server, thread_id: str) -> Option<u64> { s.turns.find_index { t => t.thread_id == thread_id && !t.finished } }
+
+fn Server.is_reverting(s: Server, thread_id: str) -> bool { s.reverting.any { r => r.thread_id == thread_id } }
 
 fn Server.order(mut s: Server, session: str, move news: SessionNews) { s.orders.push(Order { session: session.clone(), news }) }
 
@@ -87,6 +92,7 @@ fn Server.take_news(mut s: Server, session: str, event: backend.ProviderEvent) n
             s.note(thread_id, turn, "info", "context-window.updated", "Context window updated", usage.to_json())
         }
         .Activity { tone, summary } => s.note_activity(thread_id, .None, tone, summary)
+        .RolledBack { problem } => s.rolled_back(session, problem)
         _ => ()
     }
 }
@@ -176,6 +182,63 @@ fn Server.session_over(mut s: Server, session: str, problem: Option<str>) needs 
     let lost = s.handed.filter { h => h.session == session }
     s.handed.retain { h => h.session != session }
     for prompt in lost { s.start_failed(prompt.thread_id, reason) }
+    s.rolled_back(session, .Some(reason))
     s.keep_unsent(gone.thread_id)
     s.record_turns(gone.thread_id)
+}
+
+// --- Reverts ---
+
+/// The files of a revert are back. Codex can forget the turns after it. Claude cannot and t1code leaves it at
+/// that, but without any turn left the next one starts a new session.
+fn Server.files_restored(mut s: Server, thread_id: str, problem: Option<str>) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(r) = s.reverting.find_index({ r => r.thread_id == thread_id }) else { return }
+    if problem is .Some(detail) { return s.end_revert(r, .Some(detail.clone())) }
+    if s.reverting[r].turn_count == 0 {
+        s.end_sessions(thread_id)
+        s.forget_session(thread_id)
+        return s.end_revert(r, .None)
+    }
+    let turns = s.reverting[r].stale.len()
+    let .Some(at) = s.sessions.find_index({ row => row.thread_id == thread_id }) else { return s.end_revert(r, .None) }
+    let row = s.sessions[at].clone()
+    if turns == 0 || row.provider != provider.ProviderKind.Codex.id() || row.resume_id().is_none() { return s.end_revert(r, .None) }
+    let session = ""
+    if s.held_session(thread_id) is .Some(l) { session = s.live[l].session.clone() } else {
+        let .Some(request) = s.stored_request(row) else { return s.end_revert(r, .None) }
+        if !s.registry.adapter(row.instance).keeps_session() { return s.end_revert(r, .None) }
+        session = s.start_session(thread_id, row.instance, request)
+    }
+    s.reverting[r].session = session.clone()
+    s.order(session, .Rollback { turns })
+}
+
+/// How to start the provider of a stored session without a prompt.
+fn Server.stored_request(mut s: Server, row: SessionRow) -> Option<backend.TurnRequest> needs { std.sys.Fs } {
+    s.reload_settings()
+    let kind = provider.ProviderKind.from_id(row.provider)?
+    let model = (row.payload.model ?? "").clone()
+    let start = contract.ThreadTurnStartRequested {
+        thread_id: row.thread_id.clone(), message_id: "", created_at: "",
+        model_options: row.payload.model_options.clone(), provider_options: row.payload.provider_options.clone(),
+    }
+    .Some(backend.TurnRequest {
+        prompt: "", cwd: (row.payload.cwd?).clone(), model: model.clone(),
+        runtime_mode: if row.runtime_mode == .FullAccess { .FullAccess } else { .ApprovalRequired }, interaction_mode: .Default,
+        resume: row.resume_id(), setup: .Some(s.cli_setup(start, ModelSelection {}, kind, row.instance, model)),
+    })
+}
+
+/// The agent of a revert has forgotten the turns, or could not.
+fn Server.rolled_back(mut s: Server, session: str, problem: Option<str>) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if s.reverting.find_index({ r => r.session == session }) is .Some(r) { s.end_revert(r, problem) }
+}
+
+fn Server.end_revert(mut s: Server, r: u64, problem: Option<str>) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let done = s.reverting.remove(r) catch { _ => return }
+    if problem is .Some(detail) { s.revert_failed(done.thread_id, done.turn_count, detail) } else {
+        s.command("checkpoint-revert-complete", .ThreadRevertComplete { thread_id: done.thread_id.clone(), turn_count: done.turn_count, created_at: now_iso() })
+        s.jobs.push(.Clean { git: done.git.clone(), refs: done.stale.clone() })
+    }
+    s.start_waiting(done.thread_id)
 }

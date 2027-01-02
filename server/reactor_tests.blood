@@ -260,7 +260,7 @@ fn Rig.capture(r: Rig) -> Option<(str, str)> {
     .None
 }
 
-test "files are recorded turn by turn" {
+test "files are recorded turn by turn, and a revert has the agent forget turns" {
     provide { std.sys.Host, Sqlite } {
         let folder = std.r#test.TempDir.with_prefix("b1-reactor-test")?
         defer std.r#test.TempDir.close_quiet(move folder)
@@ -300,6 +300,18 @@ test "files are recorded turn by turn" {
         r.event(third, .Completed)
         r.report(.Captured { turn_id: third, ref: "r2", files: [], problem: .None })
         assert r.thread().checkpoints.len() == 2
+
+        // The agent forgets the turns after the files are back.
+        r.server.orders.clear()
+        r.server.jobs.clear()
+        assert r.send("{\"type\":\"thread.checkpoint.revert\",\"threadId\":\"t1\",\"turnCount\":1,\"createdAt\":\"$AT\"}") == ""
+        assert r.server.jobs.len() == 1 && r.server.orders.is_empty()
+        r.report(.Reverted { thread_id: "t1", turn_count: 1, problem: .None })
+        assert r.server.orders[0].news is .Rollback { turns } && turns == 1
+        assert r.thread().checkpoints.len() == 2
+        r.report(.Event { session, event: .RolledBack { problem: .None } })
+        assert r.thread().checkpoints.len() == 1
+        assert r.server.jobs[1] is .Clean { refs, .. } && refs == ["r2"]
         r.server.engine.db.close()
     }
 }

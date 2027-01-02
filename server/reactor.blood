@@ -55,7 +55,7 @@ fn Server.react(mut s: Server, event: contract.Event) needs { Sqlite, std.sys.Cl
 /// Start the thread's waiting turns in their order. While one runs, the next prompt goes into its session if
 /// that can take it, and waits otherwise.
 fn Server.start_waiting(mut s: Server, thread_id: str) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    while !s.reverting.contains(thread_id) {
+    while !s.is_reverting(thread_id) {
         let .Some(i) = s.waiting.find_index({ x => x.thread_id == thread_id }) else { break }
         let joining = s.is_busy(thread_id) || s.handed.any({ h => h.thread_id == thread_id })
         if joining && (s.held_session(thread_id).is_none() || (s.active_index(thread_id).is_none() && s.is_busy(thread_id))) { break }
@@ -353,7 +353,7 @@ fn read_answers(json: str) -> Vec<provider.Answer> {
 fn Server.revert(mut s: Server, x: contract.ThreadCheckpointRevertRequested) needs { Sqlite, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     try {
         let .Some(thread) = s.thread(x.thread_id) else { fail TurnRefused { detail: "Thread was not found in read model." } }
-        if s.is_busy(x.thread_id) || s.reverting.contains(x.thread_id) { fail TurnRefused { detail: "Interrupt the current turn before reverting checkpoints." } }
+        if s.is_busy(x.thread_id) || s.is_reverting(x.thread_id) { fail TurnRefused { detail: "Interrupt the current turn before reverting checkpoints." } }
         if s.runs_elsewhere(x.thread_id) { fail TurnRefused { detail: RUNS_ELSEWHERE.clone() } }
         let row = s.sessions.find_index { row => row.thread_id == x.thread_id }
         let cwd = if row is .Some(i) { (s.sessions[i].payload.cwd ?? "").clone() } else { "" }
@@ -368,7 +368,7 @@ fn Server.revert(mut s: Server, x: contract.ThreadCheckpointRevertRequested) nee
             if c.checkpoint_turn_count > x.turn_count { stale.push(c.checkpoint_ref.clone()) }
         }
         if ref.is_empty() { fail TurnRefused { detail: "Checkpoint ref for turn ${x.turn_count} is unavailable in read model." } }
-        s.reverting.push(x.thread_id.clone())
-        s.jobs.push(.Revert(RevertJob { thread_id: x.thread_id.clone(), turn_count: x.turn_count, git: s.git(cwd), ref, stale }))
+        s.reverting.push(Reverting { thread_id: x.thread_id.clone(), turn_count: x.turn_count, git: s.git(cwd), stale })
+        s.jobs.push(.Revert(RevertJob { thread_id: x.thread_id.clone(), turn_count: x.turn_count, git: s.git(cwd), ref }))
     } catch { TurnRefused { detail } => s.revert_failed(x.thread_id, x.turn_count, detail) }
 }
