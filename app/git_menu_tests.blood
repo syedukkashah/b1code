@@ -28,7 +28,7 @@ test "the header's button opens the menu, and an item starts its action once" {
         press(mut app, .Up)
         press(mut app, .Enter)
         assert app.overlay == .None && app.git.jobs.len() == 1
-        assert app.git.jobs[0] is .Act { action: .Commit, .. }
+        assert app.git.jobs[0] is .Act { want: ActionRequest { action: .Commit, .. }, .. }
         // While it runs, everything is off.
         app.run_command("git.menu")
         for item in app.git_items() { assert !item.enabled }

@@ -91,7 +91,7 @@ fn AppState.choose_git_item(mut app: AppState, index: u64) {
         .Publish => app.prefill_publish()
         .Pull => app.start_git(.Pull { folder }, "Pulling...")
         .ViewPr => if app.git_status() is .Some(s) && s.open_pr() is .Some(pr) { app.git.jobs.push(.OpenUrl { folder, url: pr.url.clone() }) }
-        .Run(action) => app.start_git(.Act { folder, action, text: app.registry.setup("codex", ""), model: app.text_model() }, "Starting git action...")
+        .Run(action) => app.start_git(.Act { folder, want: ActionRequest { action }, text: app.registry.setup("codex", ""), model: app.text_model() }, "Starting git action...")
     }
 }
 
@@ -156,7 +156,7 @@ fn AppState.apply_git_report(mut app: AppState, report: GitReport) {
             // The branch was changed outside b1code: read the branch list again, or the menu stays empty.
             if last && state.status.is_some() && app.git_status().is_none() { app.refresh_branches() }
         }
-        .Progress(text) => { app.git.busy = text.clone() }
+        .Progress(text) | .Step { label: text, .. } => { app.git.busy = text.clone() }
         .Done(text) => {
             app.git.busy = ""
             app.git.round += 1

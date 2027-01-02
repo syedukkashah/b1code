@@ -16,7 +16,7 @@ const PR_FIELDS: str = "number,title,url,baseRefName,headRefName,state,mergedAt,
 enum GitJob {
     /// `early` also reports what is known before the network is asked, for a folder not seen before.
     Status { id: u64, folder: str, fetch: bool, early: bool },
-    Act { folder: str, action: GitAction, text: backend.CliSetup, model: str },
+    Act { folder: str, want: ActionRequest, text: backend.CliSetup, model: str },
     Pull { folder: str },
     Publish { folder: str, request: PublishRequest },
     /// Ask a host's CLI for the URL to clone.
@@ -30,6 +30,8 @@ enum GitReport {
     Status { id: u64, folder: str, state: GitState, last: bool },
     /// What a running action is at.
     Progress(str),
+    /// A step of an action began: `branch`, `commit`, `push` or `pr`.
+    Step { step: str, label: str },
     /// An action ended, well or not.
     Done(str),
     CloneFound { url: str, folder: str },
@@ -178,6 +180,37 @@ fn read_git_state(setup: SnapshotSetup, folder: str, fetch: bool) -> GitState ne
 
 // --- The steps of an action ---
 
+/// What to do. An empty `message` is written by Codex, no `files` are all changes, and with
+/// `feature_branch` the commit goes on a new branch named after it.
+@derive(Eq, Show)
+struct ActionRequest { action: GitAction, message: str = "", files: Vec<str> = [], feature_branch: bool = false }
+
+/// What a push did. Empty names are unknown.
+@derive(Eq, Show)
+struct PushOutcome { pushed: bool = false, branch: str = "", upstream: str = "", set_upstream: bool = false }
+
+/// What an action did. `pr` is `.None` when it asked for none, and its inner value when `gh` does not list it.
+@derive(Eq, Show)
+struct ActionResult {
+    action: GitAction,
+    new_branch: str = "",
+    /// Empty when nothing had changed.
+    commit: str = "",
+    subject: str = "",
+    push: PushOutcome = PushOutcome {},
+    pr: Option<PrOutcome> = .None,
+}
+
+@derive(Eq, Show)
+struct PrOutcome { created: bool, pr: Option<PullRequest>, title: str, base: str, head: str }
+
+fn ActionResult.summary(r: ActionResult) -> str {
+    let number: Option<Option<u64>> = if r.pr is .Some(made) { .Some(if made.pr is .Some(pr) { .Some(pr.number) } else { .None }) } else { .None }
+    action_summary(r.action, r.commit, r.push.pushed, number)
+}
+
+fn begin_step(reports: std.sync.Channel<GitReport>, step: str, label: str) { let _ = reports.try_send(.Step { step: step.clone(), label: label.clone() }) }
+
 /// Run `git commit` and pass on what its hooks print.
 fn commit_with_progress(
     setup: SnapshotSetup, folder: str, args: Vec<str>, reports: std.sync.Channel<GitReport>,
@@ -226,20 +259,50 @@ fn text_request(setup: SnapshotSetup, folder: str, text: backend.CliSetup, model
     backend.TextGeneration { setup: text.clone(), model: model.clone(), cwd: folder.clone(), temp_dir }
 }
 
-/// Stage everything and commit it with a message by Codex. Returns the commit, or empty if nothing changed.
-fn commit_all(
-    setup: SnapshotSetup, folder: str, text: backend.CliSetup, model: str, reports: std.sync.Channel<GitReport>,
-) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
-    let _ = reports.send(.Progress("Generating commit message..."))
-    let _ = git_said(setup, folder, ["add", "-A"], GIT_NETWORK_NS)?
+/// Stage what is wanted and return the message to commit it with, or `.None` if nothing changed.
+fn prepare_commit(setup: SnapshotSetup, folder: str, want: ActionRequest, text: backend.CliSetup, model: str) -> Option<backend.CommitText> needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} fails { SnapshotError } {
+    if want.files.is_empty() {
+        let _ = git_said(setup, folder, ["add", "-A"], GIT_NETWORK_NS)?
+    } else {
+        // What was staged before is not part of the choice.
+        let _ = git_said(setup, folder, ["reset", "-q"], GIT_STATUS_NS) catch { _ => "" }
+        let args: Vec<str> = ["--literal-pathspecs", "add", "-A", "--"]
+        for path in want.files { args.push(path.clone()) }
+        let _ = git_said(setup, folder, args, GIT_NETWORK_NS)?
+    }
     let files = git_said(setup, folder, ["diff", "--cached", "--name-status"], GIT_STATUS_NS)?.trim().clone()
-    if files.is_empty() { return "" }
+    if files.is_empty() { return .None }
+    let given = want.message.trim().clone()
+    if !given.is_empty() {
+        let subject = given.lines()[0].trim().clone()
+        return .Some(backend.CommitText { body: given[given.lines()[0].len()..].trim().clone(), subject })
+    }
     let patch = git_said(setup, folder, ["diff", "--cached", "--no-ext-diff", "--patch", "--minimal"], GIT_STATUS_NS)?
     let request = text_request(setup, folder, text, model)?
-    let message = backend.generate_commit_message(request, head_branch(setup, folder), files, patch) catch {
+    .Some(backend.generate_commit_message(request, head_branch(setup, folder), files, patch) catch {
         e => fail SnapshotError { message: e.message.clone() }
+    })
+}
+
+/// Switch to a new branch named after the commit to come, like `feature/add-files`.
+fn start_feature_branch(setup: SnapshotSetup, folder: str, subject: str) -> str needs { std.sys.Process } fails { SnapshotError } {
+    let wanted = backend.branch_fragment(subject)
+    if !wanted.starts_with("feature/") { wanted = "feature/$wanted" }
+    let name = wanted.clone()
+    let suffix: u64 = 1
+    while ref_exists(setup, folder, "refs/heads/$name") {
+        suffix += 1
+        name = "$wanted-$suffix"
     }
-    let _ = reports.send(.Progress("Committing..."))
+    let _ = git_said(setup, folder, ["switch", "--no-track", "-c", name.clone()], GIT_STATUS_NS)?
+    name
+}
+
+/// Commit what is staged. Returns the commit.
+fn commit_staged(setup: SnapshotSetup, folder: str, message: backend.CommitText, reports: std.sync.Channel<GitReport>) -> str needs { std.sys.Process, std.sys.Clock } fails { SnapshotError } {
+    begin_step(reports, "commit", "Committing...")
     let args: Vec<str> = ["commit", "-m", message.subject.clone()]
     if !message.body.trim().is_empty() {
         args.push("-m")
@@ -249,26 +312,28 @@ fn commit_all(
     git_said(setup, folder, ["rev-parse", "HEAD"], GIT_STATUS_NS)?.trim().clone()
 }
 
-/// Push the current branch to the one it follows, or make that one. Returns whether there was anything to push.
-fn push_branch(setup: SnapshotSetup, folder: str) -> bool needs { std.sys.Process } fails { SnapshotError } {
+/// Push the current branch to the one it follows, or make that one.
+fn push_branch(setup: SnapshotSetup, folder: str) -> PushOutcome needs { std.sys.Process } fails { SnapshotError } {
     fetch_upstream(setup, folder)
     let status = local_status(setup, folder)?
     let .Some(branch) = status.branch.clone() else { fail SnapshotError { message: "Cannot push from detached HEAD." } }
+    let done = PushOutcome { pushed: true, branch: branch.clone(), upstream: status.upstream.clone() ?? "" }
+    let idle = PushOutcome { branch: branch.clone(), upstream: done.upstream.clone() }
     if status.upstream.is_some() {
-        if status.ahead == 0 && status.behind == 0 && !git_value(setup, folder, ["rev-parse", "-q", "--verify", "@{upstream}"]).is_empty() { return false }
+        if status.ahead == 0 && status.behind == 0 && !git_value(setup, folder, ["rev-parse", "-q", "--verify", "@{upstream}"]).is_empty() { return idle }
         let .Some(upstream) = tracked_branch(setup, folder, branch) else {
             fail SnapshotError { message: "${plain(branch)} follows a local branch. Set a remote one before pushing." }
         }
         let _ = git_said(setup, folder, ["push", "--", upstream.remote.clone(), "HEAD:${upstream.ref}"], GIT_NETWORK_NS)?
-        return true
+        return done
     }
     let remote = push_remote(setup, folder, branch)
     if status.ahead == 0 && !base_branch(setup, folder, branch).is_empty() {
-        if remote.is_empty() || ref_exists(setup, folder, "refs/remotes/$remote/$branch") { return false }
+        if remote.is_empty() || ref_exists(setup, folder, "refs/remotes/$remote/$branch") { return idle }
     }
     if remote.is_empty() { fail SnapshotError { message: "Cannot push because no git remote is configured for this repository." } }
-    let _ = git_said(setup, folder, ["push", "-u", "--", remote, "HEAD:refs/heads/$branch"], GIT_NETWORK_NS)?
-    true
+    let _ = git_said(setup, folder, ["push", "-u", "--", remote.clone(), "HEAD:refs/heads/$branch"], GIT_NETWORK_NS)?
+    PushOutcome { pushed: true, branch: branch.clone(), upstream: "$remote/$branch", set_upstream: true }
 }
 
 /// The branch on the host that a pull request goes into.
@@ -280,16 +345,16 @@ fn pull_request_base(setup: SnapshotSetup, folder: str, branch: str, upstream: s
     if known.trim().is_empty() { "main" } else { known.trim().clone() }
 }
 
-/// Open a pull request for the pushed branch unless there is one. Returns its number when `gh` lists it.
+/// Open a pull request for the pushed branch unless there is one.
 fn open_pull_request(
     setup: SnapshotSetup, folder: str, text: backend.CliSetup, model: str,
-) -> Option<u64> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+) -> PrOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
     let status = local_status(setup, folder)?
     let .Some(branch) = status.branch.clone() else { fail SnapshotError { message: "Cannot create a pull request from detached HEAD." } }
     if status.upstream.is_none() { fail SnapshotError { message: "Current branch has not been pushed. Push before creating a PR." } }
     let head = branch_head(setup, folder, branch, status.upstream)
     let open = find_pull_requests(setup, folder, head, "open")?
-    if !open.is_empty() { return .Some(open[0].number) }
+    if !open.is_empty() { return PrOutcome { created: false, title: open[0].title.clone(), base: open[0].base.clone(), head: head.branch.clone(), pr: .Some(open[0].clone()) } }
 
     let base = pull_request_base(setup, folder, branch, head.branch, head)
     // The base may only be known from the remote.
@@ -308,27 +373,34 @@ fn open_pull_request(
         e => fail SnapshotError { message: "Failed to write the pull request body: ${e.kind.message()}" }
     }
     let made = try host_said(setup, folder, "gh", [
-        "pr", "create", "--base", base, "--head", head.preferred.clone(), "--title", written.title.clone(), "--body-file", body_path.clone(),
+        "pr", "create", "--base", base.clone(), "--head", head.preferred.clone(), "--title", written.title.clone(), "--body-file", body_path.clone(),
     ])
     std.sys.Fs.remove(body_path) catch { _ => () }
     if made is .Err(SnapshotError { message }) { fail SnapshotError { message: message.clone() } }
     let now_open = find_pull_requests(setup, folder, head, "open") catch { _ => [] }
-    if now_open.is_empty() { .None } else { .Some(now_open[0].number) }
+    PrOutcome { created: true, title: written.title.clone(), base, head: head.branch.clone(), pr: if now_open.is_empty() { Option<PullRequest>.None } else { .Some(now_open[0].clone()) } }
 }
 
-/// Commit, then push and open a pull request as far as `action` goes. Returns the line for the status.
+/// Commit, then push and open a pull request as far as the action goes.
 fn run_git_action(
-    setup: SnapshotSetup, folder: str, action: GitAction, text: backend.CliSetup, model: str, reports: std.sync.Channel<GitReport>,
-) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
-    if action != .Commit && head_branch(setup, folder).is_none() { fail SnapshotError { message: "Cannot push from detached HEAD." } }
-    let commit = commit_all(setup, folder, text, model, reports)?
-    if action == .Commit { return action_summary(action, commit, false, .None) }
-    let _ = reports.send(.Progress("Pushing..."))
-    let pushed = push_branch(setup, folder)?
-    if action == .CommitPush { return action_summary(action, commit, pushed, .None) }
-    let _ = reports.send(.Progress("Creating PR..."))
-    let number = open_pull_request(setup, folder, text, model)?
-    action_summary(action, commit, pushed, .Some(number))
+    setup: SnapshotSetup, folder: str, want: ActionRequest, text: backend.CliSetup, model: str, reports: std.sync.Channel<GitReport>,
+) -> ActionResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let result = ActionResult { action: want.action }
+    if want.action != .Commit && !want.feature_branch && head_branch(setup, folder).is_none() { fail SnapshotError { message: "Cannot push from detached HEAD." } }
+    begin_step(reports, if want.feature_branch { "branch" } else { "commit" }, if want.message.is_empty() { "Generating commit message..." } else { "Staging changes..." })
+    let message = prepare_commit(setup, folder, want, text, model)?
+    if message is .Some(written) {
+        if want.feature_branch { result.new_branch = start_feature_branch(setup, folder, written.subject)? }
+        result.subject = written.subject.clone()
+        result.commit = commit_staged(setup, folder, written, reports)?
+    } else if want.feature_branch { fail SnapshotError { message: "Cannot create a feature branch because there are no changes to commit." } }
+    if want.action == .Commit { return result }
+    begin_step(reports, "push", "Pushing...")
+    result.push = push_branch(setup, folder)?
+    if want.action == .CommitPush { return result }
+    begin_step(reports, "pr", "Creating PR...")
+    result.pr = .Some(open_pull_request(setup, folder, text, model)?)
+    result
 }
 
 fn pull_branch(setup: SnapshotSetup, folder: str) -> str needs { std.sys.Process } fails { SnapshotError } {
@@ -395,8 +467,8 @@ fn answer_git_job(setup: SnapshotSetup, job: GitJob, reports: std.sync.Channel<G
             if early { let _ = reports.send(.Status { id, folder: folder.clone(), state: local_git_state(setup, path), last: false }) }
             .Status { id, folder: folder.clone(), state: read_git_state(setup, path, fetch), last: true }
         }
-        .Act { folder, action, text, model } => {
-            let said = try run_git_action(setup, absolute_path(folder, setup.base, setup.home), action, text, model, reports)
+        .Act { folder, want, text, model } => {
+            let said: Result<str, SnapshotError> = try { .Ok(run_git_action(setup, absolute_path(folder, setup.base, setup.home), want, text, model, reports)?.summary()) } catch { e => .Err(e) }
             .Done(git_outcome(said))
         }
         .Pull { folder } => {

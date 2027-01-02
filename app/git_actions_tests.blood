@@ -70,16 +70,16 @@ test "a push sends new commits, sets the upstream once, and is never forced" {
         defer std.r#test.TempDir.close_quiet(move temp)
         let setup = snapshots_in(temp.path(), true)
         let at = linked_repositories(temp.path())?
-        assert !push_branch(setup, at.mine)?
+        assert !push_branch(setup, at.mine)?.pushed
 
         git(at.mine, ["checkout", "-q", "-b", "topic"])?
         commit_file(at.mine, "a.txt", "a\n")?
         let status = local_status(setup, at.mine)?
         assert status.upstream.is_none() && status.ahead == 1 && status.has_origin && !status.is_default
-        assert push_branch(setup, at.mine)?
+        assert push_branch(setup, at.mine)? == PushOutcome { pushed: true, branch: "topic", upstream: "origin/topic", set_upstream: true }
         assert tip(at.bare, "refs/heads/topic")? == tip(at.mine, "HEAD")?
         assert local_status(setup, at.mine)?.upstream == Option.Some("origin/topic")
-        assert !push_branch(setup, at.mine)?
+        assert !push_branch(setup, at.mine)?.pushed
 
         // Both sides move: the push must fail and leave the other's commit.
         git(at.theirs, ["fetch", "-q"])?
@@ -272,5 +272,29 @@ test "Bitbucket is asked with the sign-in from the environment" {
         assert asked[0].headers.get("authorization") == Option.Some("Bearer secret")
         let missing = try find_host_repository(setup, temp.path(), .Bitbucket, "w/gone")
         assert missing is .Err(SnapshotError { message: "Bitbucket refused: no such repository" })
+    }
+}
+
+test "an action commits the chosen files on a new branch and pushes it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let setup = snapshots_in(temp.path(), true)
+        let at = linked_repositories(temp.path())?
+        put_text(at.mine, "one.txt", "1\n")?
+        put_text(at.mine, "two.txt", "2\n")?
+        let reports = std.sync.Channel.unbounded<GitReport>()
+        defer reports.close_drain(|move _r: GitReport| ())
+        let nothing = backend.CliSetup { binary: "no-such-cli", env: .None, options: [] }
+        let want = ActionRequest { action: .CommitPush, message: "Add one\n\nWhy not", files: ["one.txt"], feature_branch: true }
+        let done = run_git_action(setup, at.mine, want, nothing, "", reports)?
+        assert done.new_branch == "feature/add-one" && done.subject == "Add one" && !done.commit.is_empty() && done.pr.is_none()
+        assert done.push == PushOutcome { pushed: true, branch: "feature/add-one", upstream: "origin/feature/add-one", set_upstream: true }
+        assert git_said(setup, at.mine, ["log", "-1", "--format=%B"], GIT_STATUS_NS)?.trim() == "Add one\n\nWhy not"
+        assert git_said(setup, at.mine, ["status", "--porcelain"], GIT_STATUS_NS)?.trim() == "?? two.txt"
+        assert done.summary() == "Pushed"
+        let steps = ""
+        while reports.try_recv() is .Ok(report) { if report is .Step { step, .. } { steps.push("$step ") } }
+        assert steps == "branch commit push "
     }
 }
