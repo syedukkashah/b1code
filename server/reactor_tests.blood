@@ -284,7 +284,7 @@ test "files are recorded turn by turn, and a revert has the agent forget turns" 
         let .Some((recorded, ref)) = r.capture() else { assert false; return }
         assert recorded == turn && ref == checkpoint_ref("t1", 1)
         r.report(.Captured { turn_id: turn.clone(), ref, files: [contract.CheckpointFile { path: "a", kind: "modified", additions: 1, deletions: 0 }], problem: .None })
-        assert r.thread().checkpoints[0].checkpoint_turn_count == 1 && r.thread().checkpoints[0].status == .Missing
+        assert r.thread().checkpoints[0].checkpoint_turn_count == 1 && r.thread().checkpoints[0].status == .Ready
 
         // The next one goes to the same process, which has the files before it already.
         let .Some((second, _, _)) = r.started() else { assert false; return }

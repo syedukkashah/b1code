@@ -118,6 +118,14 @@ fn ServedUpdate.served(u: ServedUpdate) -> str {
     "{\"status\":\"$status\",\"startedAt\":$started,\"finishedAt\":$finished,\"message\":${or_null(u.message)},\"output\":null}"
 }
 
+/// Instances with the same key can go on with each other's sessions.
+fn continuation_key(i: backend.Instance) -> str {
+    match i.kind {
+        .Codex | .ClaudeAgent => "${if i.kind == .Codex { "codex" } else { "claude" }}:home:${i.config.home_dir}"
+        _ => "${i.kind.id()}:instance:${i.id}"
+    }
+}
+
 fn ServeState.served_providers(s: ServeState, settings: backend.CliSettings, mock: bool, now: u64) -> ServedProviders {
     let instances: Vec<str> = []
     let legacy: Vec<str> = []
@@ -134,6 +142,7 @@ fn ServeState.served_providers(s: ServeState, settings: backend.CliSettings, moc
             if !known.any({ m => m.slug == slug }) { models.push(served_model(provider.ProviderModel { slug: slug.clone(), name: slug.clone() }, i.kind, true)) }
         }
         let more = if i.config.extra.accent_color.is_empty() { "" } else { ",\"accentColor\":${std.json.encode(i.config.extra.accent_color)}" }
+        more.push(",\"showInteractionModeToggle\":${i.kind != .OpenCode}${if i.kind == .Cursor { ",\"badgeLabel\":\"Early Access\"" } else { "" }},\"continuation\":{\"groupKey\":${std.json.encode(continuation_key(i))}}")
         let version = ""
         if checked is .Some(c) {
             let v = c.version

@@ -281,7 +281,7 @@ fn Server.captured(mut s: Server, turn_id: str, ref: str, files: Vec<contract.Ch
     let thread_id = s.turns[i].thread_id.clone()
     let .Some(thread) = s.thread(thread_id) else { return s.recorded(turn_id) }
     if problem is .Some(detail) { s.capture_failed(thread_id, turn_id, detail) }
-    let status: contract.CheckpointStatus = if s.turns[i].failed { .Error } else if s.turns[i].interrupted { .Missing } else { .Ready }
+    let status: contract.CheckpointStatus = if s.turns[i].failed { .Error } else if problem.is_some() { .Missing } else { .Ready }
     let message_id = "assistant:$turn_id"
     for m in thread.messages { if m.role == .Assistant && m.turn_id == .Some(turn_id.clone()) { message_id = m.id.clone() } }
     let now = now_iso()

@@ -34,7 +34,7 @@ test "clients read and change a repository on the server's computer" {
 
         assert git_asked(home, "createBranch", at.mine, ",\"branch\":\"side\"", state) == "null"
         let branches = git_asked(home, "listBranches", at.mine, "", state)
-        assert branches.contains("{\"name\":\"main\",\"current\":true,\"isDefault\":true,\"worktreePath\":") && branches.contains("\"name\":\"side\",\"current\":false")
+        assert branches.contains("{\"name\":\"main\",\"isRemote\":false,\"current\":true,\"isDefault\":true,\"worktreePath\":") && branches.contains("\"name\":\"side\",\"isRemote\":false,\"current\":false")
         assert branches.ends_with("\"isRepo\":true,\"hasOriginRemote\":true}")
         assert git_asked(home, "checkout", at.mine, ",\"branch\":\"--force\"", state).starts_with("! ")
 

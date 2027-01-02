@@ -60,6 +60,8 @@ test "the server's settings have t1code's names and are those of the app" {
         assert next.contains("\"defaultThreadEnvMode\":\"worktree\"") && next.contains("{\"instanceId\":\"codex\",\"model\":\"m-1\"}") && !next.contains("other")
         assert next.contains("\"claudeAgent\":{\"enabled\":false,\"binaryPath\":\"claude\",\"homePath\":\"\",\"launchArgs\":\"--chrome\",\"customModels\":[\"own-1\"]}")
         assert asked(home, "server.getSettings", "", state) == next
+        // t1code's TUI sends a duration like this.
+        assert asked(home, "server.updateSettings", ",\"automaticGitFetchInterval\":{\"_id\":\"Duration\",\"_tag\":\"Millis\",\"millis\":60000}", state).contains("\"automaticGitFetchInterval\":60000,")
         // The app and the turns of the server use the same file.
         let saved = load_settings(home).store.saved
         assert !saved.get("claudeAgent").enabled && saved.get("claudeAgent").extra.launch_args == "--chrome" && saved.get("codex").extra.text_model == "m-1"
@@ -151,6 +153,7 @@ test "a provider is described by what its CLI said" {
         version: backend.ProviderVersion { instance: "claudeAgent", kind: .ClaudeAgent, installed: true, version: "2.1.0", latest: "2.2.0" },
     })
     let served = state.served_providers(backend.CliSettings.default(), false, 2000)
+    assert served.instances.contains("\"continuation\":{\"groupKey\":\"codex:home:\"}") && served.instances.contains("\"badgeLabel\":\"Early Access\"")
     assert served.instances.contains("\"version\":\"2.1.0\",\"status\":\"ready\",\"auth\":{\"status\":\"authenticated\",\"label\":\"Pro\"}")
     assert served.instances.contains("\"status\":\"behind_latest\"") && served.legacy.contains("\"provider\":\"claudeAgent\",\"status\":\"ready\",\"available\":true,\"authStatus\":\"authenticated\"")
     let found = read_instances("{\"result\":{\"providerInstances\":${served.instances}}}", "result") ?? []

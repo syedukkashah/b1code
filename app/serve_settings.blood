@@ -17,6 +17,8 @@ fn refuse_setting(reason: str) fails { server.RequestError } { fail server.Reque
 
 /// `patch` over `base`. Members that `base` does not have are left out.
 fn overlaid(base: std.json.Value, patch: std.json.Value, place: str) -> str fails { server.RequestError } {
+    // How t1code's TUI writes a duration.
+    if !base.is_object() && patch.get_view("millis") is .Some(time) { return overlaid(base, time, place)? }
     if base.kind() != patch.kind() { refuse_setting("$place has the wrong type")? }
     let .Object { keys, values } = base else { return patch.encode() }
     let members: Vec<str> = []

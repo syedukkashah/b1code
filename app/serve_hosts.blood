@@ -70,7 +70,7 @@ fn clone_answer(setup: SnapshotSetup, body: std.json.Value) -> str needs { std.s
     if url.is_empty() { fail SnapshotError { message: "Enter a repository path or clone URL before cloning." } }
     let safe = clone_url(url) catch { e => fail SnapshotError { message: e.message.clone() } }
     if is_path_query(safe) { safe = absolute_path(safe, setup.base, setup.home) }
-    let cloned = try git_said(setup, setup.base, ["clone", "--", safe.clone(), folder.clone()], SERVED_CLONE_NS)
+    let cloned = try git_said(setup, setup.base, ["clone", "--quiet", "--", safe.clone(), folder.clone()], SERVED_CLONE_NS)
     if cloned is .Err(SnapshotError { message }) {
         remove_partial_clone(folder, existed)
         fail SnapshotError { message: message.clone() }

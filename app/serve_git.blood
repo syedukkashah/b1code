@@ -66,7 +66,7 @@ fn status_answer(setup: SnapshotSetup, folder: str, fetch: bool) -> str needs { 
 fn branches_answer(setup: SnapshotSetup, folder: str) -> str needs { std.sys.Process, std.sys.Fs } {
     let list = list_branches(setup, folder)
     let branches = list.branches.map { b =>
-        let remote = if b.remote { ",\"isRemote\":true,\"remoteName\":${std.json.encode(b.name.split("/")[0])}" } else { "" }
+        let remote = if b.remote { ",\"isRemote\":true,\"remoteName\":${std.json.encode(b.name.split("/")[0])}" } else { ",\"isRemote\":false" }
         "{\"name\":${std.json.encode(b.name)}$remote,\"current\":${b.current},\"isDefault\":${b.is_default},\"worktreePath\":${nullable(b.worktree)}}"
     }
     "{\"branches\":[${std.text.join(branches, ",")}],\"isRepo\":${list.is_repo},\"hasOriginRemote\":${list.is_repo && has_remote(setup, folder, "origin")}}"
